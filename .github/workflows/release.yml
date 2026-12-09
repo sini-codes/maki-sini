@@ -7,6 +7,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.7.5)"
+        required: true
+        type: string
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,6 +20,7 @@ env:
   CARGO_NET_RETRY: 10
   BINARY_NAME: maki-sini
   CARGO_BIN_NAME: maki
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   GH_TOKEN: ${{ github.token }}
   GH_REPO: ${{ github.repository }}
 
@@ -30,7 +37,7 @@ jobs:
       - name: Create draft release
         run: |
           .github/scripts/retry.sh bash -c \
-            'gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" --generate-notes'
+            'gh release view "$RELEASE_TAG" >/dev/null 2>&1 || gh release create "$RELEASE_TAG" --draft --title "$RELEASE_TAG" --generate-notes'
 
   build-linux:
     name: Build (${{ matrix.target }})
@@ -69,14 +76,14 @@ jobs:
 
       - name: Package
         run: |
-          tag="$GITHUB_REF_NAME"
+          tag="$RELEASE_TAG"
           archive="${BINARY_NAME}-${tag}-${{ matrix.target }}.tar.gz"
           cp "target/${{ matrix.target }}/release-lto/${CARGO_BIN_NAME}" "${BINARY_NAME}"
           tar czf "${archive}" "${BINARY_NAME}"
           echo "ARCHIVE=${archive}" >> "$GITHUB_ENV"
 
       - name: Upload artifact
-        run: .github/scripts/retry.sh gh release upload "$GITHUB_REF_NAME" "$ARCHIVE" --clobber
+        run: .github/scripts/retry.sh gh release upload "$RELEASE_TAG" "$ARCHIVE" --clobber
 
   build-bsd:
     name: Build (${{ matrix.target }})
@@ -218,14 +225,14 @@ jobs:
 
       - name: Package
         run: |
-          tag="$GITHUB_REF_NAME"
+          tag="$RELEASE_TAG"
           archive="${BINARY_NAME}-${tag}-${{ matrix.target }}.tar.gz"
           cp "target/${{ matrix.target }}/release-lto/${CARGO_BIN_NAME}" "${BINARY_NAME}"
           tar czf "${archive}" "${BINARY_NAME}"
           echo "ARCHIVE=${archive}" >> "$GITHUB_ENV"
 
       - name: Upload artifact
-        run: .github/scripts/retry.sh gh release upload "$GITHUB_REF_NAME" "$ARCHIVE" --clobber
+        run: .github/scripts/retry.sh gh release upload "$RELEASE_TAG" "$ARCHIVE" --clobber
 
   build-other:
     name: Build (${{ matrix.target }})
@@ -259,7 +266,7 @@ jobs:
       - name: Package (Unix)
         if: runner.os != 'Windows'
         run: |
-          tag="$GITHUB_REF_NAME"
+          tag="$RELEASE_TAG"
           archive="${BINARY_NAME}-${tag}-${{ matrix.target }}.tar.gz"
           cp "target/${{ matrix.target }}/release-lto/${CARGO_BIN_NAME}" "${BINARY_NAME}"
           tar czf "${archive}" "${BINARY_NAME}"
@@ -269,7 +276,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          tag="$GITHUB_REF_NAME"
+          tag="$RELEASE_TAG"
           archive="${BINARY_NAME}-${tag}-${{ matrix.target }}.zip"
           cp "target/${{ matrix.target }}/release-lto/${CARGO_BIN_NAME}.exe" "${BINARY_NAME}.exe"
           7z a "${archive}" "${BINARY_NAME}.exe"
@@ -277,7 +284,7 @@ jobs:
 
       - name: Upload artifact
         shell: bash
-        run: .github/scripts/retry.sh gh release upload "$GITHUB_REF_NAME" "$ARCHIVE" --clobber
+        run: .github/scripts/retry.sh gh release upload "$RELEASE_TAG" "$ARCHIVE" --clobber
 
   publish:
     name: Publish Release
@@ -287,7 +294,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download artifacts
-        run: .github/scripts/retry.sh gh release download "$GITHUB_REF_NAME" --dir artifacts
+        run: .github/scripts/retry.sh gh release download "$RELEASE_TAG" --dir artifacts
 
       - name: Generate checksums
         run: |
@@ -296,7 +303,7 @@ jobs:
           cat ../sha256sums.txt
 
       - name: Upload checksums
-        run: .github/scripts/retry.sh gh release upload "$GITHUB_REF_NAME" sha256sums.txt --clobber
+        run: .github/scripts/retry.sh gh release upload "$RELEASE_TAG" sha256sums.txt --clobber
 
       - name: Mark release as published
-        run: .github/scripts/retry.sh gh release edit "$GITHUB_REF_NAME" --draft=false
+        run: .github/scripts/retry.sh gh release edit "$RELEASE_TAG" --draft=false
