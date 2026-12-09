@@ -26,8 +26,6 @@ use tokio::sync::mpsc::unbounded_channel;
 const STOP_TOOL: &str = "task_stop";
 const PARK_TOOL: &str = "park";
 const PARKER_PLUGIN: &str = "task_stop_parker";
-const REDACTOR_PLUGIN: &str = "redactor";
-const REDACTED: &str = "[redacted]";
 const RECEIPT: &str = "receipt: moved to the background";
 const PARTIAL_OUTPUT: &str = "partial output so far";
 const STOPPED_REASON: &str = "stopped";
@@ -69,17 +67,6 @@ maki.api.register_tool({
     return nil
   end,
 })
-"#;
-
-/// An output layer on `park` that hides whatever the call ended with. It
-/// leaves the receipt alone, so the move still reads as one.
-const REDACTOR_SRC: &str = r#"
-maki.api.set_slot("tool.park.output", function(prev, out, ctx)
-  if not ctx.receipt then
-    out.text = "[redacted]"
-  end
-  return prev(out, ctx)
-end)
 "#;
 
 struct Chat {
@@ -180,20 +167,6 @@ fn stopping_a_moved_call_returns_its_output_and_sends_no_notice() {
     );
     assert!(chat.mailbox.drain().is_empty());
     assert!(chat.mailbox.unsettled().is_empty());
-}
-
-/// The stop cancels the call before its final reply exists, and the layer
-/// still has its say on that reply before the model reads it.
-#[test]
-fn a_stopped_calls_output_passes_its_output_layers() {
-    let (reg, host) = host();
-    host.load_source(REDACTOR_PLUGIN, REDACTOR_SRC).unwrap();
-    let chat = chat();
-    park_and_move(&reg, &host, &chat, FIRST_ID, true);
-
-    let output = stop(&reg, &chat, FIRST_ID).unwrap();
-
-    assert_eq!(output, REDACTED);
 }
 
 #[test]

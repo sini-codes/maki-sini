@@ -1,8 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
@@ -14,19 +12,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use strum::VariantArray;
 use thiserror::Error;
-use tracing::warn;
 
 pub const PROJECT_DIR: &str = ".maki";
-const PERMISSIONS_FILE: &str = "permissions.toml";
 const ENV_FILE: &str = ".env";
-const OLD_MCP_PREFIX: &str = "mcp:";
-pub const UNTRUSTED_PROJECT_WRITE: &str =
-    "folder is not trusted, so nothing was saved to .maki/permissions.toml";
-
-/// Held across `append_permission_rule`'s read-modify-write, so always-answers
-/// from any session or tab of this process land one after another instead of
-/// the last write dropping the others.
-static PERMISSION_WRITE: Mutex<()> = Mutex::new(());
 
 pub mod project;
 pub use project::{GatedFile, ProjectConfig, policy_grant};
@@ -359,14 +347,6 @@ pub struct ConfigField {
 
 pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
     ConfigField {
-        name: "always_yolo",
-        ty: "bool",
-        default: ConfigValue::Bool(false),
-        min: None,
-        env: None,
-        description: "Start every session with YOLO mode (skip permission prompts, deny rules still apply)",
-    },
-    ConfigField {
         name: "always_fast",
         ty: "bool",
         default: ConfigValue::Bool(false),
@@ -546,7 +526,6 @@ impl SessionDefaults {
 #[derive(Deserialize, Default, Debug, Merge)]
 #[serde(default, deny_unknown_fields)]
 pub struct RawConfig {
-    pub always_yolo: Option<bool>,
     pub always_fast: Option<bool>,
     pub always_workflow: Option<bool>,
     pub always_thinking: Option<AlwaysThinking>,
@@ -594,7 +573,6 @@ impl RawConfig {
         let mut agent = AgentConfig::from_file(self.agent);
         agent.instructions = InstructionsConfig::from_file(self.instructions)?;
         Ok(Config {
-            always_yolo: self.always_yolo.unwrap_or(false),
             session_defaults: SessionDefaults {
                 fast: self.always_fast.unwrap_or(false),
                 workflow: self.always_workflow.unwrap_or(false),
@@ -610,7 +588,6 @@ impl RawConfig {
             net: NetConfig::from_file(self.net),
             trust: TrustConfig::from_file(self.trust)?,
             telemetry: self.telemetry,
-            permissions: PermissionsConfig::default(),
             plugins: PluginsConfig::from_plugins_and_packages(self.plugins, packages),
         })
     }
@@ -914,160 +891,6 @@ pub struct StorageFileConfig {
     pub input_history_size: Option<usize>,
 }
 
-#[derive(Default)]
-struct PermissionsFileConfig {
-    default: Option<DefaultEffect>,
-    tools: HashMap<String, ToolPermissions>,
-    mcp_rules: Vec<PermissionRule>,
-    mcp_defaults: HashMap<ToolKey, DefaultEffect>,
-}
-
-impl PermissionsFileConfig {
-    /// An untrusted project may only restrict the agent, never widen it: keep
-    /// explicit deny scopes and drop allow scopes plus every default, so the
-    /// repository cannot set a fallback effect of its own.
-    fn restrict_to_deny_scopes(&mut self) {
-        self.default = None;
-        self.mcp_defaults.clear();
-        self.mcp_rules.retain(|rule| rule.effect == Effect::Deny);
-        for perms in self.tools.values_mut() {
-            perms.allow = None;
-            perms.default = None;
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for PermissionsFileConfig {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let table = toml::Table::deserialize(deserializer)?;
-        let default = table
-            .get("default")
-            .and_then(|v| DefaultEffect::deserialize(v.clone()).ok());
-
-        let mut tools = HashMap::new();
-        let mut mcp_rules = Vec::new();
-        let mut mcp_defaults = HashMap::new();
-
-        for (k, v) in table.iter() {
-            if k.is_empty() || k == "default" {
-                continue;
-            }
-            if k.starts_with(OLD_MCP_PREFIX) {
-                tracing::warn!(
-                    key = k.as_str(),
-                    "[\"{k}\"] is the old MCP format and is ignored: move it to [mcp.<server>]"
-                );
-                continue;
-            }
-            if k == "mcp" {
-                // TOML [mcp.server] creates nested table: mcp → {server → {...}}
-                if let Some(mcp_table) = v.as_table() {
-                    for (server_name, server_value) in mcp_table {
-                        if let Some(server_table) = server_value.as_table() {
-                            parse_mcp_server_table(
-                                server_name,
-                                server_table,
-                                &mut mcp_rules,
-                                &mut mcp_defaults,
-                            );
-                        } else {
-                            tracing::warn!(
-                                server = server_name.as_str(),
-                                "[mcp.{server_name}] is not a table: skipping"
-                            );
-                        }
-                    }
-                } else {
-                    tracing::warn!("[mcp] is not a table (got {}): skipping", v.type_str());
-                }
-            } else if let Ok(tp) = v.clone().try_into::<ToolPermissions>() {
-                if k.contains('.') {
-                    tracing::warn!(
-                        key = k.as_str(),
-                        "tool section [{k}] contains a dot: did you mean [mcp.{k}]? Skipping."
-                    );
-                } else {
-                    tools.insert(k.clone(), tp);
-                }
-            }
-        }
-
-        Ok(Self {
-            default,
-            tools,
-            mcp_rules,
-            mcp_defaults,
-        })
-    }
-}
-
-#[derive(Deserialize)]
-struct ToolPermissions {
-    allow: Option<ScopeSet>,
-    deny: Option<ScopeSet>,
-    default: Option<DefaultEffect>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ScopeSet {
-    All(bool),
-    Scopes(Vec<String>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Effect {
-    Allow,
-    Deny,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DefaultEffect {
-    Allow,
-    Deny,
-    #[default]
-    Prompt,
-}
-
-impl From<Effect> for DefaultEffect {
-    fn from(e: Effect) -> Self {
-        match e {
-            Effect::Allow => DefaultEffect::Allow,
-            Effect::Deny => DefaultEffect::Deny,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum PermissionTarget {
-    Global,
-    Project(ProjectConfig),
-}
-
-use std::sync::Arc;
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum ToolKey {
-    Wildcard,
-    Native(Arc<str>),
-    McpServer { server: Arc<str> },
-    McpTool { server: Arc<str>, tool: Arc<str> },
-}
-
-/// NOTE: `ToolKey` deliberately does not implement `serde::Deserialize`.
-/// Use `ToolKey::parse(&str)` at deserialization boundaries — it performs
-/// validation (wire format, server name, length) that a blanket Deserialize
-/// would skip. All current deserialization paths go through `parse`.
-impl serde::Serialize for ToolKey {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-/// Check if a name matches the LLM wire format: `^[a-zA-Z0-9_-]{1,64}$`.
-/// Tool names with dots, over 64 chars, or special characters are rejected.
 pub fn is_valid_wire_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -1076,134 +899,14 @@ pub fn is_valid_wire_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-impl ToolKey {
-    /// Parse a qualified tool name into a `ToolKey`.
-    ///
-    /// Returns `Err` for malformed input (empty names, empty server/tool parts,
-    /// tool names that don't match the wire format `^[a-zA-Z0-9_-]{1,64}$`).
-    /// Use this at config/dispatch boundaries where input is untrusted.
-    pub fn parse(name: &str) -> Result<Self, ToolKeyParseError> {
-        if name.is_empty() {
-            return Err(ToolKeyParseError::EmptyName);
-        }
-        if name == "*" {
-            return Ok(Self::Wildcard);
-        }
-        match name.split_once('.') {
-            Some(("", _)) | Some((_, "")) => {
-                Err(ToolKeyParseError::MalformedParts(name.to_string()))
-            }
-            Some((server, "*")) => {
-                if !is_valid_server_name(server) {
-                    return Err(ToolKeyParseError::InvalidServerName(server.to_string()));
-                }
-                Ok(Self::McpServer {
-                    server: server.into(),
-                })
-            }
-            Some((server, tool)) => {
-                if !is_valid_server_name(server) {
-                    return Err(ToolKeyParseError::InvalidServerName(server.to_string()));
-                }
-                if !is_valid_wire_name(tool) {
-                    return Err(ToolKeyParseError::InvalidToolName(tool.to_string()));
-                }
-                // Wire format is server__tool — check total length fits LLM API limits
-                let wire_len = server.len() + 2 + tool.len();
-                if wire_len > 64 {
-                    return Err(ToolKeyParseError::WireNameTooLong {
-                        server: server.to_string(),
-                        tool: tool.to_string(),
-                        len: wire_len,
-                    });
-                }
-                Ok(Self::McpTool {
-                    server: server.into(),
-                    tool: tool.into(),
-                })
-            }
-            None => {
-                if !is_valid_wire_name(name) {
-                    return Err(ToolKeyParseError::InvalidToolName(name.to_string()));
-                }
-                Ok(Self::Native(name.into()))
-            }
-        }
-    }
-
-    /// Create a `ToolKey` from a known-valid native tool name.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `name` is empty or contains dots. Use `ToolKey::parse` for
-    /// untrusted input or MCP tool names.
-    pub fn native(name: &str) -> Self {
-        match name {
-            "*" => Self::Wildcard,
-            _ => {
-                assert!(!name.is_empty(), "native tool name must not be empty");
-                assert!(
-                    !name.contains('.'),
-                    "native tool name must not contain dots: {name:?} - use ToolKey::parse for MCP tools"
-                );
-                Self::Native(name.into())
-            }
-        }
-    }
-
-    pub fn is_mcp(&self) -> bool {
-        matches!(self, Self::McpServer { .. } | Self::McpTool { .. })
-    }
-}
-
-impl std::fmt::Display for ToolKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Wildcard => write!(f, "*"),
-            Self::Native(name) => write!(f, "{name}"),
-            Self::McpServer { server } => write!(f, "{server}.*"),
-            Self::McpTool { server, tool } => write!(f, "{server}.{tool}"),
-        }
-    }
-}
-
-/// Error returned when a tool key string fails validation.
-#[derive(Debug, thiserror::Error)]
-pub enum ToolKeyParseError {
-    #[error("tool name is empty")]
-    EmptyName,
-    #[error("malformed tool key: empty server or tool part in {0:?}")]
-    MalformedParts(String),
-    #[error("invalid server name {0:?}: must match [a-zA-Z0-9-]{{1,64}}")]
-    InvalidServerName(String),
-    #[error("invalid tool name {0:?}: must match [a-zA-Z0-9_-]{{1,64}}")]
-    InvalidToolName(String),
-    #[error("wire name {server}__{tool} is {len} chars, max 64")]
-    WireNameTooLong {
-        server: String,
-        tool: String,
-        len: usize,
-    },
-}
-
-#[derive(Debug, Clone)]
-pub struct PermissionRule {
-    pub tool: ToolKey,
-    pub scope: Option<String>,
-    pub effect: Effect,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct PermissionsConfig {
-    pub default: DefaultEffect,
-    pub tool_defaults: HashMap<ToolKey, DefaultEffect>,
-    pub rules: Vec<PermissionRule>,
-    pub yolo: bool,
+pub fn is_valid_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_SERVER_NAME_LEN
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 #[derive(Clone)]
 pub struct Config {
-    pub always_yolo: bool,
     pub session_defaults: SessionDefaults,
     pub ui: UiConfig,
     pub agent: AgentConfig,
@@ -1212,7 +915,6 @@ pub struct Config {
     pub net: NetConfig,
     pub trust: TrustConfig,
     pub telemetry: TelemetryConfig,
-    pub permissions: PermissionsConfig,
     pub plugins: PluginsConfig,
 }
 
@@ -1472,14 +1174,6 @@ pub struct AgentConfig {
     #[config(skip, default = "None")]
     pub max_budget_usd: Option<f64>,
 
-    #[config(skip, default = "Vec::new()")]
-    pub allowed_tools: Vec<String>,
-
-    /// Only from the CLI's `--disallowed-tools`. A disabled plugin never
-    /// registers its tool, so its name stays free for another plugin to claim.
-    #[config(skip, default = "Vec::new()")]
-    pub disabled_tools: Vec<String>,
-
     /// Which instruction files load, and the per-project overrides. Set from
     /// the top-level `instructions` table in `into_config`, not from the
     /// `[agent]` section, because only the global `init.lua` may set them.
@@ -1505,8 +1199,6 @@ impl AgentConfig {
             thinking_display: file.thinking_display.unwrap_or_default(),
             max_turns: None,
             max_budget_usd: None,
-            allowed_tools: Vec::new(),
-            disabled_tools: Vec::new(),
             instructions: InstructionsConfig::default(),
         }
     }
@@ -2203,296 +1895,6 @@ impl Config {
     }
 }
 
-fn push_rules(
-    rules: &mut Vec<PermissionRule>,
-    tools: &HashMap<String, ToolPermissions>,
-    effect: Effect,
-) {
-    for (tool, perms) in tools {
-        let scope_set = match effect {
-            Effect::Deny => &perms.deny,
-            Effect::Allow => &perms.allow,
-        };
-        let Some(scope_set) = scope_set else {
-            continue;
-        };
-        match scope_set {
-            ScopeSet::All(true) => rules.push(PermissionRule {
-                tool: ToolKey::native(tool),
-                scope: None,
-                effect,
-            }),
-            ScopeSet::Scopes(scopes) => {
-                for s in scopes {
-                    rules.push(PermissionRule {
-                        tool: ToolKey::native(tool),
-                        scope: Some(s.clone()),
-                        effect,
-                    });
-                }
-            }
-            ScopeSet::All(false) => {}
-        }
-    }
-}
-
-pub fn is_valid_server_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_SERVER_NAME_LEN
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-fn push_mcp_tool_rule(
-    rules: &mut Vec<PermissionRule>,
-    server_name: &str,
-    tool_name: &str,
-    effect: Effect,
-) {
-    let qualified = format!("{server_name}.{tool_name}");
-    match ToolKey::parse(&qualified) {
-        Ok(key) => {
-            rules.push(PermissionRule {
-                tool: key,
-                scope: None,
-                effect,
-            });
-        }
-        Err(e) => {
-            tracing::warn!(
-                server = server_name,
-                tool = tool_name,
-                error = %e,
-                "skipping invalid MCP tool name"
-            );
-        }
-    }
-}
-
-fn child_table<'a>(
-    table: &'a mut toml_edit::Table,
-    key: &str,
-) -> Result<&'a mut toml_edit::Table, String> {
-    table
-        .entry(key)
-        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
-        .as_table_mut()
-        .ok_or_else(|| format!("[{key}] is not a table"))
-}
-
-fn push_unique(table: &mut toml_edit::Table, key: &str, value: &str) -> Result<(), String> {
-    let arr = table
-        .entry(key)
-        .or_insert_with(|| toml_edit::Item::Value(toml_edit::Value::Array(toml_edit::Array::new())))
-        .as_array_mut()
-        .ok_or_else(|| format!("{key} is not an array"))?;
-    if !arr.iter().any(|v| v.as_str() == Some(value)) {
-        arr.push(value);
-        arr.set_trailing("\n");
-        arr.set_trailing_comma(true);
-        for item in arr.iter_mut() {
-            item.decor_mut().set_prefix("\n    ");
-        }
-    }
-    Ok(())
-}
-
-fn parse_mcp_server_table(
-    server_name: &str,
-    table: &toml::Table,
-    rules: &mut Vec<PermissionRule>,
-    mcp_defaults: &mut HashMap<ToolKey, DefaultEffect>,
-) {
-    if !is_valid_server_name(server_name) {
-        tracing::warn!(
-            server = server_name,
-            "skipping [mcp.{server_name}]: invalid server name; \
-             must contain only alphanumeric characters and hyphens"
-        );
-        return;
-    }
-
-    for (key, value) in table {
-        match key.as_str() {
-            "allow" | "deny" => {
-                let effect = if key == "allow" {
-                    Effect::Allow
-                } else {
-                    Effect::Deny
-                };
-                match value {
-                    toml::Value::Array(arr) => {
-                        for item in arr {
-                            if let Some(tool_name) = item.as_str() {
-                                if tool_name == "*" {
-                                    // `allow = ["*"]` / `deny = ["*"]` means server-wide.
-                                    // Create an McpServer rule so deny-wins logic applies:
-                                    // McpServer deny blocks all tools on the server.
-                                    // No allow can override a deny — any deny wins.
-                                    rules.push(PermissionRule {
-                                        tool: ToolKey::McpServer {
-                                            server: server_name.into(),
-                                        },
-                                        scope: None,
-                                        effect,
-                                    });
-                                    continue;
-                                }
-                                push_mcp_tool_rule(rules, server_name, tool_name, effect);
-                            }
-                        }
-                    }
-                    toml::Value::String(s) => {
-                        let tool_name = s.as_str();
-                        if tool_name == "*" {
-                            // Treat `allow = "*"` the same as `allow = ["*"]` —
-                            // create a hard McpServer rule, not a default.
-                            rules.push(PermissionRule {
-                                tool: ToolKey::McpServer {
-                                    server: server_name.into(),
-                                },
-                                scope: None,
-                                effect,
-                            });
-                        } else {
-                            tracing::info!(
-                                server = server_name,
-                                tool = tool_name,
-                                "{key} = \"{tool_name}\" coerced to {key} = [\"{tool_name}\"]: \
-                                 consider using array syntax"
-                            );
-                            push_mcp_tool_rule(rules, server_name, tool_name, effect);
-                        }
-                    }
-                    other => {
-                        tracing::warn!(
-                            server = server_name,
-                            key = key.as_str(),
-                            value = ?other,
-                            "unexpected value for [mcp.{server_name}].{key}: \
-                             expected array of tool names or default = \"allow\"/\"deny\""
-                        );
-                    }
-                }
-            }
-            "default" => {
-                if let Ok(d) = value.clone().try_into::<DefaultEffect>() {
-                    mcp_defaults.insert(
-                        ToolKey::McpServer {
-                            server: server_name.into(),
-                        },
-                        d,
-                    );
-                } else {
-                    tracing::warn!(
-                        server = server_name,
-                        value = ?value,
-                        "invalid [mcp.{server_name}].default value: expected \"allow\", \"deny\", or \"prompt\""
-                    );
-                }
-            }
-            other => {
-                if value.is_table() {
-                    tracing::warn!(
-                        server = server_name,
-                        key = other,
-                        "unknown key [mcp.{server_name}.{other}]: server names cannot \
-                         contain dots; use [mcp.{other}] instead if this is a server name"
-                    );
-                } else {
-                    tracing::warn!(
-                        server = server_name,
-                        key = other,
-                        "unknown key in [mcp.{server_name}]: ignored"
-                    );
-                }
-            }
-        }
-    }
-}
-
-fn build_permissions(
-    global: PermissionsFileConfig,
-    project: PermissionsFileConfig,
-) -> PermissionsConfig {
-    let global_default = global.default.unwrap_or(DefaultEffect::Prompt);
-    let default = match project.default {
-        Some(DefaultEffect::Allow) => global_default,
-        Some(d) => d,
-        None => global_default,
-    };
-
-    let mut tool_defaults = HashMap::new();
-    for (tool, perms) in &global.tools {
-        if let Some(d) = perms.default {
-            let key = ToolKey::native(tool);
-            if matches!(key, ToolKey::Wildcard) {
-                tracing::warn!(
-                    tool = tool,
-                    "ignoring [\"*\"].default: use the top-level `default` field instead \
-                     for global fallback behavior"
-                );
-            } else {
-                tool_defaults.insert(key, d);
-            }
-        }
-    }
-    for (key, d) in &global.mcp_defaults {
-        tool_defaults.insert(key.clone(), *d);
-    }
-    for (tool, perms) in &project.tools {
-        if let Some(d) = perms.default
-            && d != DefaultEffect::Allow
-        {
-            let key = ToolKey::native(tool);
-            if matches!(key, ToolKey::Wildcard) {
-                tracing::warn!(
-                    tool = tool,
-                    "ignoring project [\"*\"].default: use the top-level `default` field instead"
-                );
-            } else {
-                tool_defaults.insert(key, d);
-            }
-        }
-    }
-    for (key, d) in &project.mcp_defaults {
-        if *d != DefaultEffect::Allow {
-            tool_defaults.insert(key.clone(), *d);
-        }
-    }
-
-    let mut rules = Vec::new();
-    for rule in &global.mcp_rules {
-        if rule.effect == Effect::Deny {
-            rules.push(rule.clone());
-        }
-    }
-    for rule in &global.mcp_rules {
-        if rule.effect == Effect::Allow {
-            rules.push(rule.clone());
-        }
-    }
-    for tools in [&global.tools, &project.tools] {
-        push_rules(&mut rules, tools, Effect::Deny);
-        push_rules(&mut rules, tools, Effect::Allow);
-    }
-    for rule in &project.mcp_rules {
-        if rule.effect == Effect::Deny {
-            rules.push(rule.clone());
-        }
-    }
-    for rule in &project.mcp_rules {
-        if rule.effect == Effect::Allow {
-            rules.push(rule.clone());
-        }
-    }
-    PermissionsConfig {
-        default,
-        tool_defaults,
-        rules,
-        yolo: false,
-    }
-}
-
 pub fn load_env_files(project_config: &ProjectConfig) {
     load_env_files_with_global(paths::find_config_path(ENV_FILE).as_deref(), project_config);
 }
@@ -2523,174 +1925,13 @@ fn collect_env_vars(path: &Path, vars: &mut HashMap<String, String>) {
     }
 }
 
-pub fn load_permissions(project_config: &ProjectConfig) -> PermissionsConfig {
-    load_permissions_inner(paths::config_dir().ok().as_deref(), project_config)
-}
-
-fn load_permissions_inner(
-    global_dir: Option<&Path>,
-    project_config: &ProjectConfig,
-) -> PermissionsConfig {
-    let global_perms = global_dir
-        .and_then(|dir| read_permissions_file(&dir.join(PERMISSIONS_FILE)))
-        .unwrap_or_default();
-
-    // The one deliberate exception to the gate: read at any trust level so a
-    // repository can narrow the agent inside it, then stripped down to its deny
-    // scopes when nobody vouched for the folder.
-    let mut project_perms =
-        read_permissions_file(&project_config.project_file(GatedFile::Permissions))
-            .unwrap_or_default();
-    if !project_config.is_trusted() {
-        project_perms.restrict_to_deny_scopes();
-    }
-
-    build_permissions(global_perms, project_perms)
-}
-
-fn read_permissions_file(path: &Path) -> Option<PermissionsFileConfig> {
-    let content = fs::read_to_string(path).ok()?;
-    match toml::from_str(&content) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            warn!(path = %path.display(), error = %e, "failed to parse permissions");
-            None
-        }
-    }
-}
-
 pub fn global_config_dir() -> Option<PathBuf> {
     paths::config_dir().ok()
 }
-
-pub fn append_permission_rule(
-    tool: &ToolKey,
-    scope: Option<&str>,
-    effect: Effect,
-    target: &PermissionTarget,
-) -> Result<(), String> {
-    let dir = paths::config_dir().ok();
-    append_permission_rule_with_global(tool, scope, effect, target, dir)
-}
-
-fn append_permission_rule_with_global(
-    tool: &ToolKey,
-    scope: Option<&str>,
-    effect: Effect,
-    target: &PermissionTarget,
-    global: Option<PathBuf>,
-) -> Result<(), String> {
-    let _write = PERMISSION_WRITE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    match target {
-        PermissionTarget::Global => append_global_permission(tool, scope, effect, global),
-        PermissionTarget::Project(project_config) => {
-            append_project_permission(tool, scope, effect, project_config)
-        }
-    }
-}
-
-fn append_global_permission(
-    tool: &ToolKey,
-    scope: Option<&str>,
-    effect: Effect,
-    global: Option<PathBuf>,
-) -> Result<(), String> {
-    let path = global
-        .ok_or_else(|| "cannot determine config directory".to_string())?
-        .join(PERMISSIONS_FILE);
-    let content = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut doc: toml_edit::DocumentMut = content
-        .parse()
-        .map_err(|e| format!("failed to parse permissions: {e}"))?;
-
-    insert_permission_entry(&mut doc, tool, scope, effect)?;
-
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create config dir: {e}"))?;
-    }
-    maki_storage::atomic_write(&path, doc.to_string().as_bytes())
-        .map_err(|e| format!("cannot write permissions: {e}"))?;
-    Ok(())
-}
-
-fn append_project_permission(
-    tool: &ToolKey,
-    scope: Option<&str>,
-    effect: Effect,
-    project_config: &ProjectConfig,
-) -> Result<(), String> {
-    // Declining to trust a repository must not leave Maki editing files in it,
-    // and an allow rule saved here would be stripped again on the next start.
-    let Some(path) = project_config.gated_path(GatedFile::Permissions) else {
-        return Err(UNTRUSTED_PROJECT_WRITE.to_string());
-    };
-    let existing = fs::read_to_string(&path).ok();
-    let mut doc: toml_edit::DocumentMut = existing
-        .as_deref()
-        .unwrap_or_default()
-        .parse()
-        .map_err(|e| format!("failed to parse .maki/{PERMISSIONS_FILE}: {e}"))?;
-
-    insert_permission_entry(&mut doc, tool, scope, effect)?;
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("cannot create .maki dir: {e}"))?;
-    }
-    maki_storage::atomic_write(&path, doc.to_string().as_bytes())
-        .map_err(|e| format!("cannot write .maki/{PERMISSIONS_FILE}: {e}"))?;
-    if existing.is_none() {
-        project::record_written_file(project_config, PERMISSIONS_FILE);
-    }
-    Ok(())
-}
-
-fn insert_permission_entry(
-    doc: &mut toml_edit::DocumentMut,
-    tool_key: &ToolKey,
-    scope: Option<&str>,
-    effect: Effect,
-) -> Result<(), String> {
-    let key = match effect {
-        Effect::Allow => "allow",
-        Effect::Deny => "deny",
-    };
-
-    match tool_key {
-        // MCP scopes are always wildcarded, so `scope` is ignored for MCP keys.
-        ToolKey::McpTool { server, tool } => {
-            let server_table = child_table(child_table(doc.as_table_mut(), "mcp")?, server)?;
-            push_unique(server_table, key, tool)?;
-        }
-        ToolKey::McpServer { server } => {
-            let server_table = child_table(child_table(doc.as_table_mut(), "mcp")?, server)?;
-            server_table.insert("default", toml_edit::value(key));
-        }
-        ToolKey::Wildcard => {
-            // Wildcard rules are config-only; runtime never writes them.
-            return Err("cannot write wildcard permission rule to config".to_string());
-        }
-        ToolKey::Native(name) => {
-            let tool_table = child_table(doc.as_table_mut(), name)?;
-            match scope {
-                Some(s) => push_unique(tool_table, key, s)?,
-                None => {
-                    tool_table.insert(key, toml_edit::value(true));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project::TrustMode;
-    use maki_storage::StateDir;
     use maki_storage::sessions::Effort;
-    use maki_storage::trusted_folders::{CanonicalFolder, TrustDecision, TrustedFolders};
     use std::fs;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -2705,11 +1946,6 @@ mod tests {
     const EXAMPLE_HOST: &str = "example.com";
     const PINNED_PORT: u16 = 7777;
     const OTHER_PORT: u16 = 8443;
-
-    /// `--trust`, the grant that reads and writes no state directory.
-    fn session_trusted(root: &Path) -> ProjectConfig {
-        project::resolve_noninteractive(root, TrustMode::Session).project_config
-    }
 
     #[test_case(EXAMPLE_HOST, EXAMPLE_HOST, true ; "exact")]
     #[test_case("api.example.com", EXAMPLE_HOST, false ; "exact_rejects_subdomain")]
@@ -2774,20 +2010,8 @@ mod tests {
         }
     }
 
-    fn write_global_permissions(dir: &Path, content: &str) {
-        let perms_dir = dir.join(".config/maki");
-        fs::create_dir_all(&perms_dir).unwrap();
-        fs::write(perms_dir.join("permissions.toml"), content).unwrap();
-    }
-
     fn global_config_dir(dir: &Path) -> PathBuf {
         dir.join(".config/maki")
-    }
-
-    fn write_project_permissions(dir: &Path, content: &str) {
-        let perms_dir = dir.join(PROJECT_DIR);
-        fs::create_dir_all(&perms_dir).unwrap();
-        fs::write(perms_dir.join(PERMISSIONS_FILE), content).unwrap();
     }
 
     #[test_case("12000", CompactionBuffer::Tokens(12_000) ; "tokens_number")]
@@ -2898,7 +2122,7 @@ mod tests {
     #[test]
     fn merge_overlay_wins_field_by_field() {
         let mut base = RawConfig {
-            always_yolo: Some(false),
+            always_fast: Some(false),
             ui: UiFileConfig {
                 splash_animation: Some(false),
                 notifications: Some(NotificationMethod::Bell),
@@ -2913,7 +2137,7 @@ mod tests {
             ..Default::default()
         };
         let overlay = RawConfig {
-            always_yolo: Some(true),
+            always_fast: Some(true),
             ui: UiFileConfig {
                 notifications: Some(NotificationMethod::Off),
                 ..Default::default()
@@ -2926,7 +2150,7 @@ mod tests {
         };
         base.merge(overlay);
 
-        assert_eq!(base.always_yolo, Some(true), "overlay wins");
+        assert_eq!(base.always_fast, Some(true), "overlay wins");
         assert_eq!(base.agent.max_output_lines, Some(5000), "overlay wins");
         assert_eq!(base.agent.max_output_bytes, Some(80_000), "base preserved");
         assert_eq!(base.ui.splash_animation, Some(false), "base preserved");
@@ -3472,7 +2696,6 @@ mod tests {
     #[test_case("agent",    "max_output_lines",     1 ; "agent_output_lines_too_low")]
     fn validate_rejects_invalid_sections(section: &str, field: &str, value: u64) {
         let mut config = Config {
-            always_yolo: false,
             session_defaults: SessionDefaults::default(),
             ui: UiConfig::default(),
             agent: AgentConfig::default(),
@@ -3481,7 +2704,6 @@ mod tests {
             net: NetConfig::default(),
             trust: TrustConfig::default(),
             telemetry: TelemetryConfig::default(),
-            permissions: PermissionsConfig::default(),
             plugins: PluginsConfig::default(),
         };
         match (section, field) {
@@ -3499,449 +2721,6 @@ mod tests {
             err,
             ConfigError::BelowMinimum { section: s, field: f, .. } if s == section && f == field
         ));
-    }
-
-    #[test]
-    fn permissions_loaded_from_permissions_file() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_global_permissions(
-            dir.path(),
-            "default = \"allow\"\n\n\
-             [bash]\nallow = [\n    \"cargo *\",\n]\ndeny = [\n    \"rm -rf *\",\n]\n",
-        );
-
-        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
-        assert_eq!(perms.default, DefaultEffect::Allow);
-        assert_eq!(perms.rules.len(), 2);
-        assert_eq!(perms.rules[0].effect, Effect::Deny);
-        assert_eq!(perms.rules[0].tool, ToolKey::native("bash"));
-        assert_eq!(perms.rules[0].scope.as_deref(), Some("rm -rf *"));
-        assert_eq!(perms.rules[1].effect, Effect::Allow);
-        assert_eq!(perms.rules[1].tool, ToolKey::native("bash"));
-        assert_eq!(perms.rules[1].scope.as_deref(), Some("cargo *"));
-    }
-
-    #[test]
-    fn permissions_merge_global_and_project() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_global_permissions(
-            dir.path(),
-            "[bash]\nallow = [\"git *\"]\ndeny = [\"rm -rf *\"]\n",
-        );
-        write_project_permissions(
-            dir.path(),
-            "[read]\nallow = true\n\
-             [write]\ndeny = [\"/etc/*\"]\n",
-        );
-
-        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
-        assert_eq!(perms.default, DefaultEffect::Prompt);
-        assert_eq!(perms.rules.len(), 4);
-
-        let deny_rules: Vec<_> = perms
-            .rules
-            .iter()
-            .filter(|r| r.effect == Effect::Deny)
-            .collect();
-        let allow_rules: Vec<_> = perms
-            .rules
-            .iter()
-            .filter(|r| r.effect == Effect::Allow)
-            .collect();
-
-        assert_eq!(deny_rules.len(), 2);
-        assert_eq!(deny_rules[0].tool, ToolKey::native("bash"));
-        assert_eq!(deny_rules[1].tool, ToolKey::native("write"));
-
-        assert_eq!(allow_rules.len(), 2);
-        assert_eq!(allow_rules[0].tool, ToolKey::native("bash"));
-        assert_eq!(allow_rules[1].tool, ToolKey::native("read"));
-    }
-
-    /// An untrusted repository may only narrow the agent: deny scopes survive,
-    /// allow scopes and every default the file sets are dropped.
-    #[test_case(false, 2, DefaultEffect::Prompt, None ; "untrusted_keeps_only_deny")]
-    #[test_case(true, 4, DefaultEffect::Deny, Some(DefaultEffect::Deny) ; "trusted_applies_the_whole_file")]
-    fn project_permissions_follow_folder_trust(
-        trusted: bool,
-        expected_rules: usize,
-        expected_default: DefaultEffect,
-        expected_read_default: Option<DefaultEffect>,
-    ) {
-        const ALLOW_SCOPE: &str = "cargo *";
-        const DENY_SCOPE: &str = "rm -rf *";
-        const MCP_ALLOW: &str = "create_issue";
-        const MCP_DENY: &str = "admin_delete";
-
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_project_permissions(
-            dir.path(),
-            &format!(
-                "default = \"deny\"\n\n\
-                 [bash]\nallow = [\"{ALLOW_SCOPE}\"]\ndeny = [\"{DENY_SCOPE}\"]\n\n\
-                 [read]\ndefault = \"deny\"\n\n\
-                 [mcp.github]\nallow = [\"{MCP_ALLOW}\"]\ndeny = [\"{MCP_DENY}\"]\n"
-            ),
-        );
-
-        let perms = load_permissions_inner(
-            Some(&global),
-            &ProjectConfig::discover(dir.path()).with_trust(trusted),
-        );
-
-        assert_eq!(perms.rules.len(), expected_rules);
-        assert_eq!(perms.default, expected_default);
-        assert_eq!(
-            perms.tool_defaults.get(&ToolKey::native("read")).copied(),
-            expected_read_default
-        );
-        let mcp_deny = ToolKey::McpTool {
-            server: "github".into(),
-            tool: MCP_DENY.into(),
-        };
-        assert!(perms.rules.iter().any(|rule| {
-            rule.effect == Effect::Deny && rule.scope.as_deref() == Some(DENY_SCOPE)
-        }));
-        assert!(
-            perms
-                .rules
-                .iter()
-                .any(|rule| rule.effect == Effect::Deny && rule.tool == mcp_deny)
-        );
-        assert_eq!(
-            perms.rules.iter().any(|rule| rule.effect == Effect::Allow),
-            trusted
-        );
-    }
-
-    /// Not "no widening defaults" but no defaults at all: a repository nobody
-    /// vouched for does not get to pick the fallback effect either way.
-    #[test_case("allow" ; "allow")]
-    #[test_case("deny" ; "deny")]
-    fn an_untrusted_project_sets_no_defaults(project_default: &str) {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_project_permissions(
-            dir.path(),
-            &format!(
-                "default = \"{project_default}\"\n\n\
-                 [bash]\ndefault = \"{project_default}\"\n\n\
-                 [mcp.github]\ndefault = \"{project_default}\"\n"
-            ),
-        );
-
-        let perms = load_permissions_inner(Some(&global), &ProjectConfig::discover(dir.path()));
-
-        assert_eq!(perms.default, DefaultEffect::Prompt);
-        assert!(perms.tool_defaults.is_empty());
-    }
-
-    #[test]
-    fn global_allow_with_untrusted_project_deny_resolves_to_deny() {
-        const SCOPE: &str = "git push *";
-
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_global_permissions(
-            dir.path(),
-            &format!("default = \"allow\"\n\n[bash]\nallow = [\"{SCOPE}\"]\n"),
-        );
-        write_project_permissions(dir.path(), &format!("[bash]\ndeny = [\"{SCOPE}\"]\n"));
-
-        let perms = load_permissions_inner(Some(&global), &ProjectConfig::discover(dir.path()));
-        assert_eq!(perms.default, DefaultEffect::Allow);
-        let scoped: Vec<_> = perms
-            .rules
-            .iter()
-            .filter(|r| r.scope.as_deref() == Some(SCOPE))
-            .collect();
-        assert_eq!(scoped.len(), 2);
-        assert!(
-            scoped.iter().any(|r| r.effect == Effect::Deny),
-            "project deny survives an untrusted load and wins over the global allow"
-        );
-    }
-
-    /// A linked worktree spells `.git` as a file pointing back at the main
-    /// checkout, so discovery has to stop in the worktree and read the
-    /// `.maki` that sits there, not the one in the main checkout.
-    #[test]
-    fn linked_worktree_loads_permissions_from_its_own_checkout() {
-        const MAIN_SCOPE: &str = "main-only";
-        const LINKED_SCOPE: &str = "linked-only";
-        const GIT_FILE_POINTER: &str = "gitdir: ../main/.git/worktrees/linked\n";
-
-        let container = TempDir::new().unwrap();
-        let main = container.path().join("main");
-        let linked = container.path().join("linked");
-        for (checkout, scope) in [(&main, MAIN_SCOPE), (&linked, LINKED_SCOPE)] {
-            fs::create_dir(checkout).unwrap();
-            write_project_permissions(checkout, &format!("[bash]\nallow = [\"{scope}\"]\n"));
-        }
-        fs::create_dir(main.join(".git")).unwrap();
-        fs::write(linked.join(".git"), GIT_FILE_POINTER).unwrap();
-        let global = global_config_dir(container.path());
-
-        let permissions = load_permissions_inner(Some(&global), &session_trusted(&linked));
-
-        let scopes = permissions
-            .rules
-            .iter()
-            .filter_map(|rule| rule.scope.as_deref())
-            .collect::<Vec<_>>();
-        assert!(scopes.contains(&LINKED_SCOPE));
-        assert!(!scopes.contains(&MAIN_SCOPE));
-    }
-
-    /// A trusted folder collects the rule. An untrusted one is refused at the
-    /// write, so no `.maki` directory appears in a repository the user declined.
-    #[test_case(true ; "trusted_project_collects_the_rule")]
-    #[test_case(false ; "untrusted_project_is_left_alone")]
-    fn project_permission_write_follows_folder_trust(trusted: bool) {
-        const SCOPE: &str = "cargo *";
-
-        let dir = TempDir::new().unwrap();
-        let project = ProjectConfig::discover(dir.path()).with_trust(trusted);
-
-        let result = append_permission_rule_with_global(
-            &ToolKey::native("bash"),
-            Some(SCOPE),
-            Effect::Allow,
-            &PermissionTarget::Project(project.clone()),
-            None,
-        );
-
-        let maki_dir = project.config_root().join(PROJECT_DIR);
-        if !trusted {
-            assert_eq!(result, Err(UNTRUSTED_PROJECT_WRITE.to_string()));
-            assert!(!maki_dir.exists());
-            return;
-        }
-        result.unwrap();
-        let content = fs::read_to_string(maki_dir.join(PERMISSIONS_FILE)).unwrap();
-        assert!(content.contains(SCOPE));
-    }
-
-    /// "Allow always for this project" writes `.maki/permissions.toml` itself,
-    /// and the trust answer has to learn about that file right away, or the
-    /// next start asks about a file Maki created for the user. The store the
-    /// config carries is what a test can point at a temp directory, so this
-    /// checks the production path without touching the real state directory.
-    #[test]
-    fn a_permissions_file_maki_writes_joins_the_trust_answer() {
-        const SCOPE: &str = "cargo *";
-
-        let state = TempDir::new().unwrap();
-        let dir = TempDir::new().unwrap();
-        let storage = StateDir::from_path(state.path().to_path_buf());
-        let project = untrusted_project(dir.path())
-            .with_trust(true)
-            .with_trust_store(&storage);
-        let folder = CanonicalFolder::resolve(project.config_root()).unwrap();
-        TrustedFolders::new(&storage)
-            .add(&folder, &[ENV_FILE])
-            .unwrap();
-
-        append_permission_rule_with_global(
-            &ToolKey::native("bash"),
-            Some(SCOPE),
-            Effect::Allow,
-            &PermissionTarget::Project(project),
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(
-            TrustedFolders::new(&storage)
-                .decide(&folder, &[PERMISSIONS_FILE], &project::project_root)
-                .unwrap(),
-            TrustDecision::Trusted,
-            "the file Maki wrote must not read as one the project added"
-        );
-    }
-
-    #[test]
-    fn project_default_allow_ignored() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        let maki_dir = dir.path().join(".maki");
-        fs::create_dir_all(&maki_dir).unwrap();
-        fs::write(maki_dir.join("permissions.toml"), "default = \"allow\"\n").unwrap();
-
-        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
-        assert_eq!(perms.default, DefaultEffect::Prompt);
-    }
-
-    #[test]
-    fn append_permission_rule_writes_to_permissions_file() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        fs::create_dir_all(&global).unwrap();
-
-        append_permission_rule_with_global(
-            &ToolKey::native("bash"),
-            Some("cargo *"),
-            Effect::Allow,
-            &PermissionTarget::Global,
-            Some(global.clone()),
-        )
-        .unwrap();
-        append_permission_rule_with_global(
-            &ToolKey::native("bash"),
-            Some("rm -rf *"),
-            Effect::Deny,
-            &PermissionTarget::Global,
-            Some(global.clone()),
-        )
-        .unwrap();
-
-        let content = fs::read_to_string(global.join("permissions.toml")).unwrap();
-        assert!(content.contains("[bash]"));
-        assert!(content.contains("cargo *"));
-        assert!(content.contains("rm -rf *"));
-        assert!(!content.contains("[permissions]"));
-    }
-
-    #[test]
-    fn append_permission_rule_writes_mcp_nested_form() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        fs::create_dir_all(&global).unwrap();
-
-        append_permission_rule_with_global(
-            &ToolKey::parse("deepwiki.search").unwrap(),
-            Some("*"),
-            Effect::Allow,
-            &PermissionTarget::Global,
-            Some(global.clone()),
-        )
-        .unwrap();
-
-        let content = fs::read_to_string(global.join("permissions.toml")).unwrap();
-        assert!(content.contains("[mcp.deepwiki]"), "nested table present");
-        assert!(content.contains("\"search\""), "tool name in array");
-        assert!(!content.contains("deepwiki.search"), "no flat key");
-        assert!(!content.contains("__"), "no __ separator");
-    }
-
-    #[test]
-    fn no_permissions_file_returns_defaults() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
-        assert_eq!(perms.default, DefaultEffect::Prompt);
-        assert!(perms.rules.is_empty());
-    }
-
-    #[test]
-    fn deny_rules_before_allow_rules() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_global_permissions(
-            dir.path(),
-            "[bash]\nallow = [\"git *\"]\ndeny = [\"rm *\"]\n",
-        );
-
-        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
-        assert_eq!(perms.rules[0].effect, Effect::Deny);
-        assert_eq!(perms.rules[1].effect, Effect::Allow);
-    }
-
-    #[test]
-    fn permissions_default_deny_global() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_global_permissions(dir.path(), "default = \"deny\"\n");
-
-        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
-        assert_eq!(perms.default, DefaultEffect::Deny);
-    }
-
-    #[test]
-    fn permissions_default_per_tool() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_global_permissions(
-            dir.path(),
-            "default = \"deny\"\n\n[bash]\ndefault = \"allow\"\nallow = [\"cargo *\"]\n",
-        );
-
-        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
-        assert_eq!(perms.default, DefaultEffect::Deny);
-        assert_eq!(
-            perms.tool_defaults.get(&ToolKey::native("bash")).copied(),
-            Some(DefaultEffect::Allow)
-        );
-    }
-
-    #[test]
-    fn permissions_default_merge_project_overrides_global_per_tool() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_global_permissions(dir.path(), "[bash]\ndefault = \"allow\"\n");
-        let maki_dir = dir.path().join(".maki");
-        fs::create_dir_all(&maki_dir).unwrap();
-        fs::write(
-            maki_dir.join("permissions.toml"),
-            "[bash]\ndefault = \"deny\"\n",
-        )
-        .unwrap();
-
-        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
-        assert_eq!(
-            perms.tool_defaults.get(&ToolKey::native("bash")).copied(),
-            Some(DefaultEffect::Deny)
-        );
-    }
-
-    #[test]
-    fn project_default_deny_allowed() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        let maki_dir = dir.path().join(".maki");
-        fs::create_dir_all(&maki_dir).unwrap();
-        fs::write(maki_dir.join("permissions.toml"), "default = \"deny\"\n").unwrap();
-
-        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
-        assert_eq!(perms.default, DefaultEffect::Deny);
-    }
-
-    #[test]
-    fn append_permission_rule_deduplicates() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        fs::create_dir_all(&global).unwrap();
-
-        append_permission_rule_with_global(
-            &ToolKey::native("bash"),
-            Some("cargo *"),
-            Effect::Allow,
-            &PermissionTarget::Global,
-            Some(global.clone()),
-        )
-        .unwrap();
-        append_permission_rule_with_global(
-            &ToolKey::native("bash"),
-            Some("cargo *"),
-            Effect::Allow,
-            &PermissionTarget::Global,
-            Some(global.clone()),
-        )
-        .unwrap();
-        append_permission_rule_with_global(
-            &ToolKey::native("bash"),
-            Some("cargo *"),
-            Effect::Allow,
-            &PermissionTarget::Global,
-            Some(global.clone()),
-        )
-        .unwrap();
-
-        let content = fs::read_to_string(global.join("permissions.toml")).unwrap();
-        assert_eq!(content.matches("cargo *").count(), 1);
     }
 
     #[test]
@@ -4279,14 +3058,12 @@ mod tests {
 
     #[test_case("grep", &[] ; "builtin")]
     #[test_case("my_pack", &["my_pack".to_owned()] ; "package")]
-    fn disabling_a_plugin_leaves_its_tool_name_free(name: &str, packages: &[String]) {
+    fn disabling_a_plugin_drops_it_from_load_list(name: &str, packages: &[String]) {
         let raw: RawConfig =
             toml::from_str(&format!("[plugins.{name}]\nenabled = false\n")).unwrap();
         let config = raw.into_config(packages).unwrap();
-        assert!(
-            config.agent.disabled_tools.is_empty(),
-            "a disabled plugin never registers, so nothing may filter its name away"
-        );
+        assert!(!config.plugins.names.iter().any(|n| n == name));
+        assert!(!config.plugins.packages.iter().any(|n| n == name));
     }
 
     #[test]
@@ -4328,114 +3105,8 @@ mod tests {
             config.plugins.opts["edit"]["edit_lines"],
             serde_json::json!(true)
         );
-        assert!(config.agent.disabled_tools.is_empty());
     }
 
-    #[test]
-    fn permissions_mcp_per_tool_allow() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_global_permissions(
-            dir.path(),
-            "[mcp.deepwiki]\nallow = [\"search\", \"fetch\"]\n",
-        );
-        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
-        assert_eq!(perms.rules.len(), 2);
-        assert!(perms.rules.iter().any(|r| r.tool
-            == ToolKey::McpTool {
-                server: "deepwiki".into(),
-                tool: "search".into()
-            }
-            && r.effect == Effect::Allow));
-        assert!(perms.rules.iter().any(|r| r.tool
-            == ToolKey::McpTool {
-                server: "deepwiki".into(),
-                tool: "fetch".into()
-            }
-            && r.effect == Effect::Allow));
-    }
-
-    #[test]
-    fn permissions_mcp_deny_rules() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_global_permissions(dir.path(), "[mcp.github]\ndeny = [\"admin_delete\"]\n");
-        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
-        assert_eq!(perms.rules.len(), 1);
-        assert_eq!(
-            perms.rules[0].tool,
-            ToolKey::McpTool {
-                server: "github".into(),
-                tool: "admin_delete".into()
-            }
-        );
-        assert_eq!(perms.rules[0].effect, Effect::Deny);
-    }
-
-    #[test]
-    fn permissions_mcp_dotted_tool_name_rejected() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_global_permissions(dir.path(), "[mcp.myserver]\nallow = [\"web.search\"]\n");
-        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
-        assert_eq!(perms.rules.len(), 0, "dotted tool name should be rejected");
-    }
-
-    #[test]
-    fn permissions_mcp_default_allow() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_global_permissions(
-            dir.path(),
-            "default = \"deny\"\n\n[mcp.exa]\ndefault = \"allow\"\n",
-        );
-        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
-        assert_eq!(
-            perms.tool_defaults.get(&ToolKey::McpServer {
-                server: "exa".into()
-            }),
-            Some(&DefaultEffect::Allow),
-            "MCP server default should be extracted"
-        );
-    }
-
-    #[test]
-    fn permissions_mcp_default_prompt() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_global_permissions(
-            dir.path(),
-            "[mcp.exa]\ndefault = \"prompt\"\nallow = [\"search\"]\n",
-        );
-        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
-        assert_eq!(
-            perms.tool_defaults.get(&ToolKey::McpServer {
-                server: "exa".into()
-            }),
-            Some(&DefaultEffect::Prompt),
-            "MCP server default = prompt should be extracted"
-        );
-        assert_eq!(perms.rules.len(), 1);
-        assert_eq!(
-            perms.rules[0].tool,
-            ToolKey::McpTool {
-                server: "exa".into(),
-                tool: "search".into()
-            }
-        );
-    }
-
-    #[test]
-    fn empty_tool_key_sections_ignored() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_global_permissions(dir.path(), "[\"\"]\ndefault = \"allow\"\nallow = [\"x\"]\n");
-        let perms = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
-        assert!(perms.rules.is_empty());
-        assert!(perms.tool_defaults.is_empty());
-    }
-
-    // Setting an environment variable is only sound while no other thread
     // reads the environment at the same time, and the test runner is what
     // holds that up: `just test` runs `cargo nextest`, which gives every test
     // its own process. Under plain `cargo test` these tests share one process

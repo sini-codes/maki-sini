@@ -9,7 +9,6 @@ use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
 
-use maki_agent::AgentMode;
 use maki_agent::mcp::test_support::stub_session;
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{
@@ -59,22 +58,8 @@ const EDITED_A: &str = "aaa";
 const EDITED_B: &str = "bbb";
 const OPEN_TARGET: &str = "notes.txt";
 const OPEN_ORIGINAL: &str = "hello\n";
-const PLAN_FILE: &str = "plan.md";
 const FILE_WRITE_FAILED: &str = "file write failed";
-const OPEN_REFUSED: &str = "refused";
-const BLOCKING_READ_HOOK: &str =
-    r#"maki.api.set_slot("tool.read.input", function() return nil, "blocked" end)"#;
-/// Points reads at a file that exists, so the read tool says yes.
-const REWRITING_READ_HOOK: &str = concat!(
-    r#"maki.api.set_slot("tool.read.input", function(prev, input) input.path = ""#,
-    env!("CARGO_MANIFEST_DIR"),
-    r#"/Cargo.toml" return input end)"#
-);
-const WILDCARD_INPUT_HOOK: &str =
-    r#"maki.api.set_slot("tool.*.input", function(prev, input) return input end)"#;
 const NO_POLICY: &str = "";
-const LIST_HOOK: &str =
-    r#"maki.api.set_slot("tool.list.input", function(prev, input) return input end)"#;
 const RUNTIME_ERROR: &str = "RuntimeError";
 const MADE_DIR: &str = "made/deep";
 const OPEN_APPEND_REFUSED: &str = "write tool has no append option";
@@ -227,7 +212,7 @@ fn exec_code(reg: &ToolRegistry, ctx: &ToolContext, code: &str) -> Result<String
 /// One seam for every scenario: `shape` sets whatever the case is about
 /// (audience, workflow, MCP, host tools) on an otherwise stock context.
 fn shaped_ctx(reg: &Arc<ToolRegistry>, shape: impl FnOnce(&mut ToolContext)) -> ToolContext {
-    let mut ctx = stub_ctx(&AgentMode::Build);
+    let mut ctx = stub_ctx();
     ctx.registry = Arc::clone(reg);
     shape(&mut ctx);
     ctx
@@ -393,23 +378,7 @@ fn open_append_is_refused_when_the_write_tool_cannot_append() {
     assert_eq!(content, OPEN_ORIGINAL);
 }
 
-/// `open()` reads the file itself, so it cannot follow a hook that points the
-/// read somewhere else. Refusing is the only answer that never hands the
-/// script a file the hook steered it away from.
-#[test_case::test_case(BLOCKING_READ_HOOK ; "blocking_hook")]
-#[test_case::test_case(REWRITING_READ_HOOK ; "rewriting_hook")]
-#[test_case::test_case(WILDCARD_INPUT_HOOK ; "wildcard_hook")]
-fn open_reads_are_refused_while_the_read_tool_is_hooked(policy: &str) {
-    let code = format!(
-        "try:\n    out = open(path).read()\nexcept OSError:\n    out = '{OPEN_REFUSED}'\nout"
-    );
-    let (out, _) = run_on_file(&code, policy, |_| {}, &[]);
-    let out = out.expect("the refusal must reach the script as OSError");
-    assert!(out.contains(OPEN_REFUSED), "got: {out}");
-}
-
 #[test_case::test_case(|ctx| ctx.audience = ToolAudience::RESEARCH_SUB ; "write_tool_not_callable")]
-#[test_case::test_case(|ctx| ctx.mode = AgentMode::Plan(PLAN_FILE.into()) ; "plan_mode_blocks_the_write_tool")]
 fn open_for_writing_is_refused_where_the_write_tool_is(shape: fn(&mut ToolContext)) {
     let (out, content) = run_on_file("open(path, 'w').write('x')", NO_POLICY, shape, &[]);
     let err = out.expect_err("the write must be refused");
@@ -419,7 +388,6 @@ fn open_for_writing_is_refused_where_the_write_tool_is(shape: fn(&mut ToolContex
 
 /// Loud on purpose, since `os.path.exists` would turn an `OSError` into False.
 /// mkdir looks before it creates, so it needs the list tool too.
-#[test_case::test_case("os.path.exists(path)", LIST_HOOK, &[] ; "list_tool_hooked")]
 #[test_case::test_case("os.path.exists(path)", NO_POLICY, &["list"] ; "list_tool_disabled")]
 #[test_case::test_case("os.makedirs(path + '.d', exist_ok=True)", NO_POLICY, &["list"] ; "mkdir_with_list_tool_disabled")]
 fn os_metadata_is_refused_where_the_list_tool_is(code: &str, policy: &str, disabled: &[&str]) {
@@ -430,7 +398,6 @@ fn os_metadata_is_refused_where_the_list_tool_is(code: &str, policy: &str, disab
 
 /// `build_mode` also proves metadata is served, as a refused `isdir` would raise.
 #[test_case::test_case(|_| {}, true ; "build_mode")]
-#[test_case::test_case(|ctx| ctx.mode = AgentMode::Plan(PLAN_FILE.into()), false ; "plan_mode_blocks_the_write_tool")]
 #[test_case::test_case(|ctx| ctx.audience = ToolAudience::RESEARCH_SUB, false ; "write_tool_not_callable")]
 fn os_makedirs_goes_where_the_write_tool_would(shape: fn(&mut ToolContext), made: bool) {
     let code = format!(
@@ -611,7 +578,6 @@ fn event_ctx(reg: &Arc<ToolRegistry>) -> (ToolContext, UnboundedReceiver<maki_ag
     let (tx, rx) = unbounded_channel::<maki_agent::Envelope>();
     let event_tx = maki_agent::EventSender::new(tx, 0);
     let mut ctx = maki_agent::tools::test_support::stub_ctx_with(
-        &AgentMode::Build,
         Some(&event_tx),
         Some(SCRIPT_TOOL_ID),
     );

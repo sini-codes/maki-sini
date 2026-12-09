@@ -17,12 +17,11 @@ use clap::ValueEnum;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 use maki_agent::headless::{self, BackgroundMode, InteractiveHandle, InteractiveParams};
-use maki_agent::permissions::PluginRuleStore;
 use maki_agent::session::Resumed;
 use maki_agent::tools::QUESTION_TOOL_NAME;
 use maki_agent::{
-    AgentConfig, AgentEvent, AgentInput, AgentMode, DoneReason, Envelope, HostPrompt, ImageSource,
-    InputSource, PermissionsConfig, SteerKind,
+    AgentConfig, AgentEvent, AgentInput, DoneReason, Envelope, HostPrompt, ImageSource,
+    InputSource, SteerKind,
 };
 use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD};
@@ -243,12 +242,10 @@ pub struct PrintParams {
     pub format: OutputFormat,
     pub verbose: bool,
     pub config: AgentConfig,
-    pub permissions_config: PermissionsConfig,
     pub timeouts: maki_providers::Timeouts,
     pub lua_handle: EventHandle,
     pub defaults: SessionDefaults,
     pub model_policy: Arc<ModelPolicy>,
-    pub plugin_rules: Arc<PluginRuleStore>,
     pub project_config: ProjectConfig,
     pub host_prompt: HostPrompt,
     /// Which session this run continues and writes under, and where. Resolved
@@ -272,12 +269,10 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         format,
         verbose,
         config,
-        permissions_config,
         timeouts,
         lua_handle,
         defaults,
         model_policy,
-        plugin_rules,
         project_config,
         host_prompt,
         resumed,
@@ -313,7 +308,6 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
     let (handle, mut events) = headless::spawn_interactive(InteractiveParams {
         model: model.clone(),
         config,
-        permissions_config,
         timeouts,
         prompt_slots: Arc::new(prompt_slots),
         excluded_tools: vec![QUESTION_TOOL_NAME],
@@ -321,13 +315,10 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         initial_wd,
         resumed,
         claim,
-        yolo: false,
         unattended: true,
         host_prompt,
         defaults,
         model_policy,
-        plugin_rules,
-        project_config,
         local_tools: Default::default(),
         background: BackgroundMode::from_wait(background_wait),
         stop: interrupt.stop(),
@@ -345,14 +336,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
     // One prompt, then the input ends. A session that never connected has
     // already said why on the event stream.
     let _ = input_tx.send(
-        AgentInput::from_defaults(
-            prompt,
-            AgentMode::Build,
-            images,
-            defaults,
-            InputSource::Headless,
-        )
-        .into(),
+        AgentInput::from_defaults(prompt, images, defaults, InputSource::Headless).into(),
     );
     drop(input_tx);
     let start = Instant::now();
@@ -428,8 +412,6 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
             | AgentEvent::CompactionStarted
             | AgentEvent::CompactionDone { .. }
             | AgentEvent::AuthRequired
-            | AgentEvent::AllowedByPlugin { .. }
-            | AgentEvent::PermissionRequest { .. }
             | AgentEvent::SubagentHistory { .. }
             | AgentEvent::ToolSnapshot { .. }
             | AgentEvent::ToolHeaderSnapshot { .. }

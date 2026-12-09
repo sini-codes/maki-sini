@@ -15,11 +15,10 @@
 //! and there is no side state to drift out of sync.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 
 use maki_providers::{Message, Model};
-use maki_storage::frame::{FactsUpdate, LiveFacts, PlanChange, PromptFacts, StoredFrame};
+use maki_storage::frame::{FactsUpdate, LiveFacts, PromptFacts, StoredFrame};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use strum::IntoEnumIterator;
@@ -33,7 +32,6 @@ use crate::tools::{BoxFuture, RequestTools, ToolRegistry};
 
 const UPDATE_OPEN: &str = "<context-update>\nThis changed since the conversation started and replaces what the system prompt says about it.\n\n";
 const UPDATE_CLOSE: &str = "\n</context-update>";
-pub(crate) const PLAN_ENDED: &str = "Plan mode ended. You may edit files again.";
 const INSTRUCTIONS_GONE: &str = "No project instructions apply anymore.";
 const FINGERPRINT_BYTES: usize = 16;
 pub(crate) const FRAME_REBUILT: &str =
@@ -353,23 +351,9 @@ fn wrap_update(parts: &[String]) -> String {
     format!("{UPDATE_OPEN}{}{UPDATE_CLOSE}", parts.join("\n\n"))
 }
 
-fn plan_text(plan_path: &Path, prompts: &ResolvedPrompts) -> String {
-    let vars = Vars::new().set("{plan_path}", plan_path.display().to_string());
-    prompts.render(PromptId::Plan, &vars, "").trim().to_owned()
-}
-
-/// The update entering plan mode sends, exactly as the model reads it.
-pub fn plan_mode_update(plan_path: &Path, prompts: &ResolvedPrompts) -> String {
-    wrap_update(&[plan_text(plan_path, prompts)])
-}
-
 /// The update that brings the model from `told` to `now`, if anything
 /// changed. It says only what changed, and stores only that.
-pub(crate) fn context_update(
-    told: &LiveFacts,
-    now: &LiveFacts,
-    prompts: &ResolvedPrompts,
-) -> Option<Message> {
+pub(crate) fn context_update(told: &LiveFacts, now: &LiveFacts) -> Option<Message> {
     let update = told.changes_to(now);
     if update.is_empty() {
         return None;
@@ -391,11 +375,6 @@ pub(crate) fn context_update(
             format!("Project instructions now read:{instructions}")
         });
     }
-    match &update.plan {
-        Some(PlanChange::Entered(path)) => parts.push(plan_text(path, prompts)),
-        Some(PlanChange::Ended) => parts.push(PLAN_ENDED.to_owned()),
-        None => {}
-    }
     for (key, content) in &update.hints {
         parts.push(match content {
             Some(content) => format!("Updated `{key}`:\n{}", content.trim()),
@@ -407,8 +386,6 @@ pub(crate) fn context_update(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use maki_providers::test_support::isolated_home;
 
     use super::super::history::{HistorySnapshot, SharedMessages};
@@ -450,20 +427,19 @@ mod tests {
 
     #[test]
     fn unchanged_facts_tell_nothing() {
-        assert!(context_update(&facts(), &facts(), &ResolvedPrompts::default()).is_none());
+        assert!(context_update(&facts(), &facts()).is_none());
     }
 
     #[test_case(|f: &mut LiveFacts| prompt(f).date = NEXT_DATE.into(), NEXT_DATE ; "date")]
     #[test_case(|f: &mut LiveFacts| prompt(f).model = "openai/gpt-6".into(), "openai/gpt-6" ; "model")]
     #[test_case(|f: &mut LiveFacts| prompt(f).cwd = "/other".into(), "/other" ; "cwd")]
-    #[test_case(|f: &mut LiveFacts| f.plan = Some(PathBuf::from("/plans/p.md")), "/plans/p.md" ; "plan_on")]
     #[test_case(|f: &mut LiveFacts| { prompt(f).hints.insert(HINT_KEY.into(), "tags: c".into()); }, "tags: c" ; "hint_changed")]
     #[test_case(|f: &mut LiveFacts| prompt(f).hints.clear(), HINT_KEY ; "hint_removed")]
     #[test_case(|f: &mut LiveFacts| prompt(f).instructions.clear(), INSTRUCTIONS_GONE ; "instructions_gone")]
     fn changed_fact_is_told(change: fn(&mut LiveFacts), says: &str) {
         let mut now = facts();
         change(&mut now);
-        let update = context_update(&facts(), &now, &ResolvedPrompts::default()).unwrap();
+        let update = context_update(&facts(), &now).unwrap();
         let mut heard = facts();
         heard.apply(update.facts_update().unwrap());
         assert_eq!(heard, now);

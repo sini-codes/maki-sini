@@ -14,8 +14,8 @@ use maki_agent::agent::tool_dispatch;
 use maki_agent::tools::test_support::{stub_ctx_with, stub_seed};
 use maki_agent::tools::{CallOrigin, ToolContext, ToolRegistry};
 use maki_agent::{
-    AgentEvent, AgentMode, AgentSeed, CallScope, CancelToken, Envelope, EventSender,
-    SessionMailbox, SharedBuf, ToolDoneEvent,
+    AgentEvent, AgentSeed, CallScope, CancelToken, Envelope, EventSender, SessionMailbox,
+    SharedBuf, ToolDoneEvent,
 };
 use maki_lua::test_support::{runtime, wait_next, wait_reply};
 use maki_lua::{EventHandle, MoveOutcome, PluginHost, SessionEndReason, UiAction};
@@ -62,11 +62,7 @@ pub fn call_ctx(
     call_id: &str,
 ) -> (ToolContext, UnboundedReceiver<Envelope>) {
     let (tx, events) = unbounded_channel();
-    let mut ctx = stub_ctx_with(
-        &AgentMode::Build,
-        Some(&EventSender::new(tx, 0)),
-        Some(call_id),
-    );
+    let mut ctx = stub_ctx_with(Some(&EventSender::new(tx, 0)), Some(call_id));
     let scope = Arc::new(CallScope::new(call_id.to_owned(), run));
     ctx.cancel = scope.cancel().clone();
     ctx.call = Some(scope);

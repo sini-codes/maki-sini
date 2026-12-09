@@ -17,13 +17,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
-use maki_agent::permissions::{LayerAnswer, LayerVerdict, PluginRuleStore};
 use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
-use maki_agent::tools::hook::Verdict;
 use maki_agent::tools::schema::{ParamSchema, validate};
 use maki_agent::tools::{
-    HeaderResult, MovedCall, PermissionScopes, RegistryError, Tool, ToolLive, ToolRegistry,
-    ToolSource,
+    HeaderResult, MovedCall, RegistryError, Tool, ToolLive, ToolRegistry, ToolSource,
 };
 use maki_agent::{
     AgentSeed, BufferSnapshot, CallScope, Cutter, SessionEndReason, SessionMailbox, SharedBuf,
@@ -60,26 +57,16 @@ use crate::api::fs::publish_walks;
 use crate::api::keymap::KeymapReader;
 use crate::api::keymap::{KeybindTicket, KeymapStore, KeymapWriter, release_cursor, release_mode};
 use crate::api::options::{PluginOptionSpecs, PluginOpts, collect_plugin_options};
-use crate::api::plan::{
-    PlanRowHandlers, RowHandler, RowOwners, clear_plugin_rows, clear_session_rows,
-    install_row_handlers, row_handler_opts, rows_from_table, rows_to_table,
-};
-use crate::api::slot::{
-    ChainObserver, LayerCost, LayeredTools, PERMISSION_PROMPT_SLOT, PLAN_FORM_ACTIONS_SLOT,
-    PLAN_FORM_SLOT, SlotLayer, SlotStore, layer_plugins, run_host_chain, run_host_chain_with,
-};
-use crate::api::tool::{
-    DeclaredReach, LuaTool, PendingRules, PendingTool, PendingTools, ToolCallReply, resolve_rules,
-};
+use crate::api::slot::{LayerCost, SlotLayer, SlotStore};
+use crate::api::tool::{DeclaredReach, LuaTool, PendingTool, PendingTools, ToolCallReply};
 use crate::api::ui::buf::{BufHandle, BufferStore};
 use crate::api::ui::marks::{InputRuleStore, InputRulesReader};
 use crate::api::ui::{HintStore, WinStore, clear_session_hints, publish_hint_snapshot};
 use crate::api::util::command::{CommandHandlerMap, HintWriter, publish_command_snapshot};
 use crate::api::util::command::{
-    LuaCommandReader, LuaCommandWriter, PlanActionOutcome, PlanFormRow, PlanMenu, UiAction,
-    as_plugin_load, ui_send,
+    LuaCommandReader, LuaCommandWriter, UiAction, as_plugin_load, ui_send,
 };
-use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json_within};
+use crate::api::util::convert::json_to_lua;
 use crate::api::util::ctx::{DeadlineExpire, LuaCtx, RestoreCtx};
 use crate::api::util::pair::{Pair, err_pair};
 use crate::api::util::setup::ConfigStore;
@@ -166,35 +153,7 @@ static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 /// and a wrongly killed restore loses the tool's rendered output.
 const RESTORE_ITEM_TIMEOUT: Duration = Duration::from_secs(60);
 const TURN_END_EVENT: &str = "TurnEnd";
-const ASK_FIELD: &str = "ask";
-/// Cap on the last delivery pass a scope makes before it reaps its jobs. A job
-/// printing faster than we deliver always has another event queued, so an
-/// unbounded pass would never reach the reap.
 const FINAL_DRAIN_BUDGET: usize = 256;
-/// Wall clock the `ui.plan_form*` chains get, together, before the host stops
-/// waiting and opens the built-in form, generous because a layer may shell out
-/// or fetch before it decides. It rules out a parked layer stranding the user
-/// with a finished plan and no surface for it.
-///
-/// One budget covers both chains a draft fires, so this is also the whole
-/// wait the user can see and the number the UI's own fallback is derived
-/// from. Two budgets would add up to a host worst case no reader of either
-/// constant could predict.
-pub const PLAN_FORM_SLOT_DEADLINE: Duration = Duration::from_secs(5);
-/// What layering either `ui.plan_form*` chain costs. A layer decides what the
-/// menu says and what pressing Enter on a row does, up to a build-mode turn
-/// with every tool behind it, and it can keep a built-in row's wording while
-/// swapping the outcome under it. No narrower price would be honest.
-const PLAN_FORM_COST: LayerCost<'static> = LayerCost::TOTAL;
-/// Wall clock a picked plan row's handler gets. The row's built-in action
-/// waits behind it, so a handler that parks for good would cost the user the
-/// outcome the row promised as well as the one the plugin wanted.
-///
-/// The whole budget a pick can take here, so the UI derives its own fallback
-/// from it rather than from a number of its own.
-pub const PLAN_ROW_HANDLER_DEADLINE: Duration = Duration::from_secs(30);
-const PLAN_HANDLERS_MISSING_ERR: &str = "plan row handlers not initialized";
-const PLAN_HANDLER_GONE_ERR: &str = "plan row handler was reaped";
 const NO_PLUGIN_HOST: &str = "no plugin host is running this code";
 const SPAWN_QUEUE_NOT_INIT: &str = "spawn queue not initialized";
 const QUEUE_RX_TAKEN: &str = "a queue's receiver is taken once, by the dispatcher";
@@ -396,32 +355,6 @@ enum PluginLoad<'a> {
     Function { function: Function, argument: Table },
 }
 
-/// One firing of a host-owned slot, as the call being filtered described it.
-pub(crate) struct HookRun {
-    /// Innermost first, run as one chain. See [`run_host_chain`].
-    pub slots: Vec<String>,
-    pub cost: LayerCost<'static>,
-    /// The filtered call's own cancellation and window. The chain runs on the
-    /// Lua thread, so without them nothing here knows when the caller stopped
-    /// waiting, and a layer that parks outlives the call it filters.
-    pub cancel: CancelToken,
-    pub deadline: Instant,
-    pub value: Value,
-    pub call: Value,
-    /// Only a tool input can be put in front of the user, so anywhere else an
-    /// `ask` is dropped and a rewrite next to it still lands.
-    pub may_ask: bool,
-}
-
-/// One call that would have prompted, for the `permission.prompt` chain.
-pub(crate) struct PromptRun {
-    pub cost: LayerCost<'static>,
-    pub cancel: CancelToken,
-    pub deadline: Instant,
-    pub req: Value,
-    pub ctx: Box<LuaCtx>,
-}
-
 /// Answer to a [`MoveRequest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoveOutcome {
@@ -493,59 +426,11 @@ pub enum Request {
         /// See [`under_inflight_slot`].
         nested: bool,
     },
-    /// Fires when the user picks a plugin row on the plan form. The row is
-    /// named by its position in the menu the chain built for that session,
-    /// plus the generation that menu was published with, so a pick only ever
-    /// reaches the handlers of the menu the user was looking at.
-    RunPlanAction {
-        session: String,
-        generation: u64,
-        row: usize,
-        /// Absolute plan path.
-        path: String,
-        /// Value of the form's "parallel" checkbox when the user picked the row.
-        parallel: bool,
-        /// Whether the row's built-in action still runs, and if not, whether
-        /// that was the handler's decision or the host failing to take the
-        /// pick at all.
-        reply: oneshot::Sender<PlanActionOutcome>,
-    },
-    /// Fires the two `ui.plan_form*` chains for a session whose plan just
-    /// landed: whether the built-in form opens, and with which rows.
-    OpenPlanForm {
-        path: String,
-        session: String,
-        /// The UI's request number, which the menu answers with as its
-        /// generation.
-        request: u64,
-        /// The rows the host proposes, i.e. the bottom of the actions chain.
-        rows: Vec<PlanFormRow>,
-        /// The menu to draw, or `None` when a layer took the form over.
-        reply: oneshot::Sender<Option<PlanMenu>>,
-    },
     ComputeHeader {
         plugin: Arc<str>,
         tool: Arc<str>,
         input: Value,
         reply: oneshot::Sender<HeaderResult>,
-    },
-    ComputePermissionScopes {
-        plugin: Arc<str>,
-        tool: Arc<str>,
-        input: Value,
-        reply: oneshot::Sender<Option<PermissionScopes>>,
-    },
-    /// A host-owned slot chain (`tool.<name>.input`, `tool.<name>.output`,
-    /// `agent.*`). Only sent when the slot has layers, so the idle case never
-    /// reaches the request loop at all.
-    RunHook {
-        run: HookRun,
-        reply: oneshot::Sender<Verdict>,
-    },
-    /// The `permission.prompt` chain, sent only when it has layers.
-    RunPrompt {
-        run: PromptRun,
-        reply: oneshot::Sender<Option<LayerAnswer>>,
     },
     ClearPlugin {
         plugin: Arc<str>,
@@ -2495,25 +2380,8 @@ pub(crate) fn host_senders(
 /// - [`until_abandoned`], the only thing that ends code parked in an await,
 ///   which runs no Lua for the watchdog to interrupt.
 ///
-/// Four properties one call away, so a request handler cannot pick up three and
-/// quietly miss the fourth. `Err` says why the wait ended, never how the code
-/// fared.
-async fn run_awaited<F: Future>(
-    lua: &Lua,
-    gate: &Rc<InflightGate>,
-    cancel: CancelToken,
-    deadline: Instant,
-    fut: F,
-) -> Result<F::Output, &'static str> {
-    covered(
-        Some(GateGuard::hold_only(gate)),
-        run_abandonable(lua, cancel, Some(deadline), fut),
-    )
-    .await
-}
-
-/// [`run_awaited`] without the drain hold, for code a reload must not wait
-/// on, yet that still ends with its caller's cancel and deadline.
+/// Runs code that a reload must not wait on, yet that still ends with its
+/// caller's cancel and deadline.
 async fn run_abandonable<F: Future>(
     lua: &Lua,
     cancel: CancelToken,
@@ -2632,8 +2500,6 @@ async fn run_host_hook(lua: &Lua, hook: HostHook) {
                 .await;
             with_jobs(lua, |store| store.kill_session(lua, end.session));
             BackgroundTasks::of(lua).end_session(end.session);
-            // Nothing can pick from this session's plan form again.
-            clear_session_rows(lua, &end.session.to_string());
             clear_session_hints(lua, end.session);
             if let Some((_, reply)) = end.wait {
                 let _ = reply.send(());
@@ -3777,7 +3643,6 @@ struct ToolKeys {
     header: Option<RegistryKey>,
     restore: Option<RegistryKey>,
     start: Option<RegistryKey>,
-    permission_scopes: Option<RegistryKey>,
     describe: Option<RegistryKey>,
 }
 
@@ -3789,7 +3654,6 @@ impl ToolKeys {
             header,
             restore,
             start,
-            permission_scopes,
             describe,
         } = self;
         let keys = [
@@ -3797,7 +3661,6 @@ impl ToolKeys {
             ("header", header),
             ("restore", restore),
             ("start", start),
-            ("permission_scopes", permission_scopes),
             ("describe", describe),
         ];
         for (slot, key) in keys {
@@ -3827,7 +3690,6 @@ struct LuaRuntime {
     _watchdog: Watchdog,
     lua: Lua,
     pending: PendingTools,
-    plugin_rules: Arc<PluginRuleStore>,
     plugins: PluginMap,
     live_tasks: LiveTasks,
     warm_tools: WarmTools,
@@ -3850,8 +3712,6 @@ impl LuaRuntime {
         keymap_writer: KeymapWriter,
         hint_writer: HintWriter,
         jit: bool,
-        plugin_rules: Arc<PluginRuleStore>,
-        layered: Arc<LayeredTools>,
     ) -> Result<Self, PluginError> {
         let lua = Lua::new();
         let jit = jit && unsafe { ffi::luau_codegen_supported() != 0 };
@@ -3893,22 +3753,13 @@ impl LuaRuntime {
         lua.set_app_data(PluginOptionSpecs::default());
         lua.set_app_data(crate::api::pack::PackDeclarations::default());
         lua.set_app_data(AutocmdStore::default());
-        lua.set_app_data(SlotStore::new(Arc::clone(&layered)));
-        registry.set_hook(crate::hook::SlotHook {
-            tx: tx.clone(),
-            layered: Arc::clone(&layered),
-        });
-        registry.set_agent_hook(crate::hook::SlotHook {
-            tx: tx.clone(),
-            layered,
-        });
+        lua.set_app_data(SlotStore::default());
         lua.set_app_data(KeymapStore::new());
         lua.set_app_data(ActionStore::default());
         lua.set_app_data(keymap_writer);
         lua.set_app_data(HintStore::new());
         lua.set_app_data(WinStore::default());
         lua.set_app_data(hint_writer);
-        lua.set_app_data(PlanRowHandlers::default());
         lua.set_app_data(Arc::clone(&registry));
 
         let plugins: PluginMap = Rc::new(RefCell::new(HashMap::new()));
@@ -3949,7 +3800,6 @@ impl LuaRuntime {
             _watchdog: watchdog,
             lua,
             pending,
-            plugin_rules,
             plugins,
             live_tasks,
             warm_tools: Rc::new(RefCell::new(VecDeque::new())),
@@ -4000,9 +3850,6 @@ impl LuaRuntime {
         if let Some(mut store) = self.lua.app_data_mut::<SlotStore>() {
             store.clear_plugin(name);
         }
-        // A row stays on screen with the layer that drew it gone, but its
-        // handler captured the permissions the user just revoked.
-        clear_plugin_rows(&self.lua, name);
         clear_plugin_actions(&self.lua, name);
         release_mode(&self.lua, name);
         release_cursor(&self.lua, name);
@@ -4273,9 +4120,6 @@ impl LuaRuntime {
         );
         self.discard_pending(stale);
 
-        // Scoped to this load so a failed load simply drops its rules; only a
-        // successful load commits them to the store.
-        let pending_rules: PendingRules = Arc::default();
         let pack_ops_checkpoint = with_packs(&self.lua, |packs| packs.pending.len());
 
         let require_root = plugin_dir.as_ref().and_then(|dir| match config {
@@ -4285,7 +4129,6 @@ impl LuaRuntime {
         let maki = create_maki_global(
             &self.lua,
             Arc::clone(&self.pending),
-            Arc::clone(&pending_rules),
             Owner {
                 name: Arc::clone(&name),
                 authority,
@@ -4408,12 +4251,6 @@ impl LuaRuntime {
             });
         }
 
-        // After `replace_plugin`, so a rule may name a tool this very load
-        // registered.
-        let declared =
-            std::mem::take(&mut *pending_rules.lock().unwrap_or_else(|e| e.into_inner()));
-        let rules = resolve_rules(&self.registry, &name, &permissions, declared);
-
         let keys: HashMap<Arc<str>, ToolKeys> = pending
             .into_iter()
             .map(|t| {
@@ -4425,15 +4262,11 @@ impl LuaRuntime {
                         header: t.header_key,
                         restore: t.restore_key,
                         start: t.start_key,
-                        permission_scopes: t
-                            .permission
-                            .and_then(|p| p.into_scopes()?.callback_key()),
                         describe: t.describe_key,
                     },
                 )
             })
             .collect();
-        self.plugin_rules.replace(&name, rules);
         self.plugins.borrow_mut().insert(
             Arc::clone(&name),
             PluginOwner {
@@ -4474,7 +4307,6 @@ impl LuaRuntime {
     fn clear_plugin(&mut self, plugin: &str) {
         self.registry.clear_plugin(plugin);
         maki_providers::plugin::discard(plugin);
-        self.plugin_rules.remove(plugin);
         if let Some(queue) = self.lua.app_data_ref::<DeferQueue>() {
             queue.cancel_plugin(plugin);
         }
@@ -4516,47 +4348,6 @@ impl LuaRuntime {
 
     fn evict_warm(&self, tool_use_id: &str) {
         self.warm_tools.borrow_mut().retain(|w| w.id != tool_use_id);
-    }
-
-    async fn compute_permission_scopes(
-        &self,
-        plugin: &str,
-        tool: &str,
-        input: Value,
-    ) -> Option<PermissionScopes> {
-        let (func, lua_input) = plugin_fn(
-            &self.lua,
-            &self.plugins,
-            plugin,
-            tool,
-            "permission_scopes",
-            |tk| tk.permission_scopes.as_ref(),
-            &input,
-        )?;
-        let result: LuaValue = match run_detached(&self.lua, func.call_async(lua_input)).await {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(plugin, tool, error = %e, "permission_scopes callback failed");
-                return None;
-            }
-        };
-        let table = match result {
-            LuaValue::Table(t) => t,
-            _ => return None,
-        };
-        let scopes_table: mlua::Table = table.get("scopes").ok()?;
-        let mut scopes = Vec::new();
-        for (_, s) in scopes_table.pairs::<usize, String>().flatten() {
-            scopes.push(s);
-        }
-        if scopes.is_empty() {
-            return None;
-        }
-        let force_prompt: bool = table.opt_bool("force_prompt").unwrap_or(false);
-        Some(PermissionScopes {
-            scopes,
-            force_prompt,
-        })
     }
 
     async fn run_init_lua(
@@ -4618,69 +4409,6 @@ impl LuaRuntime {
             None,
         )
         .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_plan_action(
-        &self,
-        gate: &Rc<InflightGate>,
-        session: String,
-        generation: u64,
-        row: usize,
-        path: String,
-        parallel: bool,
-        reply: oneshot::Sender<PlanActionOutcome>,
-    ) {
-        let found = self
-            .lua
-            .app_data_ref::<PlanRowHandlers>()
-            .ok_or(PLAN_HANDLERS_MISSING_ERR)
-            .and_then(|handlers| {
-                let handler = handlers.handler(&session, generation, row)?;
-                let func = self
-                    .lua
-                    .registry_value::<Function>(&handler.key)
-                    .map_err(|_| PLAN_HANDLER_GONE_ERR)?;
-                Ok((Arc::clone(&handler.plugin), func))
-            });
-        let (plugin, func) = match found {
-            Ok(found) => found,
-            Err(reason) => {
-                tracing::warn!(
-                    session,
-                    generation,
-                    row,
-                    reason,
-                    "plan form row pick reached no handler"
-                );
-                let _ = reply.send(PlanActionOutcome::Failed);
-                return;
-            }
-        };
-        let lua = self.lua.clone();
-        let gate = Rc::clone(gate);
-        spawn_local(async move {
-            let run = async {
-                let opts = row_handler_opts(&lua, &session, &path, parallel)?;
-                func.call_async::<LuaValue>(opts).await
-            };
-            // Handler-then-action: the row's built-in outcome follows unless
-            // the handler answered `false` or failed.
-            let deadline = Instant::now() + PLAN_ROW_HANDLER_DEADLINE;
-            let outcome = match run_awaited(&lua, &gate, CancelToken::none(), deadline, run).await {
-                Ok(Ok(LuaValue::Boolean(false))) => PlanActionOutcome::Vetoed,
-                Ok(Ok(_)) => PlanActionOutcome::Proceed,
-                Ok(Err(e)) => {
-                    tracing::warn!(plugin = %plugin, row, error = %strip_traceback(&e), "plan form row handler failed");
-                    PlanActionOutcome::Failed
-                }
-                Err(reason) => {
-                    tracing::warn!(plugin = %plugin, row, reason, "plan form row handler abandoned");
-                    PlanActionOutcome::Failed
-                }
-            };
-            let _ = reply.send(outcome);
-        });
     }
 
     fn click_tool(
@@ -5234,377 +4962,6 @@ fn layer_delegation<'a>(
     }
 }
 
-/// The event both `ui.plan_form*` chains see: which draft landed, and whose.
-fn plan_form_event(lua: &Lua, path: &str, session: &str) -> mlua::Result<MultiValue> {
-    let ev = lua.create_table()?;
-    ev.set("path", path)?;
-    ev.set("session", session)?;
-    Ok(MultiValue::from_vec(vec![LuaValue::Table(ev)]))
-}
-
-/// A `ui.plan_form*` chain that ended without an answer, logged with the
-/// plugins layering it, since a chain that never came back cannot say which
-/// of them parked.
-fn plan_chain_abandoned(lua: &Lua, slot: &str, reason: &str) {
-    tracing::warn!(
-        slot,
-        plugins = %layer_plugins(lua, slot),
-        reason,
-        "plan form slot chain abandoned, falling back to the built-in form"
-    );
-}
-
-/// Asks the `ui.plan_form` chain whether the built-in plan form should open
-/// for the draft that just landed. `true` means every layer deferred and the
-/// chain reached the host default.
-///
-/// Layering costs [`PLAN_FORM_COST`], and a layer that throws or parks
-/// for good leaves the built-in form, never a dead surface.
-async fn plan_form_opens(
-    lua: &Lua,
-    plugins: &PluginMap,
-    gate: &Rc<InflightGate>,
-    deadline: Instant,
-    args: MultiValue,
-) -> bool {
-    let allow_layer = layer_delegation(lua, plugins, PLAN_FORM_COST);
-    let chain = run_host_chain(lua, &[PLAN_FORM_SLOT], args, &allow_layer);
-    match run_awaited(lua, gate, CancelToken::none(), deadline, chain).await {
-        // `None` is "nothing layered it", so there is nobody else to draw it.
-        Ok(Ok(None)) => true,
-        // The host default hands the event table back, so a chain every layer
-        // deferred through answers truthy. A layer that returns nothing, or
-        // `false`, keeps the form closed and owns the surface.
-        Ok(Ok(Some(values))) => values
-            .into_iter()
-            .next()
-            .is_some_and(|v| !matches!(v, LuaValue::Nil | LuaValue::Boolean(false))),
-        Ok(Err(e)) => {
-            tracing::warn!(
-                slot = PLAN_FORM_SLOT,
-                plugins = %layer_plugins(lua, PLAN_FORM_SLOT),
-                error = %strip_traceback(&e),
-                "plan form slot chain failed"
-            );
-            true
-        }
-        Err(reason) => {
-            plan_chain_abandoned(lua, PLAN_FORM_SLOT, reason);
-            true
-        }
-    }
-}
-
-/// Asks the `ui.plan_form.actions` chain for the menu the form draws, and the
-/// handlers of the plugin rows that came back.
-///
-/// The default answers with {proposed}, the host's own rows, which is also
-/// what a layer that throws, parks for good, or answers off contract leaves
-/// behind. Layering costs [`PLAN_FORM_COST`], since a row decides what
-/// the agent does next.
-async fn plan_form_rows(
-    lua: &Lua,
-    plugins: &PluginMap,
-    gate: &Rc<InflightGate>,
-    deadline: Instant,
-    args: MultiValue,
-    proposed: Vec<PlanFormRow>,
-) -> (Vec<PlanFormRow>, Vec<Option<RowHandler>>) {
-    let allow_layer = layer_delegation(lua, plugins, PLAN_FORM_COST);
-    let host_rows = proposed.clone();
-    // Which layer put which handler in the menu, the one thing the answered
-    // table cannot say on its own.
-    let owners: Arc<Mutex<RowOwners>> = Arc::default();
-    let observer = Arc::clone(&owners);
-    let observe: ChainObserver = Arc::new(move |plugin: &Arc<str>, values: &MultiValue| {
-        if let Some(LuaValue::Table(table)) = values.iter().next() {
-            observer.lock().expect("row owners").observe(plugin, table);
-        }
-    });
-    let answered =
-        match lua.create_function(move |lua, _: MultiValue| rows_to_table(lua, &host_rows)) {
-            Ok(default) => {
-                let chain = run_host_chain_with(
-                    lua,
-                    &[PLAN_FORM_ACTIONS_SLOT],
-                    default,
-                    args,
-                    &allow_layer,
-                    Some(observe),
-                );
-                run_awaited(lua, gate, CancelToken::none(), deadline, chain).await
-            }
-            Err(e) => Ok(Err(e)),
-        };
-    let answered = match answered {
-        Ok(Ok(Some(values))) => match values.into_iter().next() {
-            Some(LuaValue::Table(table)) => {
-                let owners = owners.lock().expect("row owners");
-                rows_from_table(lua, table, &owners)
-                    .inspect_err(|e| {
-                        tracing::warn!(
-                            slot = PLAN_FORM_ACTIONS_SLOT,
-                            plugins = %layer_plugins(lua, PLAN_FORM_ACTIONS_SLOT),
-                            error = %e,
-                            "plan form actions slot answered off contract"
-                        );
-                    })
-                    .ok()
-            }
-            _ => None,
-        },
-        Ok(Ok(None)) => None,
-        Ok(Err(e)) => {
-            tracing::warn!(
-                slot = PLAN_FORM_ACTIONS_SLOT,
-                plugins = %layer_plugins(lua, PLAN_FORM_ACTIONS_SLOT),
-                error = %strip_traceback(&e),
-                "plan form actions slot chain failed"
-            );
-            None
-        }
-        Err(reason) => {
-            plan_chain_abandoned(lua, PLAN_FORM_ACTIONS_SLOT, reason);
-            None
-        }
-    };
-    // A plugin that wants no form keeps `ui.plan_form` closed instead of
-    // answering with an empty menu.
-    answered
-        .filter(|answered| !answered.0.is_empty())
-        .unwrap_or_else(|| (proposed, Vec::new()))
-}
-
-/// Both chains a landed plan fires, under one deadline: they run back to back
-/// for a single wait the user sees, so a budget each would let the host take
-/// twice what either constant says. `None` is a layer having taken the form
-/// over, so the host draws nothing for this draft.
-async fn open_plan_form(
-    lua: &Lua,
-    plugins: &PluginMap,
-    gate: &Rc<InflightGate>,
-    path: String,
-    session: &str,
-    rows: Vec<PlanFormRow>,
-) -> Option<(Vec<PlanFormRow>, Vec<Option<RowHandler>>)> {
-    let deadline = Instant::now() + PLAN_FORM_SLOT_DEADLINE;
-    let args = match plan_form_event(lua, &path, session) {
-        Ok(args) => args,
-        Err(e) => {
-            tracing::warn!(error = %e, "could not build the plan form slot event");
-            return Some((rows, Vec::new()));
-        }
-    };
-    if !plan_form_opens(lua, plugins, gate, deadline, args.clone()).await {
-        return None;
-    }
-    Some(plan_form_rows(lua, plugins, gate, deadline, args, rows).await)
-}
-
-/// Fires a host-owned chain and reads back the one contract every host slot
-/// shares: a table replaces the value, `nil` leaves it alone, and
-/// `nil, reason` stops the call with a reason the model reads. A second value
-/// of `{ ask = reason }` instead escalates the call to the user, with or
-/// without a rewrite in front of it, where [`HookRun::may_ask`] allows it.
-///
-/// Every failure below is a pass-through, because a layer is an opinion about a
-/// call and never a precondition for making it.
-///
-/// [`run_awaited`] is what makes the chain answerable to the call waiting on
-/// it, down to a layer that never comes back ending at the window dispatch
-/// gave it.
-async fn run_hook(
-    lua: &Lua,
-    plugins: &PluginMap,
-    gate: &Rc<InflightGate>,
-    run: HookRun,
-) -> Verdict {
-    let HookRun {
-        slots,
-        cost,
-        cancel,
-        deadline,
-        value,
-        call,
-        may_ask,
-    } = run;
-    let names: Vec<&str> = slots.iter().map(String::as_str).collect();
-    let Some(&slot) = names.first() else {
-        return Verdict::Unchanged;
-    };
-    let args = match (json_to_lua(lua, &value), json_to_lua(lua, &call)) {
-        (Ok(value), Ok(call)) => MultiValue::from_vec(vec![value, call]),
-        _ => return Verdict::Unchanged,
-    };
-    let allow_layer = layer_delegation(lua, plugins, cost);
-    let chain = run_host_chain(lua, &names, args, &allow_layer);
-    let returned = match run_awaited(lua, gate, cancel, deadline, chain).await {
-        Ok(Ok(Some(values))) => values,
-        Ok(Ok(None)) => return Verdict::Unchanged,
-        Ok(Err(e)) => {
-            tracing::warn!(slot, error = %strip_traceback(&e), "slot chain failed");
-            return Verdict::Unchanged;
-        }
-        Err(msg) => {
-            tracing::warn!(slot, reason = msg, "slot chain abandoned");
-            return Verdict::Unchanged;
-        }
-    };
-
-    let mut returned = returned.into_iter();
-    let first = returned.next();
-    let ask = match returned.next() {
-        Some(LuaValue::Table(second)) => match second.opt::<String>(ASK_FIELD) {
-            Ok(reason) => reason,
-            Err(e) => {
-                tracing::warn!(slot, error = %e, "slot answered `ask` with something other than a string");
-                None
-            }
-        },
-        Some(LuaValue::String(reason)) if matches!(first, None | Some(LuaValue::Nil)) => {
-            return Verdict::Denied(reason.to_string_lossy());
-        }
-        _ => None,
-    };
-    let ask = match ask {
-        Some(reason) if !may_ask => {
-            tracing::warn!(
-                slot,
-                reason,
-                "only a tool input layer can ask, so the ask was dropped"
-            );
-            None
-        }
-        ask => ask,
-    };
-    let replaced = match first {
-        Some(table @ LuaValue::Table(_)) => match lua_to_json_within(lua, &table, &value) {
-            // The identity default hands back the value it was given, so a
-            // layer that only deferred returns a table too. Comparing is the
-            // only way to tell that apart from a rewrite, and it keeps the
-            // original `Value` in play instead of a re-encode of it.
-            Ok(replacement) if replacement == value => None,
-            Ok(replacement) => Some(replacement),
-            Err(e) => {
-                tracing::warn!(slot, error = %strip_traceback(&e), "slot returned a table that is not json");
-                None
-            }
-        },
-        None | Some(LuaValue::Nil) => None,
-        Some(other) => {
-            tracing::warn!(
-                slot,
-                returned = other.type_name(),
-                "slot must return a table, nil, or nil plus a reason"
-            );
-            None
-        }
-    };
-    match (ask, replaced) {
-        (Some(reason), input) => Verdict::Ask { reason, input },
-        (None, Some(replacement)) => Verdict::Replaced(replacement),
-        (None, None) => Verdict::Unchanged,
-    }
-}
-
-/// Fires `permission.prompt` for a call that would have prompted. The host
-/// default answers nothing, which is what leaves the call to the real prompt,
-/// and so does every layer failure: a broken layer costs the user a prompt,
-/// never an approval.
-async fn run_prompt(
-    lua: &Lua,
-    plugins: &PluginMap,
-    gate: &Rc<InflightGate>,
-    run: PromptRun,
-) -> Option<LayerAnswer> {
-    let slot = PERMISSION_PROMPT_SLOT;
-    let PromptRun {
-        cost,
-        cancel,
-        deadline,
-        req,
-        ctx,
-    } = run;
-    let (Ok(req), Ok(ctx), Ok(default)) = (
-        json_to_lua(lua, &req),
-        lua.create_userdata(*ctx),
-        lua.create_function(|_, _: MultiValue| Ok(())),
-    ) else {
-        return None;
-    };
-    let args = MultiValue::from_vec(vec![req, LuaValue::UserData(ctx)]);
-    // The answer a layer passes back up still belongs to the layer that
-    // built it, and the chain unwinds innermost first, so the first layer to
-    // return a given table is the one that decided.
-    let decided = Arc::new(Mutex::new(None::<(Table, Arc<str>)>));
-    let observer = Arc::clone(&decided);
-    let observe: ChainObserver = Arc::new(move |plugin: &Arc<str>, values: &MultiValue| {
-        let Some(LuaValue::Table(table)) = values.iter().next() else {
-            return;
-        };
-        let mut decided = observer.lock().expect("prompt decider");
-        if decided.as_ref().is_none_or(|(seen, _)| seen != table) {
-            *decided = Some((table.clone(), Arc::clone(plugin)));
-        }
-    });
-    let allow_layer = layer_delegation(lua, plugins, cost);
-    let names = [slot];
-    let chain = run_host_chain_with(lua, &names, default, args, &allow_layer, Some(observe));
-    let table = match run_awaited(lua, gate, cancel, deadline, chain).await {
-        Ok(Ok(Some(values))) => match values.into_iter().next() {
-            Some(LuaValue::Table(table)) => table,
-            _ => return None,
-        },
-        Ok(Ok(None)) => return None,
-        Ok(Err(e)) => {
-            tracing::warn!(
-                slot,
-                plugins = %layer_plugins(lua, slot),
-                error = %strip_traceback(&e),
-                "slot chain failed, prompting"
-            );
-            return None;
-        }
-        Err(reason) => {
-            tracing::warn!(
-                slot,
-                plugins = %layer_plugins(lua, slot),
-                reason,
-                "slot chain abandoned, prompting"
-            );
-            return None;
-        }
-    };
-    let (_, plugin) = decided
-        .lock()
-        .expect("prompt decider")
-        .take()
-        .filter(|(seen, _)| *seen == table)?;
-    match prompt_answer(&table) {
-        Ok(verdict) => Some(LayerAnswer { plugin, verdict }),
-        Err(e) => {
-            tracing::warn!(slot, %plugin, error = %e, "slot answered off contract, prompting");
-            None
-        }
-    }
-}
-
-/// Reads a `permission.prompt` answer, `{ decision, guidance? }`. The prompt's
-/// own answers like `allow_session` are refused, see [`LayerVerdict`] for why.
-fn prompt_answer(table: &Table) -> mlua::Result<LayerVerdict> {
-    let decision: String = table.get("decision")?;
-    let guidance: Option<String> = table.opt("guidance")?;
-    match decision.as_str() {
-        "allow" => Ok(LayerVerdict::Allow),
-        "deny" => Ok(LayerVerdict::Deny {
-            guidance: guidance.filter(|g| !g.is_empty()),
-        }),
-        other => Err(mlua::Error::runtime(format!(
-            "a permission.prompt layer answers 'allow' or 'deny', not '{other}'"
-        ))),
-    }
-}
-
 /// Sends no `ToolSnapshot` on completion: the preview buf must stay live so
 /// the UI keeps polling it until the handler's own `LiveToolBuf` takes over.
 async fn run_tool_start(
@@ -5807,9 +5164,6 @@ pub(crate) struct LuaThread {
     pub tx: UnboundedSender<Request>,
     pub prio_tx: UnboundedSender<Request>,
     pub moves: UnboundedSender<MoveRequest>,
-    /// Shared with the runtime on the Lua thread, so a handle can answer "is
-    /// anyone layering this" without a roundtrip.
-    pub layered: Arc<LayeredTools>,
     /// Shared with the runtime too: Esc on a plugin task closes its session
     /// from the event loop, with no Lua-thread hop.
     pub background: BackgroundTasks,
@@ -5833,7 +5187,6 @@ pub fn spawn(
     registry: Arc<ToolRegistry>,
     interaction: Interaction,
     jit: bool,
-    plugin_rules: Arc<PluginRuleStore>,
 ) -> Result<LuaThread, PluginError> {
     let (tx, mut rx) = unbounded_channel::<Request>();
     let (prio_tx, mut prio_rx) = unbounded_channel::<Request>();
@@ -5841,8 +5194,6 @@ pub fn spawn(
     let (moves, move_requests) = unbounded_channel::<MoveRequest>();
     let moves_thread = moves.clone();
     let tx_clone = tx.clone();
-    let layered: Arc<LayeredTools> = Arc::default();
-    let layered_thread = Arc::clone(&layered);
     let shutdown: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
     let shutdown_thread = Arc::clone(&shutdown);
     let (init_tx, init_rx) = sync_channel::<Result<(), PluginError>>(1);
@@ -5878,8 +5229,6 @@ pub fn spawn(
                 keymap_writer,
                 hint_writer,
                 jit,
-                plugin_rules,
-                layered_thread,
             ) {
                 Ok(r) => {
                     r.lua.set_app_data(key_lint_thread);
@@ -6123,49 +5472,6 @@ pub fn spawn(
                             maki_providers::plugin::release_granted(&plugin);
                             let _ = reply.send(());
                         }
-                        Request::RunPlanAction {
-                            session,
-                            generation,
-                            row,
-                            path,
-                            parallel,
-                            reply,
-                        } => rt.run_plan_action(
-                            &gate, session, generation, row, path, parallel, reply,
-                        ),
-                        Request::OpenPlanForm {
-                            path,
-                            session,
-                            request,
-                            rows,
-                            reply,
-                        } => {
-                            // Spawned, not awaited: a layer may park, and
-                            // every other session is waiting on this request
-                            // loop.
-                            let lua = rt.lua.clone();
-                            let plugins = Rc::clone(&rt.plugins);
-                            let gate = Rc::clone(&gate);
-                            spawn_local(async move {
-                                let (rows, handlers) =
-                                    open_plan_form(&lua, &plugins, &gate, path, &session, rows)
-                                        .await
-                                        .unzip();
-                                let menu = rows.map(|rows| PlanMenu {
-                                    generation: request,
-                                    rows,
-                                });
-                                // No await after send: newer requests drop this receiver first.
-                                if reply.send(menu).is_ok() {
-                                    install_row_handlers(
-                                        &lua,
-                                        session,
-                                        request,
-                                        handlers.unwrap_or_default(),
-                                    );
-                                }
-                            });
-                        }
                         Request::RunCommand {
                             plugin,
                             command,
@@ -6204,36 +5510,6 @@ pub fn spawn(
                             let res =
                                 compute_header(&rt.lua, &rt.plugins, &plugin, &tool, input).await;
                             let _ = reply.send(res);
-                        }
-                        Request::ComputePermissionScopes {
-                            plugin,
-                            tool,
-                            input,
-                            reply,
-                        } => {
-                            let res = rt.compute_permission_scopes(&plugin, &tool, input).await;
-                            let _ = reply.send(res);
-                        }
-                        Request::RunHook { run, reply } => {
-                            // Spawned rather than awaited: a layer may park,
-                            // and every other session is waiting on this
-                            // request loop.
-                            let lua = rt.lua.clone();
-                            let plugins = Rc::clone(&rt.plugins);
-                            let gate = Rc::clone(&gate);
-                            spawn_local(async move {
-                                let verdict = run_hook(&lua, &plugins, &gate, run).await;
-                                let _ = reply.send(verdict);
-                            });
-                        }
-                        Request::RunPrompt { run, reply } => {
-                            let lua = rt.lua.clone();
-                            let plugins = Rc::clone(&rt.plugins);
-                            let gate = Rc::clone(&gate);
-                            spawn_local(async move {
-                                let answer = run_prompt(&lua, &plugins, &gate, run).await;
-                                let _ = reply.send(answer);
-                            });
                         }
                         Request::RunInitLua {
                             source,
@@ -6371,7 +5647,6 @@ pub fn spawn(
         tx,
         prio_tx,
         moves,
-        layered,
         background,
         join: Some(handle),
         shutdown,
@@ -8077,7 +7352,6 @@ mod tests {
             header: Some(key()),
             restore: Some(key()),
             start: Some(key()),
-            permission_scopes: Some(key()),
             describe: Some(key()),
         };
 

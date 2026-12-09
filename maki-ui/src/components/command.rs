@@ -156,13 +156,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         plugin_access: STARTS_TURNS,
     },
     BuiltinCommand {
-        name: "/yolo",
-        description: "Toggle YOLO mode (skip all permission prompts)",
-        max_args: 0,
-        bang: false,
-        plugin_access: PluginAccess::UserOnly,
-    },
-    BuiltinCommand {
         name: "/fast",
         description: "Toggle fast mode (Anthropic Opus or Codex subscription models)",
         max_args: 0,

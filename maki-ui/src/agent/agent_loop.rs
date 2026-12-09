@@ -1,14 +1,14 @@
 use crate::agent::UnboundedSender;
 use std::sync::Arc;
 
-use maki_agent::agent::{self, AgentHooks};
+use maki_agent::agent;
 use maki_agent::mcp::McpHandle;
 use maki_agent::mcp::config::McpServerStatus;
 use maki_agent::prompt::ResolvedPrompts;
 use maki_agent::session::Resumed;
 use maki_agent::template;
 use maki_agent::template::Vars;
-use maki_agent::tools::{BackgroundFor, RequestTools, ToolAudience, ToolRegistry};
+use maki_agent::tools::{RequestTools, ToolAudience, ToolRegistry};
 use maki_agent::{
     Agent, AgentConfig, AgentEvent, AgentInput, AgentParams, AgentRunParams, AgentSeed, CancelMap,
     CancelToken, DoneReason, Envelope, EventSender, History, HostPrompt, Instructions, McpCommand,
@@ -259,24 +259,18 @@ impl AgentLoop {
             &self.seed.model_policy,
         )
         .await;
-        let hooks = AgentHooks {
-            registry: ToolRegistry::global(),
-            session_id: Some(&self.seed.session_id),
-            task_id: None,
-            model: &slot.model,
-            cancel,
-            context_size: self.gauge.size(),
-        };
         agent::compact(
             &*provider,
             &model,
+            &slot.model,
             &mut self.history,
             &mut self.gauge,
             &context,
             compaction.workflow,
             self.seed.mcp.as_ref(),
             event_tx,
-            &hooks,
+            cancel,
+            Some(&self.seed.session_id),
             &self.seed.config,
             compaction.instructions.as_deref(),
             self.seed.timeouts.retry,
@@ -315,9 +309,7 @@ impl AgentLoop {
                 model: slot.model.clone(),
                 config: self.seed.config.clone(),
                 tool_output_lines: self.seed.tool_output_lines,
-                permissions: Arc::clone(&self.seed.permissions),
                 session_id: Some(self.seed.session_id.clone()),
-                background_for: BackgroundFor::None,
                 task_id: None,
                 mailbox: Some(self.mailbox.clone()),
                 timeouts: self.seed.timeouts,

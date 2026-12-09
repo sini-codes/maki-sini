@@ -61,7 +61,6 @@ pub fn api_docs() -> Vec<&'static ModuleDoc> {
         &api::tool::DOCS,
         &api::autocmd::DOCS,
         &api::action::DOCS,
-        &api::plan::DOCS,
         &api::slot::DOCS,
         &api::agent::DOCS,
         &api::agent::SESSION_DOCS,
@@ -154,7 +153,6 @@ mod tests {
         let (ui_tx, _ui_rx) = unbounded_channel();
         create_maki_global(
             lua,
-            Arc::default(),
             Arc::default(),
             Owner {
                 name: Arc::from("docs-test"),

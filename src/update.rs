@@ -8,7 +8,7 @@ use maki_storage::{StateDir, StorageError};
 
 #[cfg(not(windows))]
 const INSTALLER: Installer = Installer {
-    url: "https://maki.sh/install.sh",
+    url: "https://raw.githubusercontent.com/sini-codes/maki-sini/main/install.sh",
     lang: "bash",
     suffix: ".sh",
     program: "sh",
@@ -16,7 +16,7 @@ const INSTALLER: Installer = Installer {
 };
 #[cfg(windows)]
 const INSTALLER: Installer = Installer {
-    url: "https://maki.sh/install.ps1",
+    url: "https://raw.githubusercontent.com/sini-codes/maki-sini/main/install.ps1",
     lang: "powershell",
     // PowerShell's -File refuses scripts that don't end in .ps1.
     suffix: ".ps1",
@@ -24,7 +24,7 @@ const INSTALLER: Installer = Installer {
     args: &["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"],
 };
 
-const BACKUP_FILENAME: &str = "maki_backup";
+const BACKUP_FILENAME: &str = "maki_sini_backup";
 const INSTALL_DIR_ENV: &str = "MAKI_INSTALL_DIR";
 
 struct Installer {
@@ -271,7 +271,7 @@ pub async fn update(skip_confirm: bool, no_color: bool) -> Result<(), UpdateErro
     println!();
     println!("Updated successfully.");
     println!("Previous version saved to: {}", backup_path.display());
-    println!("To restore: maki rollback");
+    println!("To restore: maki-sini rollback");
 
     Ok(())
 }

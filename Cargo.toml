@@ -6,7 +6,6 @@ authors.workspace = true
 description = "AI coding agent. Native Rust TUI. Immediate startup, 60 FPS, low memory."
 license.workspace = true
 repository.workspace = true
-homepage = "https://maki.sh"
 readme = "README.md"
 keywords = ["ai", "agent", "cli", "tui", "coding"]
 categories = ["command-line-utilities", "development-tools"]
@@ -67,11 +66,11 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.7.4"
+version = "0.7.5"
 edition = "2024"
 authors = ["Tony Solomonik <tony.solomonik@gmail.com>"]
 license = "MIT"
-repository = "https://github.com/tontinton/maki"
+repository = "https://github.com/sini-codes/maki-sini"
 rust-version = "1.99"
 
 [workspace.lints.rust]

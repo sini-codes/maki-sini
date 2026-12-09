@@ -3200,7 +3200,7 @@ mod tests {
 
     /// An action is priced like the API doing the same thing, so binding a
     /// key to it cannot reach further than calling that API would.
-    #[test_case("plan_toggle", None ; "plan_toggle_is_free")]
+    #[test_case("help", None ; "help_is_free")]
     #[test_case("pop_queue", Some(Permission::SessionWrite) ; "pop_queue_needs_session_write")]
     #[test_case("file_picker", None ; "file_picker_is_free")]
     #[tokio::test]

@@ -12,13 +12,10 @@ use tokio::sync::mpsc::unbounded_channel;
 use crate::agent::default_instruction_files;
 use crate::cancel::CancelToken;
 use crate::mcp::McpSession;
-use crate::permissions::PermissionManager;
 use crate::tools::registry::HeaderFuture;
-use crate::tools::{BackgroundFor, FileAccess, ToolContext, ToolRegistry, interpreter_ctx};
-use crate::{AgentConfig, AgentMode, EventSender, ModelSlot, ToolOutputLines};
+use crate::tools::{FileAccess, ToolContext, ToolRegistry, interpreter_ctx};
+use crate::{AgentConfig, EventSender, ModelSlot, ToolOutputLines};
 
-pub const BACKGROUND_PLAN_WRITE_DENIED: &str =
-    "the chat is in plan mode, so background sessions can't change files";
 const MAILBOX_CAPACITY: usize = 100;
 const NOTICE_DISPLAY_MAX_BYTES: usize = 256;
 const NOTICE_HEAD: &str = "Background";
@@ -323,7 +320,6 @@ pub struct AgentSeed {
     pub model_slot: Arc<ArcSwap<ModelSlot>>,
     pub config: AgentConfig,
     pub tool_output_lines: ToolOutputLines,
-    pub permissions: Arc<PermissionManager>,
     /// The instruction file list background sessions resolve against. Starts
     /// at the built-in list and is swapped in by the owning loop's
     /// instruction reload.
@@ -332,12 +328,7 @@ pub struct AgentSeed {
     pub timeouts: Timeouts,
     pub file_access: Arc<FileAccess>,
     pub model_policy: Arc<ModelPolicy>,
-    /// The chat's thinking and whether it plans, as the user has them right
-    /// now. The UI keeps them fresh even before the first message, so
-    /// background work never thinks harder than the user asked. We keep a bool
-    /// and not the mode on purpose. Handed to a background run, the mode would
-    /// bring the plan prompt along, plus a free pass to write the plan file.
-    chat_settings: Mutex<(RequestOptions, bool)>,
+    chat_settings: Mutex<RequestOptions>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -714,7 +705,6 @@ impl AgentSeed {
         model_slot: Arc<ArcSwap<ModelSlot>>,
         config: AgentConfig,
         tool_output_lines: ToolOutputLines,
-        permissions: Arc<PermissionManager>,
         mcp: Option<McpSession>,
         timeouts: Timeouts,
         model_policy: Arc<ModelPolicy>,
@@ -724,7 +714,6 @@ impl AgentSeed {
             model_slot,
             config,
             tool_output_lines,
-            permissions,
             mcp,
             timeouts,
             file_access: FileAccess::fresh(),
@@ -741,31 +730,15 @@ impl AgentSeed {
         lock(&live.seed).upgrade()
     }
 
-    pub fn set_chat_settings(&self, opts: RequestOptions, mode: &AgentMode) {
-        *lock(&self.chat_settings) = (opts, mode.plan_path().is_some());
+    pub fn set_chat_settings(&self, opts: RequestOptions) {
+        *lock(&self.chat_settings) = opts;
     }
 
     pub fn chat_opts(&self) -> RequestOptions {
-        lock(&self.chat_settings).0
-    }
-
-    /// Why background work for `chat` may not change a file right now.
-    ///
-    /// That work always runs in build mode, but plan mode still means "leave
-    /// my files alone". So every write asks here, and a switch to plan mode
-    /// also covers the next write of a prompt that is already running. A chat
-    /// that is gone can't say it isn't planning, so that is a no too.
-    pub fn background_write_block(chat: MakiId) -> Option<String> {
-        let Some(seed) = Self::live(chat) else {
-            return Some(MailboxError::Session(chat).to_string());
-        };
-        let (_, planning) = *lock(&seed.chat_settings);
-        planning.then(|| BACKGROUND_PLAN_WRITE_DENIED.to_owned())
+        *lock(&self.chat_settings)
     }
 
     /// No chat shows this work, so its events go to a channel nobody reads.
-    /// Nobody can answer a permission prompt either, so there is no answer
-    /// channel and `enforce` denies the call instead of waiting.
     pub fn tool_context(&self, cancel: CancelToken) -> ToolContext {
         let (sink, _) = unbounded_channel();
         let slot = self.model_slot.load();
@@ -773,7 +746,6 @@ impl AgentSeed {
             provider: Arc::clone(&slot.provider),
             model: Arc::new(slot.model.clone()),
             session_id: Some(self.session_id.clone()),
-            background_for: BackgroundFor::Chat(self.session_id.id()),
             mcp: self.mcp.clone(),
             config: self.config.clone(),
             tool_output_lines: self.tool_output_lines,
@@ -782,10 +754,8 @@ impl AgentSeed {
             model_policy: Arc::clone(&self.model_policy),
             instruction_files: self.instruction_files.load_full(),
             ..interpreter_ctx(
-                &AgentMode::Build,
                 &EventSender::new(sink, UNATTENDED_RUN_ID),
                 cancel,
-                Arc::clone(&self.permissions),
                 self.file_access.sharing_locks(),
                 None,
                 Arc::clone(ToolRegistry::global_arc()),
@@ -812,7 +782,6 @@ mod tests {
         fast: true,
         display: ThinkingDisplay::Summarized,
     };
-    const PLAN_FILE: &str = "/tmp/plan.md";
     const EDITED_FILE: &str = "foo.rs";
     const NOTICE_BODY: &str = "child finished";
     const COMPACT_INSTRUCTIONS: &str = "keep the open questions";
@@ -1398,7 +1367,7 @@ mod tests {
         let id = MakiId::generate();
         let mailbox = SessionMailbox::register(id);
         let old = mailbox.publish_seed(stub_seed(id));
-        old.set_chat_settings(CHAT_OPTS, &AgentMode::Plan(PLAN_FILE.into()));
+        old.set_chat_settings(CHAT_OPTS);
 
         let new = mailbox.publish_seed(stub_seed(id));
         drop(old);
@@ -1407,12 +1376,6 @@ mod tests {
         assert!(Arc::ptr_eq(&live, &new));
         let ctx = live.tool_context(CancelToken::none());
         assert_eq!(ctx.opts, CHAT_OPTS);
-        assert_eq!(ctx.mode, AgentMode::Build);
-        assert_eq!(ctx.background_for.chat(), Some(id));
-        assert_eq!(
-            AgentSeed::background_write_block(id).as_deref(),
-            Some(BACKGROUND_PLAN_WRITE_DENIED)
-        );
     }
 
     /// A background session reads the seed's list: the built-in default until
@@ -1433,21 +1396,6 @@ mod tests {
         assert_eq!(
             seed.tool_context(CancelToken::none()).instruction_files,
             resolved
-        );
-    }
-
-    /// A chat that is gone can't tell us it stopped planning.
-    #[test]
-    fn background_writes_stop_once_the_chat_is_gone() {
-        let id = MakiId::generate();
-        let mailbox = SessionMailbox::register(id);
-        let seed = mailbox.publish_seed(stub_seed(id));
-        assert_eq!(AgentSeed::background_write_block(id), None);
-
-        drop(seed);
-        assert_eq!(
-            AgentSeed::background_write_block(id),
-            Some(MailboxError::Session(id).to_string())
         );
     }
 

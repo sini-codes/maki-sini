@@ -36,7 +36,6 @@ const MOVED_ONE_MSG: &str = "Moved 1 call to the background";
 const MOVED_PREFIX: &str = "Moved ";
 const MOVED_MANY_SUFFIX: &str = " calls to the background";
 pub(crate) const NOTHING_TO_MOVE_MSG: &str = "Nothing here can run in the background";
-const AWAITING_PERMISSION_SUFFIX: &str = " is waiting for your permission answer";
 const PART_SEP: char = '/';
 
 /// How a chat ended, from the vaguest to the most specific. `SubagentHistory`
@@ -342,17 +341,9 @@ impl App {
             .filter(|call| only.is_none_or(|id| id == call.id))
         {
             asked = true;
-            if self.permission_prompt.is_asking(&call.id) {
-                self.background_moves
-                    .record(MoveOutcome::NotMovable(format!(
-                        "{}{AWAITING_PERMISSION_SUFFIX}",
-                        call.tool
-                    )));
-            } else {
-                self.background_moves
-                    .pending
-                    .push(self.lua_event_handle.request_background(call.id.clone()));
-            }
+            self.background_moves
+                .pending
+                .push(self.lua_event_handle.request_background(call.id.clone()));
         }
         if asked && self.background_moves.pending.is_empty() {
             let summary = self.background_moves.summary();
@@ -763,7 +754,6 @@ impl App {
             let started_by_it =
                 matches!(&chat.parent, Some(TaskParent::Started(call)) if **call == *id);
             if (**task == *id || started_by_it) && !chat.is_finished() {
-                self.permission_prompt.drop_subagent(task);
                 chat.end_early(ending, text);
             }
         }
@@ -935,10 +925,9 @@ mod tests {
     use crate::chat::{DONE_TEXT, ERROR_TEXT};
     use crate::components::input::Placeholder;
     use crate::components::keybindings::key;
-    use crate::components::{Overlay, Status};
+    use crate::components::Status;
     use crate::repaint::Cadence;
     use maki_agent::{Envelope, SharedBuf, ToolOutput};
-    use maki_config::ToolKey;
     use test_case::test_case;
     use tokio::sync::oneshot;
 
@@ -1011,31 +1000,6 @@ mod tests {
         );
     }
 
-    /// A call parked on its permission prompt has not started its work, so
-    /// it is not asked. Ctrl+B still gets past the prompt to say so.
-    #[test_case(1, 0 ; "alone_flashes_at_once")]
-    #[test_case(2, 1 ; "beside_another_call")]
-    fn a_call_waiting_for_permission_says_so(calls: usize, asked: usize) {
-        let mut app = app_running(calls);
-        app.update(agent_msg(AgentEvent::PermissionRequest {
-            id: call_id(0),
-            tool: ToolKey::native(SLOW_TOOL),
-            scopes: vec![],
-            reason: None,
-        }));
-        assert!(app.permission_prompt.is_open());
-
-        press_background(&mut app);
-        assert_eq!(app.background_moves.pending.len(), asked);
-        app.background_moves.pending = (0..asked).map(|_| answered(MoveOutcome::NoHook)).collect();
-        let _ = app.tick_background_moves();
-
-        assert_eq!(
-            app.status_bar.flash_text(),
-            Some(format!("{SLOW_TOOL}{AWAITING_PERMISSION_SUFFIX}").as_str())
-        );
-    }
-
     fn subagent_event(app: &mut App, event: AgentEvent) {
         app.update(Msg::Agent(Box::new(Envelope {
             event,
@@ -1044,36 +1008,18 @@ mod tests {
         })));
     }
 
-    /// A running subagent's tab in front moves its own calls, not the main
-    /// chat's `task` call: here its one call, parked on a prompt, says so.
-    /// With nothing of its own running, the press asks the main call that
-    /// owns the subagent.
-    #[test_case(true,  0, Some(format!("{SUB_TOOL}{AWAITING_PERMISSION_SUFFIX}")) ; "its_own_calls")]
-    #[test_case(false, 1, None                                                    ; "the_main_call_without_any")]
-    fn background_key_in_a_subagent_tab_asks_its_own_calls(
-        own_call: bool,
-        asked: usize,
-        flash: Option<String>,
-    ) {
+    #[test_case(true,  1 ; "its_own_calls")]
+    #[test_case(false, 1 ; "the_main_call_without_any")]
+    fn background_key_in_a_subagent_tab_asks_its_own_calls(own_call: bool, asked: usize) {
         let mut app = app_with_subagent_call(TASK_ID);
         if own_call {
             subagent_event(&mut app, tool_start(SUB_CALL_ID, SUB_TOOL));
-            subagent_event(
-                &mut app,
-                AgentEvent::PermissionRequest {
-                    id: SUB_CALL_ID.into(),
-                    tool: ToolKey::native(SUB_TOOL),
-                    scopes: vec![],
-                    reason: None,
-                },
-            );
         }
         app.focus_task(TASK_ID).unwrap();
 
         press_background(&mut app);
 
         assert_eq!(app.background_moves.pending.len(), asked);
-        assert_eq!(app.status_bar.flash_text(), flash.as_deref());
     }
 
     /// The tab starts as a copy of the row holding the very buf the call

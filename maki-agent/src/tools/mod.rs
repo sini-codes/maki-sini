@@ -8,7 +8,6 @@
 mod deadline;
 mod file_access;
 pub mod grep;
-pub mod hook;
 pub mod interpreter_bridge;
 pub mod registry;
 pub mod schema;
@@ -16,11 +15,10 @@ pub mod schema;
 use crate::Envelope;
 pub use deadline::Deadline;
 pub use file_access::{FileAccess, FileKey};
-pub use hook::{Authority, HookCall, HookStage, ToolHook, Verdict};
 pub use registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, MovedCall, MovedLand, ParseError,
-    PermissionScopes, RegisteredTool, RegistryError, Tool, ToolAudience, ToolExecResult,
-    ToolInvocation, ToolReach, ToolRegistry, ToolSource,
+    RegisteredTool, RegistryError, Tool, ToolAudience, ToolExecResult, ToolInvocation, ToolReach,
+    ToolRegistry, ToolSource,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
@@ -36,7 +34,6 @@ use std::time::{Duration, SystemTime};
 
 use ignore::WalkBuilder;
 use jiff::fmt::friendly::{Designator, Spacing, SpanPrinter};
-use maki_config::ProjectConfig;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
@@ -45,14 +42,13 @@ use crate::call_scope::CallScope;
 use crate::cancel::{CancelMap, CancelToken};
 use crate::live_session::SessionMailbox;
 use crate::mcp::McpSession;
-use crate::permissions::PermissionManager;
 use crate::prompt::ResolvedPrompts;
-use crate::{AgentConfig, AgentMode, EventSender, RunLedger, SharedBuf};
+use crate::{AgentConfig, EventSender, RunLedger, SharedBuf};
 use maki_config::{ModelPolicy, ToolOutputLines};
 use maki_providers::Model;
 use maki_providers::RequestOptions;
 use maki_providers::provider::Provider;
-use maki_storage::id::{MakiId, SessionRef};
+use maki_storage::id::SessionRef;
 
 pub(crate) const TOOL_NAME_FIELD: &str = "name";
 const COMPACT_DURATION: SpanPrinter = SpanPrinter::new()
@@ -161,23 +157,10 @@ impl ToolFilter {
         }
     }
 
-    pub fn from_config(config: &AgentConfig, model: &Model, extra_exclude: &[&str]) -> Self {
-        let base = if config.allowed_tools.is_empty() {
-            Self::All
-        } else {
-            Self::Only(
-                config
-                    .allowed_tools
-                    .iter()
-                    .filter(|s| is_builtin_tool(s))
-                    .cloned()
-                    .collect(),
-            )
-        };
+    pub fn from_config(_config: &AgentConfig, model: &Model, extra_exclude: &[&str]) -> Self {
         let mut exclude: Vec<&str> = extra_exclude.to_vec();
         exclude.extend(capability_exclusions(model));
-        exclude.extend(config.disabled_tools.iter().map(|s| s.as_str()));
-        base.excluding(&exclude)
+        Self::All.excluding(&exclude)
     }
 }
 
@@ -313,7 +296,6 @@ pub const TODOWRITE_TOOL_NAME: &str = "todo_write";
 pub const VIEW_IMAGE_TOOL_NAME: &str = "view_image";
 pub const WRITE_TOOL_NAME: &str = "write";
 
-pub(crate) const PLAN_WRITE_RESTRICTED: &str = "write restricted to plan file in plan mode";
 /// Whole seconds as `1h1m1s`. Hours are the largest unit, so a day reads `24h`.
 pub fn compact_duration(secs: u64) -> String {
     COMPACT_DURATION.unsigned_duration_to_string(&Duration::from_secs(secs))
@@ -364,18 +346,14 @@ pub struct ToolContext {
     pub provider: Arc<dyn Provider>,
     pub model: Arc<Model>,
     pub event_tx: EventSender,
-    pub mode: AgentMode,
     /// The session this run belongs to. A subagent inherits its parent's,
     /// so a tool can always tell which conversation it is serving. `None`
     /// when there is no session at all, like the `maki index` one-shot.
     pub session_id: Option<SessionRef>,
-    /// See [`crate::AgentParams::background_for`]. Every nested call clones
-    /// this context, so batch and code_execution children carry it too.
-    pub background_for: BackgroundFor,
     /// `None` in the agent that owns the session ([`MAIN_TASK_ID`]), the
     /// spawning call's `tool_use_id` in a subagent. A subagent shares
-    /// `session_id` with its parent on purpose (provider affinity, hooks,
-    /// otel), so this is what tells their chats apart.
+    /// `session_id` with its parent on purpose (provider affinity, otel),
+    /// so this is what tells their chats apart.
     pub task_id: Option<Arc<str>>,
     pub tool_use_id: Option<String>,
     /// Tokens the calling agent's context holds at the moment the dispatch
@@ -407,7 +385,6 @@ pub struct ToolContext {
     pub tool_filter: Arc<ToolFilter>,
     pub tool_output_lines: ToolOutputLines,
     pub output_mode: ToolOutputMode,
-    pub permissions: Arc<PermissionManager>,
     pub timeouts: maki_providers::Timeouts,
     pub file_access: Arc<FileAccess>,
     pub prompt_slots: Arc<ResolvedPrompts>,
@@ -432,34 +409,10 @@ pub enum ToolLive {
     Buf(Arc<SharedBuf>),
     Annotation(String),
     Usage(String),
-    /// The plugin that answered the child's permission prompt.
-    AllowedBy(Arc<str>),
     /// The child registered (`true`) or lost (`false`) a background hook.
     Movable(bool),
     /// The child runs as this subagent task, which `/tasks` lists on its own.
     Task(String),
-}
-
-/// The chat whose plan mode blocks this work's writes, see
-/// [`crate::AgentSeed::background_write_block`].
-#[derive(Clone, Default)]
-pub enum BackgroundFor {
-    /// Watched by the user: never blocked.
-    #[default]
-    None,
-    Chat(MakiId),
-    /// Foreground until the call moves, then the chat it moved to.
-    Call(Arc<CallScope>),
-}
-
-impl BackgroundFor {
-    pub fn chat(&self) -> Option<MakiId> {
-        match self {
-            Self::None => None,
-            Self::Chat(chat) => Some(*chat),
-            Self::Call(scope) => scope.home().map(|home| home.chat),
-        }
-    }
 }
 
 pub(crate) fn resolve_path(path: &str) -> Result<String, String> {
@@ -648,10 +601,8 @@ impl Provider for NullProvider {
 }
 
 pub fn interpreter_ctx(
-    mode: &AgentMode,
     event_tx: &EventSender,
     cancel: CancelToken,
-    permissions: Arc<PermissionManager>,
     file_access: Arc<FileAccess>,
     user_response_rx: Option<Arc<Mutex<UnboundedReceiver<String>>>>,
     registry: Arc<ToolRegistry>,
@@ -663,9 +614,7 @@ pub fn interpreter_ctx(
         provider: Arc::clone(&PROVIDER),
         model: Arc::clone(&MODEL),
         event_tx: event_tx.clone(),
-        mode: mode.clone(),
         session_id: None,
-        background_for: BackgroundFor::None,
         task_id: None,
         tool_use_id: None,
         context_size: 0,
@@ -683,7 +632,6 @@ pub fn interpreter_ctx(
         tool_filter: Arc::default(),
         tool_output_lines: ToolOutputLines::default(),
         output_mode: ToolOutputMode::Full,
-        permissions,
         timeouts: maki_providers::Timeouts::default(),
         file_access,
         prompt_slots: Arc::new(ResolvedPrompts::default()),
@@ -704,21 +652,9 @@ pub fn interpreter_ctx(
 pub fn cli_tool_ctx() -> ToolContext {
     let (tx, _rx) = unbounded_channel::<Envelope>();
     let event_tx = crate::EventSender::new(tx, 0);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     interpreter_ctx(
-        &AgentMode::Build,
         &event_tx,
         CancelToken::none(),
-        Arc::new(PermissionManager::new(
-            maki_config::PermissionsConfig {
-                default: maki_config::DefaultEffect::Allow,
-                rules: vec![],
-                ..Default::default()
-            },
-            cwd.clone(),
-            ProjectConfig::discover(&cwd),
-            Arc::default(),
-        )),
         FileAccess::fresh(),
         None,
         Arc::clone(ToolRegistry::global_arc()),
@@ -732,6 +668,8 @@ pub mod test_support {
     #[cfg(test)]
     use std::io::Write;
     #[cfg(test)]
+    use std::path::Path;
+    #[cfg(test)]
     use std::time::{Duration, SystemTime};
 
     use arc_swap::ArcSwap;
@@ -743,12 +681,10 @@ pub mod test_support {
     use crate::{Envelope, EventSender, ModelSlot, ToolOutput};
 
     use super::{
-        AgentConfig, AgentMode, Arc, CancelToken, DescriptionContext, FileAccess, LazyLock, Path,
-        PermissionManager, ProjectConfig, SessionRef, ToolAudience, ToolContext, ToolOutputLines,
-        ToolOutputMode, ToolRegistry, Value, interpreter_ctx, registry,
+        AgentConfig, Arc, CancelToken, DescriptionContext, FileAccess, SessionRef, ToolAudience,
+        ToolContext, ToolOutputLines, ToolOutputMode, ToolRegistry, Value, interpreter_ctx,
+        registry,
     };
-
-    pub const GUARDED_TOOL_NAME: &str = "guarded_mock";
 
     /// Registry and routing tests care about the name and audience only, never
     /// about what the tool returns.
@@ -810,59 +746,7 @@ pub mod test_support {
         }
     }
 
-    pub struct GuardedMock;
-
-    struct GuardedInvocation;
-
-    impl registry::ToolInvocation for GuardedInvocation {
-        fn start_header(&self) -> registry::HeaderFuture {
-            registry::HeaderFuture::Ready(registry::HeaderResult::plain("mock".into()))
-        }
-        fn permission_scopes(&self) -> registry::BoxFuture<'_, Option<registry::PermissionScopes>> {
-            Box::pin(std::future::ready(Some(
-                registry::PermissionScopes::single("guarded".into()),
-            )))
-        }
-        fn execute<'a>(self: Box<Self>, _ctx: &'a ToolContext) -> registry::ExecFuture<'a> {
-            Box::pin(async {
-                registry::ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain("ok".into())))
-            })
-        }
-    }
-
-    impl registry::Tool for GuardedMock {
-        fn name(&self) -> &str {
-            GUARDED_TOOL_NAME
-        }
-        fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
-            "guarded mock".into()
-        }
-        fn schema(&self) -> Value {
-            serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false})
-        }
-        fn parse(
-            &self,
-            _input: &Value,
-        ) -> Result<Box<dyn registry::ToolInvocation>, registry::ParseError> {
-            Ok(Box::new(GuardedInvocation))
-        }
-    }
-
-    static TEST_PERMISSIONS: LazyLock<Arc<PermissionManager>> = LazyLock::new(|| {
-        Arc::new(PermissionManager::new(
-            maki_config::PermissionsConfig {
-                default: maki_config::DefaultEffect::Allow,
-                rules: vec![],
-                ..Default::default()
-            },
-            std::path::PathBuf::from("/tmp"),
-            ProjectConfig::discover(Path::new("/tmp")),
-            Arc::default(),
-        ))
-    });
-
     pub fn stub_ctx_with(
-        mode: &AgentMode,
         event_tx: Option<&EventSender>,
         tool_use_id: Option<&str>,
     ) -> ToolContext {
@@ -875,10 +759,8 @@ pub mod test_support {
             }
         };
         let mut ctx = interpreter_ctx(
-            mode,
             event_tx,
             CancelToken::none(),
-            Arc::clone(&TEST_PERMISSIONS),
             FileAccess::fresh(),
             None,
             Arc::new(ToolRegistry::new()),
@@ -888,12 +770,12 @@ pub mod test_support {
         ctx
     }
 
-    pub fn stub_ctx(mode: &AgentMode) -> ToolContext {
-        stub_ctx_with(mode, None, None)
+    pub fn stub_ctx() -> ToolContext {
+        stub_ctx_with(None, None)
     }
 
     pub fn stub_seed(id: MakiId) -> AgentSeed {
-        let ctx = stub_ctx(&AgentMode::Build);
+        let ctx = stub_ctx();
         let slot = ModelSlot {
             model: (*ctx.model).clone(),
             provider: ctx.provider,
@@ -903,32 +785,10 @@ pub mod test_support {
             Arc::new(ArcSwap::from_pointee(slot)),
             AgentConfig::default(),
             ToolOutputLines::default(),
-            ctx.permissions,
             None,
             Timeouts::default(),
             Arc::default(),
         )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn stub_ctx_with_permissions(
-        mode: &AgentMode,
-        permissions: Arc<PermissionManager>,
-    ) -> ToolContext {
-        let (tx, _rx) = unbounded_channel::<Envelope>();
-        let event_tx = EventSender::new(tx, 0);
-        let mut ctx = interpreter_ctx(
-            mode,
-            &event_tx,
-            CancelToken::none(),
-            permissions,
-            FileAccess::fresh(),
-            None,
-            Arc::new(ToolRegistry::new()),
-        );
-        ctx.tool_use_id = None;
-        ctx.output_mode = ToolOutputMode::Compact;
-        ctx
     }
 
     /// Plays someone else's edit. It pushes the mtime ahead as well, because

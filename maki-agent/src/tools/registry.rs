@@ -9,7 +9,7 @@ use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use bitflags::bitflags;
 use maki_config::Permission;
 use serde_json::{Value, json};
@@ -17,10 +17,8 @@ use serde_json::{Value, json};
 use crate::template::Vars;
 use crate::{BufferSnapshot, ToolDoneEvent, ToolOutput};
 
-use super::hook::ToolHook;
 use super::schema::sanitize_tool_input_schema;
 use super::{DescriptionContext, ToolContext, ToolFilter};
-use crate::agent::AgentHook;
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,33 +212,8 @@ impl Future for HeaderFuture {
     }
 }
 
-#[derive(Clone)]
-pub struct PermissionScopes {
-    pub scopes: Vec<String>,
-    pub force_prompt: bool,
-}
-
-impl PermissionScopes {
-    pub fn single(scope: String) -> Self {
-        Self {
-            scopes: vec![scope],
-            force_prompt: false,
-        }
-    }
-
-    pub fn force_prompt(scope: String) -> Self {
-        Self {
-            scopes: vec![scope],
-            force_prompt: true,
-        }
-    }
-}
-
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Holds the parsed input so start-event and `execute` share one parse pass.
-/// `permission_scopes` and `mutable_path` belong here because only the parsed
-/// call knows which file it will touch.
 pub trait ToolInvocation: Send + Sync {
     fn start_header(&self) -> HeaderFuture;
     fn start_annotation(&self) -> Option<String> {
@@ -252,12 +225,6 @@ pub trait ToolInvocation: Send + Sync {
     fn mutable_path(&self) -> Option<&Path> {
         None
     }
-    fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
-        Box::pin(std::future::ready(None))
-    }
-    /// Runs after `ToolStart` but before permission enforcement, so a tool
-    /// can paint a preview while the prompt is still up. Some call paths skip
-    /// it, so `execute` must never rely on it having run.
     fn start<'a>(&'a self, _ctx: &'a ToolContext) -> BoxFuture<'a, ()> {
         Box::pin(std::future::ready(()))
     }
@@ -318,19 +285,7 @@ impl RegisteredTool {
 /// Lock-free reads via `ArcSwap`, writes swap in a new snapshot atomically.
 pub struct ToolRegistry {
     tools: ArcSwap<Vec<RegisteredTool>>,
-    /// Whoever may rewrite or stop a call before and after it runs. One per
-    /// registry rather than one per tool, so a tool arriving from a new place
-    /// is hookable the day it lands.
-    hook: ArcSwapOption<Box<dyn ToolHook>>,
-    /// The agent loop's own slots. They live here because the registry is the
-    /// one handle every run already carries.
-    agent_hook: ArcSwapOption<Box<dyn AgentHook>>,
 }
-
-/// `ArcSwapOption` needs a sized payload, hence the `Box`. Auto-deref hides
-/// it at every call site.
-pub type InstalledHook = Arc<Box<dyn ToolHook>>;
-pub type InstalledAgentHook = Arc<Box<dyn AgentHook>>;
 
 impl Default for ToolRegistry {
     fn default() -> Self {
@@ -348,31 +303,7 @@ impl ToolRegistry {
     pub fn new() -> Self {
         Self {
             tools: ArcSwap::from_pointee(Vec::new()),
-            hook: ArcSwapOption::empty(),
-            agent_hook: ArcSwapOption::empty(),
         }
-    }
-
-    /// Installed by the plugin host once its Lua thread is up. Last writer
-    /// wins, so a registry outliving the host that hooked it points at the
-    /// host that replaced it, never at the dead one.
-    pub fn set_hook(&self, hook: impl ToolHook) {
-        let boxed: Box<dyn ToolHook> = Box::new(hook);
-        self.hook.store(Some(Arc::new(boxed)));
-    }
-
-    pub fn hook(&self) -> Option<InstalledHook> {
-        self.hook.load_full()
-    }
-
-    /// Same lifetime rule as [`Self::set_hook`].
-    pub fn set_agent_hook(&self, hook: impl AgentHook) {
-        let boxed: Box<dyn AgentHook> = Box::new(hook);
-        self.agent_hook.store(Some(Arc::new(boxed)));
-    }
-
-    pub fn agent_hook(&self) -> Option<InstalledAgentHook> {
-        self.agent_hook.load_full()
     }
 
     /// The process-wide registry. Every tool in it comes from a Lua plugin;

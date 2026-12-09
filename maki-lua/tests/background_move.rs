@@ -14,7 +14,7 @@ use common::{
 use maki_agent::cancel::{CancelToken, CancelTrigger};
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{ToolContext, ToolRegistry};
-use maki_agent::{AgentMode, Envelope, SessionMailbox, ToolDoneEvent};
+use maki_agent::{Envelope, SessionMailbox, ToolDoneEvent};
 use maki_lua::test_support::wait_reply;
 use maki_lua::{MoveOutcome, PluginHost, UiAction};
 use maki_storage::id::MakiId;
@@ -44,11 +44,6 @@ const PLAIN_REPLY: &str = "plain done";
 const RACING_REPLY: &str = "finished first";
 const INNER_REPLY: &str = "inner done";
 const DECLINE_REASON: &str = "busy with an edit";
-const REDACTOR_PLUGIN: &str = "redactor";
-const REDACTED: &str = "[redacted]";
-const REDACTED_RECEIPT: &str = "[redacted receipt]";
-const RECEIPT_REFUSER_PLUGIN: &str = "receipt_refuser";
-const RECEIPT_REFUSED: &str = "receipts are not allowed here";
 /// Past the nested call's 1 s `timeout`, so the Rust backstop would fire.
 const INNER_SLEEP_MS: u64 = 1500;
 const INNER_TIMEOUT_SECS: u64 = 1;
@@ -207,25 +202,6 @@ tool("outer", function(input, ctx)
 end)
 "#;
 
-/// An output layer on `movable` that hides whatever the call said, and
-/// tells its receipt apart.
-const REDACTOR_SRC: &str = r#"
-maki.api.set_slot("tool.movable.output", function(prev, out, ctx)
-  out.text = ctx.receipt and "[redacted receipt]" or "[redacted]"
-  return prev(out, ctx)
-end)
-"#;
-
-/// An output layer on `movable` that fails its receipt.
-const RECEIPT_REFUSER_SRC: &str = r#"
-maki.api.set_slot("tool.movable.output", function(prev, out, ctx)
-  if ctx.receipt then
-    return nil, "receipts are not allowed here"
-  end
-  return prev(out, ctx)
-end)
-"#;
-
 struct Host {
     reg: Arc<ToolRegistry>,
     host: PluginHost,
@@ -250,7 +226,7 @@ impl Host {
             &self.reg,
             "release",
             json!({ "name": name }),
-            &stub_ctx(&AgentMode::Build),
+            &stub_ctx(),
         ));
         assert!(!failed, "{out}");
     }
@@ -611,47 +587,6 @@ fn a_subagents_background_deadline_times_out() {
     assert!(failed, "{error}");
     assert!(error.contains(TIMED_OUT), "{error}");
     assert!(subagent.unsettled().is_empty());
-}
-
-/// A redaction layer must not leak a result just because the call moved: the
-/// receipt can carry the call's output, and the final reply takes the output
-/// layers before the chat, the task tab, or a waiting `task_stop` sees it.
-#[test]
-fn a_moved_calls_receipt_and_final_reply_pass_the_output_layers() {
-    let mut host = Host::new();
-    host.host
-        .load_source(REDACTOR_PLUGIN, REDACTOR_SRC)
-        .unwrap();
-    let chat = Chat::live();
-    let (receipt, _) = done_text(&moved(&host, &chat).result());
-    assert_eq!(receipt, REDACTED_RECEIPT);
-
-    host.release(MOVABLE);
-
-    assert_eq!(done_text(&host.task_done()), (REDACTED.to_owned(), false));
-    let notices = chat.mailbox.drain();
-    let notice = notices
-        .first()
-        .and_then(|notice| notice.first_text_content())
-        .expect("the notice reached the chat");
-    assert!(notice.ends_with(REDACTED), "{notice}");
-    assert!(!notice.contains(FINAL_REPLY), "{notice}");
-}
-
-/// The model reads a failed call, so nothing may report back on it later:
-/// the move is abandoned before the receipt leaves dispatch.
-#[test]
-fn a_receipt_an_output_layer_fails_abandons_the_move() {
-    let host = Host::new();
-    host.host
-        .load_source(RECEIPT_REFUSER_PLUGIN, RECEIPT_REFUSER_SRC)
-        .unwrap();
-    let chat = Chat::live();
-    let result = moved(&host, &chat).result();
-
-    assert!(!result.backgrounded);
-    assert_eq!(done_text(&result), (RECEIPT_REFUSED.to_owned(), true));
-    assert!(chat.mailbox.unsettled().is_empty());
 }
 
 /// The run ended while the call was moving, so the entry is refused. The

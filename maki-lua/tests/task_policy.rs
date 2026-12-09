@@ -16,7 +16,7 @@ use common::{
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{ToolContext, ToolRegistry};
 use maki_agent::{
-    AgentEvent, AgentMode, BufferSnapshot, CancelToken, Envelope, SharedBuf, SpanStyle,
+    AgentEvent, BufferSnapshot, CancelToken, Envelope, SharedBuf, SpanStyle,
     ToolDoneEvent, ToolOutput,
 };
 use maki_lua::test_support::{FAILED, ONE_TOOL, RUNNING, TOOL_MARK, runtime};
@@ -400,7 +400,7 @@ end
 }
 
 fn exec_tool(reg: &ToolRegistry, name: &str, input: Value) -> Result<String, String> {
-    exec_tool_with_ctx(reg, name, input, &stub_ctx(&AgentMode::Build))
+    exec_tool_with_ctx(reg, name, input, &stub_ctx())
 }
 
 fn exec_tool_with_ctx(

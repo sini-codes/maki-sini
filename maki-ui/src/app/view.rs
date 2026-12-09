@@ -35,26 +35,24 @@ struct ViewLayout {
 
 impl App {
     fn prompt_open(&self) -> bool {
-        self.pack_review.is_open() || self.permission_prompt.is_open()
+        self.pack_review.is_open()
     }
 
     pub(super) fn form_visible(&self) -> bool {
-        self.prompt_open() || self.plan_form_active()
+        self.prompt_open()
     }
 
     /// The caret of {owner}, the holder of the keyboard: the input box's
-    /// {input}, the permission prompt's {prompt}, the focused window's own, or
-    /// the {picker} one for a picker. None for an owner with no text field.
+    /// {input}, the focused window's own, or the {picker} one for a picker.
+    /// None for an owner with no text field.
     fn keyboard_caret(
         &self,
         owner: KeyboardOwner,
         input: Option<Position>,
-        prompt: Option<Position>,
         picker: Option<Position>,
     ) -> Option<Position> {
         match owner {
             KeyboardOwner::Chat => input,
-            KeyboardOwner::Permission => prompt,
             KeyboardOwner::FocusedFloat | KeyboardOwner::FocusedSplit => {
                 self.float_mgr.focused_caret()
             }
@@ -67,7 +65,6 @@ impl App {
             | KeyboardOwner::McpPicker => picker,
             KeyboardOwner::Alert
             | KeyboardOwner::PackReview
-            | KeyboardOwner::PlanForm
             | KeyboardOwner::Help
             | KeyboardOwner::Usage
             | KeyboardOwner::Btw
@@ -75,20 +72,9 @@ impl App {
         }
     }
 
-    /// Whether a plugin writing to the chat input would land in a box the
-    /// user can see: nothing covering it, no form in the bottom panel, and a
-    /// {area} tall enough to leave the box a text row. An overlay counts
-    /// even when it only takes the keyboard, because the user is reading it
-    /// and not the draft.
-    ///
-    /// Worked out from state on every ask rather than recorded while
-    /// painting: a whole batch of wakes is handled between two frames, so a
-    /// permission prompt and a plugin's edit can arrive in the same one and
-    /// the edit has to meet the prompt that is already open.
     pub(crate) fn input_live(&self, area: Rect) -> bool {
         self.chat_accepts_input()
             && !self.any_overlay_open()
-            && !self.plan_form_active()
             && self.compute_layout(area).input_area.height > BORDER_ROWS
     }
 
@@ -106,19 +92,19 @@ impl App {
         let render_chat = self.active_chat;
         let owner = self.keyboard_owner();
 
-        let ((overlay_rect, caret, prompt_caret, picker_caret), thumbs) = Thumbs::record(|| {
+        let ((overlay_rect, caret, picker_caret), thumbs) = Thumbs::record(|| {
             self.render_background(frame);
             self.render_messages(frame, &layout, render_chat);
-            let (caret, prompt_caret) = self.render_bottom_panel(frame, &layout);
+            let caret = self.render_bottom_panel(frame, &layout);
             self.render_splits(frame, &layout);
             let (overlay_rect, picker_caret) = self.render_picker_overlays(frame, &layout, owner);
             self.render_status_bar(frame, layout.status_area, render_chat);
             let overlay_rect = self.render_top_modals(frame, overlay_rect, caret);
-            (overlay_rect, caret, prompt_caret, picker_caret)
+            (overlay_rect, caret, picker_caret)
         });
         self.register_zones(&layout, overlay_rect);
         self.apply_selection(frame, render_chat, &thumbs);
-        self.keyboard_caret(owner, caret, prompt_caret, picker_caret)
+        self.keyboard_caret(owner, caret, picker_caret)
     }
 
     /// Whether the terminal draws the caret. Only the chat input stopped
@@ -155,14 +141,10 @@ impl App {
         let below_active = splits.rect(Split::Below).is_some();
         let bottom_takeover = self.form_visible() || below_active;
         let max_bottom = inner.height.saturating_sub(MIN_CHAT_ROWS);
-        let bottom_height = if self.permission_prompt.is_open() {
-            self.permission_prompt.height(inner.width).min(max_bottom)
-        } else if self.pack_review.is_open() {
+        let bottom_height = if self.pack_review.is_open() {
             self.pack_review.height(inner.width).min(max_bottom)
         } else if below_active {
             0
-        } else if self.form_visible() {
-            self.plan_form.height(max_bottom).min(max_bottom)
         } else if self.chat_accepts_input() {
             let panel_h: u16 = self.float_mgr.panel_reqs().iter().map(|(_, h)| *h).sum();
             queue_panel::height(self.active_queue_len())
@@ -235,21 +217,8 @@ impl App {
         );
     }
 
-    /// Returns the cell the input box drew its caret in and the cell the
-    /// permission prompt drew its deny field's in, when they drew one at all.
-    /// A prompt, a form, a `below` split or a chat that takes no messages all
-    /// take the box off screen, and a box scrolled off its own viewport draws
-    /// without a caret. A running subagent's chat keeps the box, so a message
-    /// can be queued for that subagent while watching it.
-    fn render_bottom_panel(
-        &mut self,
-        frame: &mut Frame,
-        layout: &ViewLayout,
-    ) -> (Option<Position>, Option<Position>) {
-        if self.permission_prompt.is_open() {
-            let prompt_caret = self.permission_prompt.view(frame, layout.bottom_area);
-            return (None, prompt_caret);
-        } else if self.pack_review.is_open() {
+    fn render_bottom_panel(&mut self, frame: &mut Frame, layout: &ViewLayout) -> Option<Position> {
+        if self.pack_review.is_open() {
             self.pack_review.view(frame, layout.bottom_area);
         } else if !self.chat_accepts_input() {
             let panel_reqs = self.float_mgr.panel_reqs();
@@ -275,8 +244,6 @@ impl App {
                 .border_style(self.separator_style())
                 .title_top(hint.right_aligned());
             frame.render_widget(sep, sep_area);
-        } else if self.plan_form_active() {
-            self.plan_form.view(frame, layout.bottom_area);
         } else if layout.bottom_area.height > 0 {
             let queue_entries = self.active_queue_entries();
             let focus = self.queue.focus().filter(|_| self.is_main_chat());
@@ -285,11 +252,7 @@ impl App {
                 self.float_mgr.view_panel(frame, idx, rect);
             }
             let placeholder = self.input_placeholder();
-            let panel_hint = self
-                .plan_toggle_ready()
-                .then(|| self.plan_form.hint_line())
-                .flatten()
-                .or_else(|| self.lua_hint_line());
+            let panel_hint = self.lua_hint_line();
             let caret = self.input_box.view(
                 frame,
                 layout.input_area,
@@ -299,9 +262,9 @@ impl App {
             );
             self.command_palette
                 .view(frame, layout.input_area, &self.input_box.buffer);
-            return (caret, None);
+            return caret;
         }
-        (None, None)
+        None
     }
 
     fn render_splits(&mut self, frame: &mut Frame, layout: &ViewLayout) {
@@ -457,7 +420,6 @@ impl App {
             fast: opts.fast,
             workflow: self.state.workflow,
             restricted: self.trust.question().is_some(),
-            yolo: self.permissions.is_yolo(),
             plugin_segments: self.hints.get().map_or_else(Vec::new, |snap| {
                 snap.visible_segments(self.state.session.id)
                     .map(|segment| (segment.text.clone(), segment.style.clone()))

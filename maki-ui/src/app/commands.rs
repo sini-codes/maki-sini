@@ -10,7 +10,7 @@ use maki_storage::paths;
 use super::{
     AGENT_BUSY_MSG, App, BTW_USAGE_MSG, COMMAND_DEPTH_MSG, EXIT_COMMAND, FAST_OFF_MSG, FAST_ON_MSG,
     FAST_PENDING_MSG, MAX_COMMAND_DEPTH, QueuedMessage, UNKNOWN_COMMAND_PREFIX, WORKFLOW_OFF_MSG,
-    WORKFLOW_ON_MSG, YOLO_OFF_MSG, YOLO_ON_MSG,
+    WORKFLOW_ON_MSG,
 };
 use crate::components::command::ParsedCommand;
 use crate::components::{Action, ExitRequest, Status};
@@ -96,12 +96,6 @@ impl App {
                 vec![]
             }
             "/cd" => self.cmd_cd(&cmd.args),
-            "/yolo" => {
-                let enabled = self.permissions.toggle_yolo();
-                let msg = if enabled { YOLO_ON_MSG } else { YOLO_OFF_MSG };
-                self.flash(msg.into());
-                vec![]
-            }
             "/fast" => {
                 match self.set_fast(!self.state.fast_intent()) {
                     Ok(()) => self.flash(

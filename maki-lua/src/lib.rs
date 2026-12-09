@@ -5,7 +5,6 @@ pub mod chunks;
 pub mod docs;
 pub mod docs_render;
 mod error;
-mod hook;
 mod jobs;
 pub mod key;
 mod key_lint;
@@ -36,18 +35,15 @@ pub use api::util::command::{
     Anchor, Axis, Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, Edge, FloatConfig,
     FloatConfigPatch, HintEntry, HintReader, HintSnapshot, InputDecorate, InputEdit, InputMarks,
     InputRequest, InputSubmit, LuaCommandInfo, LuaCommandReader, ModelRequest, NO_UI_ERR,
-    PlanActionOutcome, PlanFormRow, PlanMenu, PlanRequest, PlanRowAction, SegmentEntry,
-    SessionRequest, Split, TaskRequest, TextEdit, TitlePos, UiAction, UiReply, WinCommand,
-    WinEvent, WinView,
+    SegmentEntry, SessionRequest, Split, TaskRequest, TextEdit, TitlePos, UiAction, UiReply,
+    WinCommand, WinEvent, WinView,
 };
 pub use docs::{DocKind, FnDoc, ModuleDoc, ParamDoc, api_docs};
 pub use error::PluginError;
 pub use jobs::set_shell_preference;
 pub use key::{Key, PASTE, RESERVED_KEYS, is_reserved};
 pub use key_lint::KEY_WARNING;
-pub use loader::{
-    EventHandle, InitFiles, PERMISSION_NAME_WARNING, PluginHost, SKIPPED_PLUGIN_WARNING,
-};
+pub use loader::{EventHandle, InitFiles, PluginHost, SKIPPED_PLUGIN_WARNING};
 pub use maki_agent::SessionEndReason;
 pub use pack::{
     DeleteTarget, DiscoveredPackage, Discovery, InstallReport, Interaction, MANAGED_GROUP, Origin,
@@ -59,8 +55,8 @@ pub use plugin_permissions::{
     Missing, Permission, PluginPermissions, PluginReach, Requested, SENDS_PROMPT,
 };
 pub use runtime::{
-    KILL_GRACE, MAX_INFLIGHT_TOOLS, MoveOutcome, PLAN_FORM_SLOT_DEADLINE,
-    PLAN_ROW_HANDLER_DEADLINE, RestoreItem, RestoreReason, SLICE_WARN, WARM_TOOL_CAP,
+    KILL_GRACE, MAX_INFLIGHT_TOOLS, MoveOutcome, RestoreItem, RestoreReason, SLICE_WARN,
+    WARM_TOOL_CAP,
 };
 pub use session_snapshot::{SessionQueueSnapshot, SessionSnapshot};
 
@@ -244,13 +240,6 @@ pub mod test_support {
             EventHandle::probed_for_test(tx),
             RequestProbe(Mutex::new(rx)),
         )
-    }
-
-    /// [`probed_event_handle`] for a host with a plugin layering the plan
-    /// form, the one case the UI has to ask a chain before it draws.
-    pub fn probed_event_handle_layering_plan_form() -> (EventHandle, RequestProbe) {
-        let (handle, probe) = probed_event_handle();
-        (handle.layering(&[crate::api::slot::PLAN_FORM_SLOT]), probe)
     }
 
     /// Switches {reader}'s mode the way `maki.ui.set_mode` would.

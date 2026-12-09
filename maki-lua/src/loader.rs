@@ -10,7 +10,6 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use include_dir::{Dir, File, include_dir};
-use maki_agent::permissions::{PluginRuleStore, carries_builtin_defaults};
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{Cutter, SessionEndReason};
 use maki_config::{GatedFile, PluginsConfig, ProjectConfig, RawConfig};
@@ -24,11 +23,8 @@ use tokio::time::timeout_at;
 use crate::agent_autocmd::HostEvent;
 use crate::api::keymap::{KeybindTicket, KeymapReader};
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
-use crate::api::slot::{LayeredTools, PLAN_FORM_ACTIONS_SLOT, PLAN_FORM_SLOT};
 use crate::api::ui::marks::InputRulesReader;
-use crate::api::util::command::{
-    HintReader, LuaCommandReader, PlanActionOutcome, PlanFormRow, PlanMenu, UiAction,
-};
+use crate::api::util::command::{HintReader, LuaCommandReader, UiAction};
 use crate::background::BackgroundTasks;
 use crate::error::PluginError;
 use crate::pack::{DiscoveredPackage, Interaction};
@@ -65,9 +61,6 @@ fn enter_test_runtime() -> Option<EnterGuard<'static>> {
 const PACK_STATE_UNAVAILABLE: &str = "could not read package state: plugin host stopped";
 const USER_PLUGIN: &str = "user";
 pub const SKIPPED_PLUGIN_WARNING: &str = "skipping plugin lua";
-/// Tests assert on this exact text, so a wording tweak here updates them too.
-pub const PERMISSION_NAME_WARNING: &str = "inherits maki's permission rules for the builtin \
-     tool of the same name, together with any \"always allow\" you saved";
 pub const TRUST_SCOPE_WARNING: &str =
     "trust is only read from the global init.lua; ignoring the trust table in";
 pub const INSTRUCTIONS_SCOPE_WARNING: &str =
@@ -319,8 +312,6 @@ fn package_entrypoints(root: &Path) -> Result<Vec<PathBuf>, PluginError> {
 
 pub struct PluginHost {
     inner: LuaThread,
-    plugin_rules: Arc<PluginRuleStore>,
-    registry: Arc<ToolRegistry>,
 }
 
 impl Drop for PluginHost {
@@ -361,18 +352,8 @@ impl PluginHost {
         jit: bool,
     ) -> Result<Self, PluginError> {
         let _runtime = enter_test_runtime();
-        let plugin_rules = Arc::new(PluginRuleStore::default());
-        let lua = runtime::spawn(
-            Arc::clone(&registry),
-            interaction,
-            jit,
-            Arc::clone(&plugin_rules),
-        )?;
-        Ok(Self {
-            inner: lua,
-            plugin_rules,
-            registry,
-        })
+        let lua = runtime::spawn(registry, interaction, jit)?;
+        Ok(Self { inner: lua })
     }
 
     /// One status bar line summing up the wrong key spellings and the keys
@@ -380,13 +361,6 @@ impl PluginHost {
     /// the log already.
     pub fn take_key_warning(&self) -> Option<String> {
         self.inner.key_lint.take_summary()
-    }
-
-    /// The store that `maki.api.register_permission_rule` writes into. Hand
-    /// it to every [`maki_agent::permissions::PermissionManager`] so plugin
-    /// rules apply to all sessions.
-    pub fn plugin_rules(&self) -> Arc<PluginRuleStore> {
-        Arc::clone(&self.plugin_rules)
     }
 
     /// Stop the Lua thread from taking new work without joining it, so the
@@ -492,7 +466,6 @@ impl PluginHost {
                 None => *merged = Some(raw),
             }
         }
-        warnings.extend(self.permission_name_warning(&owner));
         Ok(())
     }
 
@@ -862,28 +835,6 @@ impl PluginHost {
         self.load_declared_packages(packages, &[], config)
     }
 
-    /// The names the plugin registered that maki's own permission defaults are
-    /// keyed on. Taking such a name is allowed, and a drop-in replacement may
-    /// want the builtin's rules, but the user has to be told which rules the
-    /// plugin just inherited. One warning lists them all, because the TUI
-    /// flashes a single warning and a per-tool one would drop the rest.
-    fn permission_name_warning(&self, plugin: &str) -> Option<String> {
-        let snapshot = self.registry.iter();
-        let names: Vec<String> = snapshot
-            .iter()
-            .filter(|t| t.source.plugin.as_ref() == plugin)
-            .filter(|t| carries_builtin_defaults(t.name()))
-            .map(|t| format!("`{}`", t.name()))
-            .collect();
-        if names.is_empty() {
-            return None;
-        }
-        Some(format!(
-            "{plugin}: registered {}, so it {PERMISSION_NAME_WARNING}",
-            names.join(", ")
-        ))
-    }
-
     /// As `load_packages`, with the declarations that may carry a custom
     /// loader. A package with no matching declaration loads its `plugin/*.lua`.
     pub fn load_declared_packages(
@@ -946,7 +897,7 @@ impl PluginHost {
                     ),
                 };
                 match result {
-                    Ok(()) => warnings.extend(self.permission_name_warning(&pkg.name)),
+                    Ok(()) => {}
                     Err(e) if e.is_version_floor() => {
                         tracing::warn!(
                             package = %pkg.name,
@@ -1021,7 +972,6 @@ impl PluginHost {
             tx: self.inner.tx.clone(),
             prio_tx: self.inner.prio_tx.clone(),
             moves: self.inner.moves.clone(),
-            layered: Arc::clone(&self.inner.layered),
             background: self.inner.background.clone(),
         }
     }
@@ -1062,9 +1012,6 @@ pub struct EventHandle {
     /// User-initiated requests bypass queued bulk work (session restores).
     prio_tx: UnboundedSender<Request>,
     moves: UnboundedSender<MoveRequest>,
-    /// Published by the Lua thread and read without touching it: whether
-    /// asking a chain can change the answer at all.
-    layered: Arc<LayeredTools>,
     background: BackgroundTasks,
 }
 
@@ -1074,7 +1021,6 @@ impl EventHandle {
             tx,
             prio_tx: unbounded_channel().0,
             moves: unbounded_channel().0,
-            layered: Arc::default(),
             background: BackgroundTasks::default(),
         }
     }
@@ -1090,65 +1036,6 @@ impl EventHandle {
     #[doc(hidden)]
     pub fn disconnected_for_test() -> Self {
         Self::from_tx(unbounded_channel().0)
-    }
-
-    /// Whether a plugin is layering either of the plan form slots. False on a
-    /// stock install, where the form opens in the frame the plan lands in: a
-    /// request loop busy with a `/reload` or a long tool call would otherwise
-    /// keep the user waiting for an answer that cannot differ.
-    pub fn plan_form_layered(&self) -> bool {
-        self.layered.layers_surface(PLAN_FORM_SLOT)
-            || self.layered.layers_surface(PLAN_FORM_ACTIONS_SLOT)
-    }
-
-    /// Runs the handler behind a plugin row of {session}'s plan form, named
-    /// by its position in the menu [`Self::open_plan_form`] built and the
-    /// {generation} that menu was published with.
-    ///
-    /// The receiver answers whether the row's built-in action still runs, and
-    /// disconnects when the pick never reached the host, so the caller can
-    /// tell the user instead of going quiet.
-    pub fn run_plan_action(
-        &self,
-        session: String,
-        generation: u64,
-        row: usize,
-        path: String,
-        parallel: bool,
-    ) -> oneshot::Receiver<PlanActionOutcome> {
-        let (reply, rx) = oneshot::channel();
-        let _ = self.prio_tx.send(Request::RunPlanAction {
-            session,
-            generation,
-            row,
-            path,
-            parallel,
-            reply,
-        });
-        rx
-    }
-
-    /// Asks the `ui.plan_form*` chains what to draw for a draft that just
-    /// landed, starting from the {rows} the host proposes. The menu answers
-    /// with {request} as its generation. The receiver answers `None` when a
-    /// layer took the form over, and disconnects when the host is gone, which
-    /// leaves the caller the built-in form.
-    pub fn open_plan_form(
-        &self,
-        path: String,
-        session: String,
-        request: u64,
-        rows: Vec<PlanFormRow>,
-    ) -> oneshot::Receiver<Option<PlanMenu>> {
-        let (reply, rx) = oneshot::channel();
-        let _ = self.prio_tx.send(Request::OpenPlanForm {
-            path,
-            session,
-            request,
-            rows,
-            reply,
-        });
-        rx
     }
 
     /// True when no runtime is draining requests. Production handles stay
@@ -1169,16 +1056,8 @@ impl EventHandle {
             tx: shared.clone(),
             prio_tx: shared,
             moves: unbounded_channel().0,
-            layered: Arc::default(),
             background: BackgroundTasks::default(),
         }
-    }
-
-    /// The same handle, reporting {slots} as layered, for a test that drives
-    /// the UI without a host.
-    pub(crate) fn layering(mut self, slots: &[&str]) -> Self {
-        self.layered = Arc::new(LayeredTools::with_surfaces(slots));
-        self
     }
 
     pub fn run_command(&self, plugin: Arc<str>, command: Arc<str>, args: String, depth: u8) {
@@ -1551,7 +1430,6 @@ mod tests {
             tx,
             prio_tx,
             moves: unbounded_channel().0,
-            layered: Arc::default(),
             background: BackgroundTasks::default(),
         };
         handle.run_command(
@@ -2278,12 +2156,12 @@ mod tests {
         fs::create_dir(&global).unwrap();
         fs::write(
             global.join("init.lua"),
-            "maki.setup({ always_yolo = false, always_fast = true })",
+            "maki.setup({ always_workflow = false, always_fast = true })",
         )
         .unwrap();
         fs::write(
             dir.path().join(".maki/init.lua"),
-            "maki.setup({ always_yolo = true })",
+            "maki.setup({ always_workflow = true })",
         )
         .unwrap();
 
@@ -2293,7 +2171,7 @@ mod tests {
             .load_init_files_from_dir(InitFiles::Global, Some(global.clone()), &mut warnings)
             .unwrap()
             .unwrap();
-        assert_eq!(global_only.always_yolo, Some(false));
+        assert_eq!(global_only.always_workflow, Some(false));
         assert_eq!(global_only.always_fast, Some(true));
 
         let project_host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
@@ -2305,7 +2183,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(merged.always_yolo, Some(true));
+        assert_eq!(merged.always_workflow, Some(true));
         assert_eq!(merged.always_fast, Some(true));
     }
 
@@ -2770,10 +2648,10 @@ mod tests {
     fn set_prompt_ignores_known_section_missing_from_template() {
         let (_host, slots) = slots_from(
             "absent",
-            r#"maki.api.set_prompt({ slot = "identity", prompt = "plan", content = "never lands" })"#,
+            r#"maki.api.set_prompt({ slot = "conventions", prompt = "research", content = "never lands" })"#,
         );
-        assert!(contents(&slots, PromptId::Plan, Slot::Identity).is_empty());
-        assert!(!assemble(PromptId::Plan, &slots, "").contains("never lands"));
+        assert!(contents(&slots, PromptId::Research, Slot::Conventions).is_empty());
+        assert!(!assemble(PromptId::Research, &slots, "").contains("never lands"));
     }
 
     #[test]
@@ -2868,7 +2746,7 @@ mod tests {
             r#"
             maki.api.set_prompt({ prompt = "system", slot = "identity", content = "" })
             maki.api.set_prompt({ prompt = "system", slot = "conventions", content = "" })
-            maki.api.set_prompt({ prompt = "plan", content = "" })
+            maki.api.set_prompt({ prompt = "research", content = "" })
             "#,
         );
         const CODING_CONVENTION: &str = "Never assume a library is available.";
@@ -2877,14 +2755,13 @@ mod tests {
         let rendered = assemble(PromptId::System, &slots, "");
         assert!(!rendered.contains("You are Maki"));
         assert!(!rendered.contains(CODING_CONVENTION));
-        assert_eq!(assemble(PromptId::Plan, &slots, ""), "");
-        assert!(slots.has_template(PromptId::Plan));
+        assert_eq!(assemble(PromptId::Research, &slots, ""), "");
+        assert!(slots.has_template(PromptId::Research));
     }
 
     #[test_case("system", PromptId::System ; "system")]
     #[test_case("research", PromptId::Research ; "research")]
     #[test_case("general", PromptId::General ; "general")]
-    #[test_case("plan", PromptId::Plan ; "plan")]
     fn complete_replacement_has_no_implicit_sections(name: &str, id: PromptId) {
         const TEMPLATE: &str = "You help analyse information.";
         let (_host, slots) = slots_from(
@@ -2901,17 +2778,17 @@ mod tests {
         host.load_source(
             "aaa_section",
             r#"
-            maki.api.set_prompt({ prompt = "plan", slot = "conventions", content = "Follow the evidence." })
-            maki.api.register_prompt_hint({ prompt = "plan", slot = "conventions", content = "Use the library catalogue." })
+            maki.api.set_prompt({ prompt = "research", slot = "conventions", content = "Follow the evidence." })
+            maki.api.register_prompt_hint({ prompt = "research", slot = "conventions", content = "Use the library catalogue." })
             "#,
         ).unwrap();
         host.load_source(
             "zzz_template",
-            r#"maki.api.set_prompt({ prompt = "plan", content = "{{conventions}}" })"#,
+            r#"maki.api.set_prompt({ prompt = "research", content = "{{conventions}}" })"#,
         )
         .unwrap();
         let slots = runtime().block_on(host.event_handle().collect_prompt_slots(None));
-        assert_eq!(assemble(PromptId::Plan, &slots, ""), CONTENT);
+        assert_eq!(assemble(PromptId::Research, &slots, ""), CONTENT);
     }
 
     #[test]

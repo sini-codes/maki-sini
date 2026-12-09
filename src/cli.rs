@@ -8,8 +8,6 @@ use color_eyre::eyre::bail;
 use thiserror::Error;
 
 use maki_agent::HostPrompt;
-use maki_agent::tools::{all_builtin_tool_names, is_builtin_tool};
-use maki_config::AgentConfig;
 
 use crate::print::OutputFormat;
 
@@ -132,17 +130,13 @@ pub struct Cli {
     /// host and every builtin plugin running, so tools and the default
     /// keymap still load. Use this to recover from a broken `init.lua`
     /// or keymap override. Only Lua `init.lua` files are affected;
-    /// `permissions.toml`, custom commands, and env files load as usual.
+    /// custom commands and env files load as usual.
     #[arg(long)]
     pub no_plugins: bool,
 
     /// Run plugin Lua on the interpreter with full debug info (no native codegen)
     #[arg(long)]
     pub no_jit: bool,
-
-    /// Skip all permission prompts (allow everything)
-    #[arg(long, alias = "dangerously-skip-permissions")]
-    pub yolo: bool,
 
     /// Load shared project `.maki` config for this run without asking and
     /// without recording an answer. For containers and CI, where the state
@@ -153,14 +147,6 @@ pub struct Cli {
     /// Exit after the agent completes (for automation workflows)
     #[arg(long)]
     pub exit_on_done: bool,
-
-    /// Pre-approve tools (comma-separated). Accepts PascalCase (Claude Code) or snake_case.
-    #[arg(long, value_delimiter = ',', visible_alias = "allowedTools")]
-    pub allowed_tools: Vec<String>,
-
-    /// Disallowed tools (comma-separated).
-    #[arg(long, value_delimiter = ',', visible_alias = "disallowedTools")]
-    pub disallowed_tools: Vec<String>,
 
     /// Write this run under a chosen session ID, unless one already exists there
     #[arg(long)]
@@ -185,10 +171,6 @@ pub struct Cli {
     /// Append text to the main agent's system prompt
     #[arg(long)]
     pub append_system_prompt: Option<String>,
-
-    /// Permission mode for SDK
-    #[arg(long)]
-    pub permission_mode: Option<String>,
 
     /// Include partial streaming messages in SDK output
     #[arg(long)]
@@ -279,24 +261,6 @@ impl Cli {
         }
     }
 
-    /// `--allowed-tools` replaces the allowlist and rejects an unknown name;
-    /// `--disallowed-tools` adds to the denylist and skips one.
-    pub fn apply_tool_flags(&self, agent: &mut AgentConfig) -> Result<()> {
-        if !self.allowed_tools.is_empty() {
-            agent.allowed_tools = self
-                .allowed_tools
-                .iter()
-                .map(|t| normalize_tool_name(t))
-                .collect::<Result<Vec<_>>>()?;
-        }
-        agent.disabled_tools.extend(
-            self.disallowed_tools
-                .iter()
-                .filter_map(|t| normalize_tool_name(t).ok()),
-        );
-        Ok(())
-    }
-
     pub fn is_sdk_mode(&self) -> bool {
         self.print && matches!(self.input_format, InputFormat::StreamJson)
     }
@@ -328,7 +292,7 @@ impl Cli {
     /// `--verbose` stay out, because Claude Code wrappers pass them on every
     /// path. `every_visible_flag_is_placed` makes each new flag pick a side,
     /// and the matrix in `site/docs/content/cli/_index.md` is a copy by hand.
-    fn scoped_flags(&self) -> [ScopedFlag; 6] {
+    fn scoped_flags(&self) -> [ScopedFlag; 5] {
         let host_prompt = self.host_prompt();
         [
             ScopedFlag {
@@ -350,11 +314,6 @@ impl Cli {
                 name: "max-budget-usd",
                 set: self.max_budget_usd.is_some(),
                 paths: &[RunPath::Print, RunPath::Sdk],
-            },
-            ScopedFlag {
-                name: "permission-mode",
-                set: self.permission_mode.is_some(),
-                paths: &[RunPath::Sdk],
             },
             ScopedFlag {
                 name: "image",
@@ -442,9 +401,6 @@ pub enum Command {
         /// Model spec (provider/model-id)
         #[arg(short, long)]
         model: Option<String>,
-        /// Skip all permission prompts
-        #[arg(long)]
-        yolo: bool,
     },
     /// Show the rendered system prompt or tool definitions
     Prompt(PromptArgs),
@@ -465,9 +421,6 @@ pub struct PromptArgs {
     /// Prompt variant: system (default), research, general
     #[arg(value_enum, default_value_t = PromptVariant::System)]
     pub variant: PromptVariant,
-    /// Append the plan mode reminder to the system prompt
-    #[arg(long)]
-    pub plan: bool,
     /// Show tool definitions (JSON) instead of prompt text
     #[arg(long)]
     pub tools: bool,
@@ -567,28 +520,6 @@ pub enum AuthAction {
     Status,
 }
 
-fn normalize_tool_name(name: &str) -> Result<String> {
-    let mut result = String::with_capacity(name.len() + 4);
-    for (i, c) in name.chars().enumerate() {
-        if c.is_ascii_uppercase() {
-            if i > 0 {
-                result.push('_');
-            }
-            result.push(c.to_ascii_lowercase());
-        } else {
-            result.push(c);
-        }
-    }
-    if !is_builtin_tool(&result) {
-        bail!(
-            "unknown tool '{}'. Valid tools: {}",
-            name,
-            all_builtin_tool_names().join(", ")
-        );
-    }
-    Ok(result)
-}
-
 #[cfg(test)]
 mod tests {
     use clap::{ArgAction, Command as ClapCommand, CommandFactory};
@@ -613,11 +544,8 @@ mod tests {
         "no-commands",
         "no-plugins",
         "no-jit",
-        "yolo",
         "trust",
         "exit-on-done",
-        "allowed-tools",
-        "disallowed-tools",
         "session-id",
         "fork-session",
         "include-partial-messages",
@@ -640,26 +568,6 @@ mod tests {
         let mut command = Cli::command();
         command.build();
         snapshot_help(&mut command, "maki");
-    }
-
-    #[test_case("Read", "read")]
-    #[test_case("Bash", "bash")]
-    #[test_case("CodeExecution", "code_execution")]
-    #[test_case("code_execution", "code_execution"; "snake_passthrough")]
-    fn normalize_tool_name_valid_inputs(input: &str, expected: &str) {
-        assert_eq!(normalize_tool_name(input).unwrap(), expected);
-    }
-
-    #[test]
-    fn normalize_tool_name_rejects_unknown() {
-        let result = normalize_tool_name("NonExistentTool");
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("unknown tool"));
-    }
-
-    #[test]
-    fn normalize_tool_name_multi_edit_rejects_snake_variant() {
-        assert!(normalize_tool_name("MultiEdit").is_err());
     }
 
     /// `--session-id` with `-c` stays legal: continue the latest, but write
@@ -737,7 +645,6 @@ mod tests {
     #[test_case(&["--append-system-prompt", APPEND, "prompt", "research"], Some("append-system-prompt") ; "subagent_prompt_append")]
     #[test_case(&["--system-prompt", REPLACE, "prompt", "--tools"], Some("system-prompt") ; "tools_prompt_replace")]
     #[test_case(&["--max-turns", "3"], Some("max-turns") ; "tui_max_turns")]
-    #[test_case(&["-p", "--permission-mode", "plan"], Some("permission-mode") ; "print_permission_mode")]
     #[test_case(&["--image", "a.png"], Some("image") ; "tui_image")]
     fn run_path_flag_check(args: &[&str], rejected: Option<&'static str>) {
         let checked = parse(args).check_run_path_flags();

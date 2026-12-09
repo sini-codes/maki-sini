@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use maki_agent::AgentMode;
 use maki_agent::agent::tool_dispatch;
 use maki_agent::tools::interpreter_bridge;
 use maki_agent::tools::test_support::stub_ctx;
@@ -50,7 +49,7 @@ fn setup(output_mode: ToolOutputMode) -> (PluginHost, ToolContext) {
         .collect();
     host.load_builtins(&PluginsConfig::from_plugins(plugins))
         .unwrap();
-    let mut ctx = stub_ctx(&AgentMode::Build);
+    let mut ctx = stub_ctx();
     ctx.registry = registry;
     ctx.output_mode = output_mode;
     ctx.config.rtk = false;

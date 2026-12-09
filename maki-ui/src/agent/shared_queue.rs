@@ -11,8 +11,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use maki_agent::{
-    AgentInput, AgentMode, CompactReason, EarlierInput, ExtractedCommand, ImageSource,
-    InterruptSource,
+    AgentInput, CompactReason, EarlierInput, ExtractedCommand, ImageSource, InterruptSource,
 };
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
@@ -24,7 +23,7 @@ const COMPACT_LABEL: &str = "/compact";
 
 type Items = Arc<Mutex<VecDeque<QueueItem>>>;
 /// What a message must agree on with its neighbours to share their turn.
-type BatchKey = (AgentMode, bool);
+type BatchKey = bool;
 
 pub(crate) struct QueuedMessage {
     pub(crate) text: String,
@@ -61,7 +60,6 @@ impl QueuedInput {
     /// classified here instead of silently merging across.
     fn batch_key(&self) -> Option<BatchKey> {
         let AgentInput {
-            mode,
             workflow,
             prompt,
             message: _,
@@ -72,7 +70,7 @@ impl QueuedInput {
             fast: _,
             source: _,
         } = &self.input;
-        prompt.is_none().then(|| (mode.clone(), *workflow))
+        prompt.is_none().then_some(*workflow)
     }
 }
 
@@ -309,14 +307,12 @@ mod tests {
     const SECOND: &str = "second";
     const THIRD: &str = "third";
     const PROMPT_NAME: &str = "server/review";
-    const PLAN_PATH: &str = "plan.md";
     const NOT_AN_INTERRUPT: &str = "expected an interrupt carrying the queued messages";
     const GUIDANCE: &str = "keep the failing test names";
 
     fn input(message: &str) -> AgentInput {
         AgentInput {
             message: message.into(),
-            mode: Default::default(),
             images: Vec::new(),
             preamble: Vec::new(),
             earlier: Vec::new(),
@@ -339,12 +335,6 @@ mod tests {
 
     fn message(text: &str) -> QueueItem {
         QueueItem::Message(queued(text, 0))
-    }
-
-    fn plan_message(text: &str) -> QueueItem {
-        let mut queued = queued(text, 0);
-        queued.input.mode = AgentMode::Plan(PLAN_PATH.into());
-        QueueItem::Message(queued)
     }
 
     fn workflow_message(text: &str) -> QueueItem {
@@ -433,8 +423,6 @@ mod tests {
     #[test_case(vec![message(FIRST), compact(None), message(SECOND)], vec![vec![FIRST], vec![COMPACT_LABEL], vec![SECOND]] ; "compact_splits_the_drain_and_keeps_its_place")]
     #[test_case(vec![message(FIRST), prompt_message(SECOND), message(THIRD)], vec![vec![FIRST], vec![SECOND], vec![THIRD]] ; "mcp_prompt_runs_alone")]
     #[test_case(vec![message(FIRST)], vec![vec![FIRST]] ; "single_message_unchanged")]
-    #[test_case(vec![plan_message(FIRST), plan_message(SECOND)], vec![vec![FIRST, SECOND]] ; "one_mode_rides_together")]
-    #[test_case(vec![plan_message(FIRST), message(SECOND)], vec![vec![FIRST], vec![SECOND]] ; "mode_change_splits_the_drain")]
     #[test_case(vec![message(FIRST), workflow_message(SECOND), message(THIRD)], vec![vec![FIRST], vec![SECOND], vec![THIRD]] ; "workflow_change_splits_the_drain")]
     fn pop_run_groups_the_queue_into_turns(items: Vec<QueueItem>, expected: Vec<Vec<&str>>) {
         let (tx, rx, _notify_rx) = queue();

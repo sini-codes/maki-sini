@@ -1,11 +1,7 @@
-use std::mem;
-use std::path::Path;
-use std::slice::from_ref;
 use std::sync::Arc;
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
-use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::{debug, error, info, warn};
@@ -18,59 +14,40 @@ use maki_providers::{
 };
 use maki_storage::frame::{LiveFacts, PromptFacts};
 
-use super::compaction::{self, CompactReason, CompactSteer, Compacted, CompactionPlan};
+use super::compaction::{self, CompactReason, Compacted};
 use super::display_order::{observation_detail, observation_line};
 use super::frame::{
     FRAME_REBUILT, FrameFit, RunContextBuilder, context_update, fingerprint, fit_frame,
 };
 use super::history::{Cutter, History, sanitize_cancelled_history};
-use super::hook::{AgentHooks, AgentSlot};
 use super::instructions::{CallInstructions, LoadedInstructions};
-use super::streaming::{StreamError, StreamRequest, min_output, stream_with_retry};
+use super::streaming::{StreamError, StreamRequest, stream_with_retry};
 use super::tool_dispatch::{self, RecentCalls};
 use crate::cancel::{CancelMap, CancelToken};
 use crate::mcp::{McpSession, ToolDeferral};
-use crate::permissions::PermissionManager;
 use crate::prompt::ResolvedPrompts;
-use crate::tools::hook::Verdict;
 use crate::tools::{
-    BackgroundFor, Deadline, FileAccess, LocalTools, ToolAudience, ToolContext, ToolFilter,
-    ToolOutputMode, ToolRegistry,
+    Deadline, FileAccess, LocalTools, ToolAudience, ToolContext, ToolFilter, ToolOutputMode,
+    ToolRegistry,
 };
 use crate::{
-    AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, DoneReason, EventSender,
-    ExtractedCommand, InputSource, InterruptSource, RunLedger, SessionMailbox, SteerKind,
-    TurnCompleteEvent,
+    AgentConfig, AgentError, AgentEvent, AgentInput, DoneReason, EventSender, ExtractedCommand,
+    InputSource, InterruptSource, RunLedger, SessionMailbox, TurnCompleteEvent,
 };
 use maki_config::{ModelPolicy, ToolOutputLines};
 use maki_storage::id::SessionRef;
 
 const MAX_REAUTH_ATTEMPTS: u32 = 2;
-/// One compaction is the whole remedy for an overflowing prompt, so a second
-/// overflow in a row means it did not help and retrying only burns a summary.
 const MAX_OVERFLOW_RECOVERIES: u32 = 1;
 const NUDGE_PROMPT: &str = "You just executed tool calls but returned an empty response. Please process the tool results above and continue with the task.";
-/// A model that stalls once often stalls again on the retry, so it gets
-/// plenty of chances before the turn ends empty handed.
 const MAX_NUDGES: u32 = 20;
-/// Counted over non-padding messages.
 const RECENT_TOOL_WINDOW: usize = 5;
 const USER_INTERRUPT_TAG: &str = "user-interrupt";
 const USER_INTERRUPT_NOTE: &str =
     "The user sent a new message while you were working. Address it and continue.";
 const PARENT_INTERRUPT_TAG: &str = "parent-interrupt";
 const PARENT_INTERRUPT_NOTE: &str = "Your parent agent or a plugin sent this while you were working, not the user. Address it and continue.";
-/// A layer that always answers "continue" would never let the run end, and
-/// the user would pay for every turn of it. So `agent.stop` gets this many in
-/// a row, and the count starts over whenever the user speaks.
-const MAX_STOP_CONTINUATIONS: u32 = 3;
-const FIELD_TEXT: &str = "text";
-const STOP_FINISHED: &str = "finished";
-const STOP_MAX_TOKENS: &str = "max_tokens";
-const EMPTIED_MESSAGE: &str = "A plugin emptied the message, so there was nothing to send.";
 const NO_FRAME: &str = "no prompt frame to send the request under";
-/// The reason the API gives when it drops the old model's thinking after a
-/// switch. That is expected and does not mean the prefix moved.
 const MODEL_BINDING_MISMATCH: &str = "model_binding_mismatch";
 const MAX_LOGGED_PATHS: usize = 5;
 const THINKING_DROPPED: &str =
@@ -123,13 +100,7 @@ pub struct AgentParams {
     pub model: Model,
     pub config: AgentConfig,
     pub tool_output_lines: ToolOutputLines,
-    pub permissions: Arc<PermissionManager>,
     pub session_id: Option<SessionRef>,
-    /// The chat session a plugin runs this agent for in the background, `None`
-    /// for anything the user watches. Its file writes are denied while the
-    /// chat plans, see [`crate::AgentSeed::background_write_block`]. Subagents
-    /// inherit it, or a monitor could get around the block by starting one.
-    pub background_for: BackgroundFor,
     pub task_id: Option<Arc<str>>,
     pub mailbox: Option<SessionMailbox>,
     pub timeouts: maki_providers::Timeouts,
@@ -166,7 +137,6 @@ pub struct Agent<'h> {
     /// compaction and on a model switch, the only times these facts change
     /// within a run, and not before every request.
     prompt_facts: Option<PromptFacts>,
-    mode: AgentMode,
     user_response_rx: Option<Arc<Mutex<UnboundedReceiver<String>>>>,
     interrupt_source: Option<Arc<dyn InterruptSource>>,
     cancel: CancelToken,
@@ -178,21 +148,14 @@ pub struct Agent<'h> {
     instruction_files: Arc<Vec<String>>,
     rollback_len: usize,
     carry_from: usize,
-    /// A defer over input no turn has answered holds `carry_from` through the
-    /// save turn.
-    defer_pins: bool,
     mcp: Option<McpSession>,
     config: AgentConfig,
     tool_output_lines: ToolOutputLines,
     reauth: bool,
     reauth_attempts: u32,
     overflow_recoveries: u32,
-    permissions: Arc<PermissionManager>,
     opts: RequestOptions,
     session_id: Option<SessionRef>,
-    background_for: BackgroundFor,
-    /// The task whose tool call opened this run: `Some` only for a task
-    /// child, whose hooks see it as `ctx.task_id`.
     task_id: Option<Arc<str>>,
     mailbox: Option<SessionMailbox>,
     timeouts: maki_providers::Timeouts,
@@ -205,7 +168,6 @@ pub struct Agent<'h> {
     local_tools: LocalTools,
     model_policy: Arc<ModelPolicy>,
     model_sync: Option<Arc<ArcSwap<ModelSlot>>>,
-    stop_continuations: u32,
     /// The last tool round moved a call to the background. Its receipt tells
     /// the model to end the turn, so an empty reply after it is no stall.
     moved_last_round: bool,
@@ -218,14 +180,12 @@ impl<'h> Agent<'h> {
             model: Arc::new(params.model),
             config: params.config,
             tool_output_lines: params.tool_output_lines,
-            permissions: params.permissions,
             timeouts: params.timeouts,
             history: run.history,
             gauge: run.gauge,
             event_tx: run.event_tx,
             context: run.context,
             prompt_facts: None,
-            mode: AgentMode::default(),
             user_response_rx: None,
             interrupt_source: None,
             cancel: CancelToken::none(),
@@ -237,14 +197,12 @@ impl<'h> Agent<'h> {
             instruction_files: Arc::default(),
             rollback_len: 0,
             carry_from: 0,
-            defer_pins: false,
             mcp: None,
             reauth: false,
             reauth_attempts: 0,
             overflow_recoveries: 0,
             opts: RequestOptions::default(),
             session_id: params.session_id,
-            background_for: params.background_for,
             task_id: params.task_id,
             mailbox: params.mailbox,
             file_access: params.file_access,
@@ -256,7 +214,6 @@ impl<'h> Agent<'h> {
             local_tools: LocalTools::default(),
             model_policy: params.model_policy,
             model_sync: None,
-            stop_continuations: 0,
             moved_last_round: false,
         }
     }
@@ -316,7 +273,6 @@ impl<'h> Agent<'h> {
     pub async fn run(&mut self, input: AgentInput) -> Result<DoneReason, AgentError> {
         let AgentInput {
             message,
-            mode,
             images,
             preamble,
             earlier,
@@ -324,44 +280,34 @@ impl<'h> Agent<'h> {
             fast,
             workflow,
             prompt: _,
-            source,
+            source: _,
         } = input;
         self.begin(RequestOptions {
             thinking,
             fast,
             ..Default::default()
         });
-        self.mode = mode;
         self.workflow = workflow;
-        // Each message of a burst is judged on its own, and one kept message is
-        // enough for the run to go on.
         let burst = earlier
             .into_iter()
             .map(|e| (e.message, e.images, e.preamble))
             .chain([(message, images, preamble)]);
         let mut prompt = None;
         for (message, images, preamble) in burst {
-            let kept = match self
-                .filter_user_message(&message, images.len(), source)
-                .await
-            {
-                Err(AgentError::Cancelled) => return self.finish(Err(AgentError::Cancelled)),
-                kept => kept?,
+            let text = if message.trim().is_empty() {
+                String::new()
+            } else {
+                message.clone()
             };
-            // A burst dropped whole or a run cancelled by now sends nothing,
-            // so it must not rebuild the frame either. The next run sees the
-            // same change. The input still lands.
-            if kept.is_some() && prompt.is_none() {
+            if prompt.is_none() {
                 match self.refresh_frame().await {
                     Err(AgentError::Cancelled) => {}
                     refreshed => refreshed?,
                 }
             }
-            let kept = kept.map(|text| {
-                self.history.offer_title_source(&message, &text);
-                prompt = Some(text.clone());
-                Message::user_with_images(text, images)
-            });
+            self.history.offer_title_source(&message, &text);
+            prompt = Some(text.clone());
+            let kept = Some(Message::user_with_images(text, images));
             self.land_input(preamble, kept, true)?;
         }
         let Some(message) = prompt else {
@@ -371,7 +317,6 @@ impl<'h> Agent<'h> {
 
         info!(
             model = %self.model.id,
-            mode = ?self.mode,
             message_len = message.len(),
             "agent run started"
         );
@@ -424,7 +369,6 @@ impl<'h> Agent<'h> {
     fn begin(&mut self, opts: RequestOptions) {
         self.rollback_len = self.history.len();
         self.carry_from = self.history.len();
-        self.stop_continuations = 0;
         self.moved_last_round = false;
         self.opts = RequestOptions {
             display: self.config.thinking_display,
@@ -592,15 +536,14 @@ impl<'h> Agent<'h> {
     /// (a run start, an interrupt switching modes, a model switch, a
     /// compaction) has to remember to tell it.
     fn tell_changes(&mut self) {
-        // Plan mode is in no rendered prompt, so only the agent knows it.
         let now = LiveFacts {
-            plan: self.mode.plan_path().map(Path::to_path_buf),
+            plan: None,
             prompt: self.prompt_facts.clone(),
         };
         if let Some(update) = self
             .history
             .told()
-            .and_then(|told| context_update(&told, &now, &self.prompt_slots))
+            .and_then(|told| context_update(&told, &now))
         {
             self.history.push(update);
         }
@@ -809,12 +752,7 @@ impl<'h> Agent<'h> {
             }
         }
 
-        // Everything the turn appended is answered, so a compaction from here
-        // on may summarize it. Input arriving after this point may not, and a
-        // defer over unanswered input holds the carry for this one turn.
-        if !mem::take(&mut self.defer_pins) {
-            self.carry_from = self.history.len();
-        }
+        self.carry_from = self.history.len();
 
         if self.handle_queued_command().await? {
             return Ok(TurnOutcome::Continue);
@@ -826,11 +764,7 @@ impl<'h> Agent<'h> {
             self.land_mailbox()?;
             return Ok(TurnOutcome::Continue);
         }
-        let reason = stop_reason.into();
-        if self.keep_going(reason).await? {
-            return Ok(TurnOutcome::Continue);
-        }
-        Ok(TurnOutcome::Done(reason))
+        Ok(TurnOutcome::Done(stop_reason.into()))
     }
 
     /// After a model switch the API flags the old model's thinking again on
@@ -854,121 +788,6 @@ impl<'h> Agent<'h> {
                 .join(",");
             warn!(session = ?self.session_id, model = %self.model.id, count = moved.len(), kind = %first.kind, reason = %first.reason, paths = %paths, "thinking block failed the prefix check");
         }
-    }
-
-    /// The session's own model and gauge, even when a compaction summarizes
-    /// with another model, because that is the run the layers are steering.
-    fn hooks(&self) -> AgentHooks<'_> {
-        AgentHooks {
-            registry: &self.registry,
-            session_id: self.session_id.as_ref(),
-            task_id: self.task_id.as_deref(),
-            model: &self.model,
-            cancel: &self.cancel,
-            context_size: self.gauge.size(),
-        }
-    }
-
-    /// `None` means a layer dropped the message. A rewrite is what history
-    /// keeps, and the frontend hears about it so the transcript can show the
-    /// two differ. A rewrite down to nothing counts as a drop, or the model
-    /// would be asked to answer a transcript with nothing new in it. Blank
-    /// text comes back empty, since providers refuse a whitespace-only block.
-    async fn filter_user_message(
-        &self,
-        message: &str,
-        images: usize,
-        source: InputSource,
-    ) -> Result<Option<String>, AgentError> {
-        let blank = |text: &str| text.trim().is_empty();
-        if blank(message) && images == 0 {
-            return Ok(Some(String::new()));
-        }
-        let hooks = self.hooks();
-        let verdict = hooks
-            .fire(
-                AgentSlot::UserMessage,
-                || json!({ FIELD_TEXT: message, "images": images, "source": source.as_str() }),
-            )
-            .await;
-        // A layer that redacts must not be skipped by pressing Esc on it.
-        if self.cancel.is_cancelled() && hooks.wraps(AgentSlot::UserMessage) {
-            return Err(AgentError::Cancelled);
-        }
-        let dropped = |reason: String| {
-            info!(source = source.as_str(), %reason, "agent.user_message dropped the message");
-            self.steer(SteerKind::MessageDropped, reason).map(|()| None)
-        };
-        let text = match verdict {
-            Verdict::Replaced(value) => match value.get(FIELD_TEXT).and_then(Value::as_str) {
-                Some(text) if blank(text) && images == 0 => {
-                    return dropped(EMPTIED_MESSAGE.into());
-                }
-                Some(text) if text != message => {
-                    info!(
-                        source = source.as_str(),
-                        "agent.user_message rewrote the message"
-                    );
-                    self.steer(SteerKind::MessageRewritten, text.to_owned())?;
-                    text.to_owned()
-                }
-                _ => message.to_owned(),
-            },
-            Verdict::Denied(reason) => return dropped(reason),
-            Verdict::Unchanged | Verdict::Ask { .. } => message.to_owned(),
-        };
-        Ok(Some(if blank(&text) { String::new() } else { text }))
-    }
-
-    fn steer(&self, kind: SteerKind, text: String) -> Result<(), AgentError> {
-        self.event_tx.send(AgentEvent::Steered { kind, text })
-    }
-
-    /// True when a layer kept the run going, with its message now last in
-    /// history. A run out of turns is not asked, because its continuation
-    /// would just sit there unanswered.
-    async fn keep_going(&mut self, reason: DoneReason) -> Result<bool, AgentError> {
-        if self.stop_continuations >= MAX_STOP_CONTINUATIONS || self.turns_exhausted() {
-            return Ok(false);
-        }
-        let reason = match reason {
-            DoneReason::MaxTokens => STOP_MAX_TOKENS,
-            _ => STOP_FINISHED,
-        };
-        let last_message = self
-            .history
-            .as_slice()
-            .last()
-            .filter(|m| matches!(m.role, Role::Assistant))
-            .and_then(Message::first_text_content)
-            .unwrap_or_default();
-        let verdict = self
-            .hooks()
-            .fire(AgentSlot::Stop, || {
-                json!({
-                    "reason": reason,
-                    "last_message": last_message,
-                    "num_turns": self.num_turns,
-                })
-            })
-            .await;
-        if self.cancel.is_cancelled() {
-            return Err(AgentError::Cancelled);
-        }
-        let Verdict::Replaced(value) = verdict else {
-            return Ok(false);
-        };
-        let Some(message) = compaction::continue_text(&value) else {
-            return Ok(false);
-        };
-        self.stop_continuations += 1;
-        info!(
-            continuations = self.stop_continuations,
-            "agent.stop kept the run going"
-        );
-        self.steer(SteerKind::Continued, message.to_owned())?;
-        self.history.push(Message::synthetic(message.to_owned()));
-        Ok(true)
     }
 
     /// The gauge is a chars/4 floor, so a prompt can overflow with the
@@ -1148,9 +967,7 @@ impl<'h> Agent<'h> {
             provider: Arc::clone(&self.provider),
             model: Arc::clone(&self.model),
             event_tx: self.event_tx.clone(),
-            mode: self.mode.clone(),
             session_id: self.session_id.clone(),
-            background_for: self.background_for.clone(),
             task_id: self.task_id.clone(),
             context_size: self.gauge.size(),
             tool_use_id: None,
@@ -1168,7 +985,6 @@ impl<'h> Agent<'h> {
             tool_filter,
             tool_output_lines: self.tool_output_lines,
             output_mode: ToolOutputMode::Compact,
-            permissions: Arc::clone(&self.permissions),
             timeouts: self.timeouts,
             file_access: Arc::clone(&self.file_access),
             prompt_slots: Arc::clone(&self.prompt_slots),
@@ -1184,9 +1000,6 @@ impl<'h> Agent<'h> {
         }
     }
 
-    /// The threshold gate, and the landing spot of a plugin's compaction
-    /// request. A landing compaction leaves the continuation message the
-    /// model answers next.
     async fn try_auto_compact(&mut self) -> Result<(), AgentError> {
         let pending = self.mailbox.as_ref().and_then(|m| m.take_compact());
         if let Some(request) = pending
@@ -1206,68 +1019,26 @@ impl<'h> Agent<'h> {
         self.compact_now(CompactReason::Auto).await
     }
 
-    /// A compaction the user or the model asked for, whatever the context
-    /// size; true when one landed. A layer may skip it, since unlike the
-    /// overflow guard nothing here has to happen before this very request.
     async fn run_compaction(
         &mut self,
-        reason: CompactReason,
+        _reason: CompactReason,
         instructions: Option<&str>,
     ) -> Result<bool, AgentError> {
-        let CompactionPlan::Proceed(steer) =
-            compaction::steer_compaction(&self.hooks(), &self.config, reason, instructions, false)
-                .await
-        else {
-            return Ok(false);
-        };
-        self.do_compact(steer).await?;
+        self.do_compact(instructions).await?;
         Ok(true)
     }
 
-    /// A layer may skip an automatic compaction to wait for a better moment,
-    /// but only until the provider itself refuses the prompt. A defer skips
-    /// one ask and hands the model a nudge; the next gate compacts.
-    async fn compact_now(&mut self, reason: CompactReason) -> Result<(), AgentError> {
-        // A defer needs room for the turn that saves before it, or the next
-        // request would overflow instead of landing the compaction.
-        let can_defer = reason == CompactReason::Auto
-            && !self.gauge.defer_used()
-            && u64::from(self.gauge.size()) + u64::from(min_output(&self.model))
-                <= u64::from(self.model.context_window);
-        let plan =
-            compaction::steer_compaction(&self.hooks(), &self.config, reason, None, can_defer)
-                .await;
-        match plan {
-            CompactionPlan::Skipped => Ok(()),
-            CompactionPlan::Deferred(text) => {
-                self.gauge.mark_deferred();
-                self.defer_pins = self.carry_from < self.history.len();
-                self.steer(SteerKind::CompactDeferred, text.clone())?;
-                let nudge = Message::synthetic(text);
-                self.gauge.append(from_ref(&nudge));
-                self.history.push(nudge);
-                Ok(())
-            }
-            CompactionPlan::Proceed(steer) => {
-                self.event_tx.send(AgentEvent::AutoCompacting {
-                    context_size: self.gauge.size(),
-                    context_window: self.model.context_window,
-                })?;
-                self.do_compact(steer).await
-            }
-        }
+    async fn compact_now(&mut self, _reason: CompactReason) -> Result<(), AgentError> {
+        self.event_tx.send(AgentEvent::AutoCompacting {
+            context_size: self.gauge.size(),
+            context_window: self.model.context_window,
+        })?;
+        self.do_compact(None).await
     }
 
-    async fn do_compact(&mut self, steer: CompactSteer) -> Result<(), AgentError> {
-        // Compaction replaces the whole transcript, so input no turn has
-        // answered yet would be summarized away before the model ever saw it,
-        // images and all. `carry_from` is where that input starts: the run's
-        // own prompt, plus anything queued in since the last turn ended.
+    async fn do_compact(&mut self, instructions: Option<&str>) -> Result<(), AgentError> {
         let carry_len = self.history.len().saturating_sub(self.carry_from);
         let context_size_before = self.gauge.size();
-        // Asked for before the transcript goes, while a cancel can still end
-        // the run with nothing changed. Past the summary the frame is gone,
-        // and a run stopping there would leave the gauge at the old size.
         let build = (self.context)(&self.model, self.workflow);
         let next = self
             .cancel
@@ -1281,16 +1052,6 @@ impl<'h> Agent<'h> {
             &self.model_policy,
         )
         .await;
-        // Built from the fields, not `self.hooks()`, which would borrow all of
-        // `self` while `history` is lent out mutably.
-        let hooks = AgentHooks {
-            registry: &self.registry,
-            session_id: self.session_id.as_ref(),
-            task_id: self.task_id.as_deref(),
-            model: &self.model,
-            cancel: &self.cancel,
-            context_size: context_size_before,
-        };
         let Compacted {
             summary,
             duration,
@@ -1298,11 +1059,14 @@ impl<'h> Agent<'h> {
         } = compaction::compact_history(
             &*compact_provider,
             &compact_model,
+            &self.model,
             self.history,
             &self.event_tx,
-            &hooks,
+            &self.cancel,
+            self.session_id.as_ref(),
+            context_size_before,
             &self.config,
-            steer.instructions.as_deref(),
+            instructions,
             carry_len,
             self.timeouts.retry,
             &self.ledger,
@@ -1311,26 +1075,12 @@ impl<'h> Agent<'h> {
         let carry_from = self.history.len() - carried;
         self.rollback_len = carry_from;
         self.carry_from = carry_from;
-        self.defer_pins = false;
-        // The old prefix has nothing worth keeping now, so the new prompt picks
-        // up every fact told since.
         self.prompt_facts.clone_from(&next.facts);
         fit_frame(self.history, next, self.mcp.as_ref(), &self.model);
-        // An unanswered prompt says what to do next better than the generic
-        // nudge, so it stands in for it. A layer's own words still go in.
-        if let Some(text) = &steer.continue_text {
-            self.steer(SteerKind::CompactContinued, text.clone())?;
-        }
         if carried == 0 {
             self.history
-                .push(Message::synthetic(compaction::continue_message(
-                    steer.continue_text.as_deref(),
-                )));
-        } else if let Some(text) = steer.continue_text {
-            self.history.push(Message::synthetic(text));
+                .push(Message::synthetic(compaction::continue_message(None)));
         }
-        // The measurement the gauge holds describes the transcript that was
-        // just summarized away, so what is left is all it may count.
         if let Some((system, tools)) = self.history.request_prefix() {
             self.gauge.reset(self.history.as_slice(), system, tools);
         }
@@ -1351,11 +1101,7 @@ impl<'h> Agent<'h> {
         let Some(cmd) = source.poll() else {
             return Ok(false);
         };
-        // True only when something new landed for the model. Going on without
-        // it would send the finished answer back as the last message.
         match cmd {
-            // The burst lands as consecutive user messages, so one request
-            // carries all of it.
             ExtractedCommand::Interrupt(inputs) => {
                 let mut kept_any = false;
                 let last = inputs.len().saturating_sub(1);
@@ -1364,22 +1110,14 @@ impl<'h> Agent<'h> {
                         text: input.message.clone(),
                         images: input.images.clone(),
                     })?;
-                    let kept = self
-                        .filter_user_message(&input.message, input.images.len(), input.source)
-                        .await?;
-                    let message = kept.map(|text| {
-                        self.history.offer_title_source(&input.message, &text);
-                        interrupt_message(text, input.images, input.source)
-                    });
-                    if message.is_some() {
-                        self.mode = input.mode;
-                        // The user spoke, so `agent.stop` gets its full
-                        // allowance back.
-                        self.stop_continuations = 0;
-                        kept_any = true;
-                    }
-                    // Each prompt is drawn as it is consumed, so a note
-                    // drained earlier would show up between them.
+                    let text = if input.message.trim().is_empty() {
+                        String::new()
+                    } else {
+                        input.message.clone()
+                    };
+                    self.history.offer_title_source(&input.message, &text);
+                    let message = Some(interrupt_message(text, input.images, input.source));
+                    kept_any = true;
                     self.land_input(input.preamble, message, index == last)?;
                 }
                 Ok(kept_any)
@@ -1417,23 +1155,19 @@ fn interrupt_message(message: String, images: Vec<ImageSource>, source: InputSou
 #[cfg(test)]
 pub(crate) mod testing {
     use std::future::ready;
-    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use maki_config::project::{self, TrustMode};
-    use maki_config::{DefaultEffect, ModelPolicy, PermissionsConfig};
+    use maki_config::ModelPolicy;
     use maki_providers::Model;
     use maki_providers::provider::Provider;
 
     use super::AgentParams;
     use crate::agent::frame::{RunContext, RunContextBuilder};
     use crate::cancel::CancelMap;
-    use crate::permissions::PermissionManager;
     use crate::prompt::ResolvedPrompts;
-    use crate::tools::{BackgroundFor, FileAccess, RequestTools, ToolAudience};
+    use crate::tools::{FileAccess, RequestTools, ToolAudience};
     use crate::{AgentConfig, RunLedger, ToolOutputLines};
 
-    const TEST_DIR: &str = "/tmp";
     const SYSTEM: &str = "system";
 
     pub(crate) fn agent_params(provider: Arc<dyn Provider>, model: Model) -> AgentParams {
@@ -1442,19 +1176,7 @@ pub(crate) mod testing {
             model,
             config: AgentConfig::default(),
             tool_output_lines: ToolOutputLines::default(),
-            permissions: Arc::new(PermissionManager::new(
-                PermissionsConfig {
-                    default: DefaultEffect::Allow,
-                    rules: vec![],
-                    ..Default::default()
-                },
-                PathBuf::from(TEST_DIR),
-                project::resolve_noninteractive(Path::new(TEST_DIR), TrustMode::Session)
-                    .project_config,
-                Arc::default(),
-            )),
             session_id: None,
-            background_for: BackgroundFor::None,
             task_id: None,
             mailbox: None,
             timeouts: maki_providers::Timeouts::default(),
@@ -1484,7 +1206,6 @@ mod tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::future::pending;
     use std::iter;
-    use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -1497,21 +1218,19 @@ mod tests {
         RequestOptions, Role, StopReason, StreamResponse, ThinkingSupport, TokenUsage,
         adapt_images_for_model,
     };
-    use maki_storage::frame::{FactsUpdate, PlanChange};
+    use maki_storage::frame::FactsUpdate;
     use maki_storage::id::MakiId;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use test_case::test_case;
     use tokio::sync::Mutex as AsyncMutex;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
 
-    use super::compaction::FIELD_CONTINUE;
     use super::testing::{agent_params, fixed_context, sync_builder};
     use super::*;
     use crate::agent::Transcript;
     use crate::agent::frame::RunContext;
     use crate::agent::history::USER_CANCEL_MARKER;
-    use crate::agent::hook::testing::{Seen, script};
     use crate::mcp::test_support::stub_session;
     use crate::mcp::tool_names;
     use crate::prompt::{PromptId, Slot, SlotEntry};
@@ -1532,10 +1251,8 @@ mod tests {
     const THOUGHT_SIGNATURE: &str = "sig";
     const STALE_THINKING_MSG: &str = "thinking from before a new frame must not stay signed";
     const KEPT_THINKING_MSG: &str = "a new frame must keep the reasoning text";
-    const PLAN_ENDED: &str = "Plan mode ended. You may edit files again.";
     const CUSTOM_SYSTEM: &str = "You analyse information.";
     const CUSTOM_CONVENTIONS: &str = "State the evidence and uncertainty.";
-    const CUSTOM_PLAN: &str = "Draft an analysis in {plan_path}.";
     const FIRST_IDENTITY: &str = "You are the first research assistant.";
     const LAST_IDENTITY: &str = "You are the last research assistant.";
     const DEFAULT_IDENTITY_PREFIX: &str = "You are Maki, an interactive CLI coding agent.";
@@ -1808,7 +1525,6 @@ mod tests {
     fn default_input() -> AgentInput {
         AgentInput {
             message: "hello".into(),
-            mode: AgentMode::Build,
             images: Vec::new(),
             preamble: Vec::new(),
             earlier: Vec::new(),
@@ -2017,54 +1733,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn changed_plan_policy_applies_on_next_entry() {
-        let mock = MockProvider::new((0..4).map(|_| text_response(StopReason::EndTurn)).collect());
-        let requests = Arc::clone(&mock.requests);
-        let provider: Arc<dyn Provider> = Arc::new(mock);
-        let mut history = History::new(Vec::new());
-        for (custom, plan) in [(false, true), (true, true), (true, false), (true, true)] {
-            let mut prompts = ResolvedPrompts::default();
-            if custom {
-                prompts.set_template(PromptId::Plan, CUSTOM_PLAN.into());
-            }
-            let prompts = Arc::new(prompts);
-            let (mut agent, _events) =
-                make_agent_with(Arc::clone(&provider), default_model(), &mut history);
-            agent.prompt_slots = Arc::clone(&prompts);
-            agent.context = sync_builder(move |model, _| {
-                RunContext::render(&Vars::new(), "", &prompts, model, RequestTools::default())
-            });
-            agent
-                .run(AgentInput {
-                    mode: if plan {
-                        AgentMode::Plan(Path::new("/plans/analysis.md").to_path_buf())
-                    } else {
-                        AgentMode::Build
-                    },
-                    ..default_input()
-                })
-                .await
-                .unwrap();
-        }
-        let requests = requests.lock().unwrap();
-        let messages = requests[1]
-            .messages
-            .iter()
-            .map(Value::to_string)
-            .collect::<String>();
-        assert_eq!(messages.matches("Plan mode ACTIVE").count(), 1);
-        assert!(!messages.contains("Draft an analysis in /plans/analysis.md."));
-        let updates = updates(&history);
-        assert_eq!(updates.len(), 3);
-        assert!(
-            updates
-                .last()
-                .unwrap()
-                .contains("Draft an analysis in /plans/analysis.md.")
-        );
-    }
-
-    #[tokio::test]
     async fn run_ingests_preamble_then_mailbox_then_user_message() {
         let id = maki_storage::id::MakiId::generate();
         let mailbox = SessionMailbox::register(id);
@@ -2217,10 +1885,8 @@ mod tests {
 
     /// An interrupt burst is drawn prompt by prompt, so its notices land with
     /// the last prompt, or wait for the next landing when that one is dropped.
-    #[test_case(false ; "last_kept")]
-    #[test_case(true ; "last_dropped")]
     #[tokio::test]
-    async fn an_interrupt_burst_lands_notices_with_its_last_prompt(drop_last: bool) {
+    async fn an_interrupt_burst_lands_notices_with_its_last_prompt() {
         const LATER: &str = "later prompt";
         let id = maki_storage::id::MakiId::generate();
         let mailbox = SessionMailbox::register(id);
@@ -2237,12 +1903,6 @@ mod tests {
             ]),
         ]));
         agent.mailbox = Some(mailbox.clone());
-        script(&agent.registry, move |slot, value| match slot {
-            AgentSlot::UserMessage if drop_last && value[FIELD_TEXT] == LATER => {
-                Verdict::Denied(LATER.into())
-            }
-            _ => Verdict::Unchanged,
-        });
 
         assert!(agent.handle_queued_command().await.unwrap());
         drop(agent);
@@ -2254,14 +1914,8 @@ mod tests {
             .collect();
         let events = drain_events(&mut event_rx);
         let lines = notice_lines(&events);
-        if drop_last {
-            assert_eq!(kinds, [false]);
-            assert!(lines.is_empty());
-            assert_eq!(mailbox.drain().len(), 1);
-        } else {
-            assert_eq!(kinds, [false, true, false]);
-            assert_eq!(lines, [(NOTICE_LINE, Some(NOTICE_BODY))]);
-        }
+        assert_eq!(kinds, [false, true, false]);
+        assert_eq!(lines, [(NOTICE_LINE, Some(NOTICE_BODY))]);
     }
 
     #[tokio::test]
@@ -2900,10 +2554,7 @@ mod tests {
 
     const NEXT_DATE: &str = "2026-10-03";
     const MEMORY_HINT: &str = "memory/after_instructions";
-    const PLAN_FILE: &str = "/plans/p.md";
     const SWITCHED_MODEL: &str = "claude-opus-4-1-20250805";
-    const PLAN_TOLD_ONCE_MSG: &str =
-        "plan mode is in no rendered prompt, so after a compaction it must be told exactly once";
 
     /// What a frontend would render, under the test's control. The prompt
     /// spells out every fact, so a rebuilt prompt can never pass for the old one.
@@ -2980,12 +2631,8 @@ mod tests {
             (reason, drain_events(&mut event_rx))
         }
 
-        async fn run_in(&mut self, mode: AgentMode) -> Vec<Envelope> {
-            let input = AgentInput {
-                mode,
-                ..default_input()
-            };
-            self.run(input, vec![text_response(StopReason::EndTurn)], |_| {})
+        async fn run_turn(&mut self) -> Vec<Envelope> {
+            self.run(default_input(), vec![text_response(StopReason::EndTurn)], |_| {})
                 .await
                 .1
         }
@@ -3034,30 +2681,14 @@ mod tests {
     #[tokio::test]
     async fn change_between_runs_is_appended(change: fn(&mut Harness), says: &str) {
         let mut h = Harness::new(Vec::new());
-        h.run_in(AgentMode::Build).await;
+        h.run_turn().await;
         change(&mut h);
-        h.run_in(AgentMode::Build).await;
+        h.run_turn().await;
 
         h.assert_append_only();
         let updates = updates(&h.history);
         assert_eq!(updates.len(), 1);
         assert!(updates[0].contains(says));
-    }
-
-    #[tokio::test]
-    async fn plan_mode_round_trip_is_appended() {
-        let mut h = Harness::new(Vec::new());
-        let plan = AgentMode::Plan(PLAN_FILE.into());
-        for mode in [plan.clone(), AgentMode::Build, plan] {
-            h.run_in(mode).await;
-        }
-
-        h.assert_append_only();
-        let updates = updates(&h.history);
-        assert_eq!(updates.len(), 3);
-        assert!(updates[0].contains(PLAN_FILE));
-        assert!(updates[1].contains(PLAN_ENDED));
-        assert!(updates[2].contains(PLAN_FILE));
     }
 
     /// Neither fits in an update. Other tools need another array, and a prompt
@@ -3071,7 +2702,7 @@ mod tests {
             .await;
         let first_frame = h.history.frame().cloned();
         change(&h.world);
-        let events = h.run_in(AgentMode::Build).await;
+        let events = h.run_turn().await;
 
         assert_ne!(h.history.frame().cloned(), first_frame);
         assert!(events.iter().any(|e| matches!(
@@ -3097,7 +2728,7 @@ mod tests {
             })
         };
         let mut h = Harness::new(Vec::new());
-        h.run_in(AgentMode::Build).await;
+        h.run_turn().await;
         let first_frame = h.history.frame().cloned();
         *h.world.tool.lock().unwrap() = "reloaded";
 
@@ -3123,60 +2754,29 @@ mod tests {
         assert!(!rebuilt(&events));
         assert_eq!(h.history.frame().cloned(), first_frame);
 
-        assert!(rebuilt(&h.run_in(AgentMode::Build).await));
+        assert!(rebuilt(&h.run_turn().await));
         assert_ne!(h.history.frame().cloned(), first_frame);
     }
 
-    /// Swapping maki's prompt for one the host wrote, or back, rebuilds the
-    /// frame. No fact may be told blank, or repeated when the new prompt
-    /// already states it, while plan mode is still told under either.
-    #[test_case(false ; "rendered_to_host_written")]
-    #[test_case(true ; "host_written_to_rendered")]
-    #[tokio::test]
-    async fn switching_who_wrote_the_prompt_tells_only_plan_mode(host_written_first: bool) {
-        let mut h = Harness::new(Vec::new());
-        h.world
-            .host_written
-            .store(host_written_first, Ordering::Relaxed);
-        h.run_in(AgentMode::Plan(PLAN_FILE.into())).await;
-        h.world.change(|f| f.date = NEXT_DATE.into());
-        h.world
-            .host_written
-            .store(!host_written_first, Ordering::Relaxed);
-        *h.world.authored.lock().unwrap() = "host prompt";
-        h.run_in(AgentMode::Build).await;
-
-        let updates = updates(&h.history);
-        assert_eq!(updates.len(), 2);
-        assert!(updates[0].contains(PLAN_FILE));
-        assert!(updates[1].contains(PLAN_ENDED));
-        assert!(!updates[1].contains(NEXT_DATE));
-    }
-
-    /// A new process keeps the stored prompt instead of rendering today's, and
-    /// learns what the model last heard from the transcript alone. The frame
-    /// can't help with that, because it never mentions plan mode, and a rewind
-    /// can take back an update the model already got.
     #[test_case(false ; "resume")]
     #[test_case(true ; "rewind")]
     #[tokio::test]
     async fn restored_session_continues_the_prefix(rewind: bool) {
         let mut h = Harness::new(Vec::new());
-        h.run_in(AgentMode::Plan(PLAN_FILE.into())).await;
+        h.run_turn().await;
         let kept = h.history.len();
         h.world.change(|f| f.date = NEXT_DATE.into());
         if rewind {
-            h.run_in(AgentMode::Build).await;
+            h.run_turn().await;
             h.requests.lock().unwrap().pop();
         }
         h.restart(kept);
-        h.run_in(AgentMode::Build).await;
+        h.run_turn().await;
 
         h.assert_append_only();
         let updates = updates(&h.history);
         let last = updates.last().unwrap();
         assert!(last.contains(NEXT_DATE));
-        assert!(last.contains(PLAN_ENDED));
     }
 
     const ORIGIN_DATE: &str = "2026-10-01";
@@ -3253,7 +2853,7 @@ mod tests {
 
     async fn after_rebuild_on_resume(h: &mut Harness) -> usize {
         h.world.change(|f| *f = origin_facts());
-        h.run_in(AgentMode::Build).await;
+        h.run_turn().await;
         let resumed_len = h.history.len();
         *h.world.tool.lock().unwrap() = RELOADED_TOOL;
         h.restart(resumed_len);
@@ -3286,8 +2886,8 @@ mod tests {
         let mut h = Harness::new(Vec::new());
         let imported_len = after_import(&mut h).await;
         h.world.change(change);
-        let events = h.run_in(AgentMode::Build).await;
-        h.run_in(AgentMode::Build).await;
+        let events = h.run_turn().await;
+        h.run_turn().await;
 
         h.assert_append_only();
         assert!(!announced_rebuild(&events), "an import loses no cache");
@@ -3303,7 +2903,7 @@ mod tests {
         let mut h = Harness::new(Vec::new());
         h.history = imported(None, prior_turn());
         h.world.change(|f| *f = origin_facts());
-        let events = h.run_in(AgentMode::Build).await;
+        let events = h.run_turn().await;
 
         assert!(!announced_rebuild(&events));
         assert!(updates(&h.history).is_empty());
@@ -3323,8 +2923,8 @@ mod tests {
         let mut h = Harness::new(Vec::new());
         let resumed_len = after_rebuild_on_resume(&mut h).await;
         h.world.change(change);
-        let events = h.run_in(AgentMode::Build).await;
-        h.run_in(AgentMode::Build).await;
+        let events = h.run_turn().await;
+        h.run_turn().await;
 
         assert!(announced_rebuild(&events));
         assert_eq!(
@@ -3347,11 +2947,11 @@ mod tests {
         let mut h = Harness::new(Vec::new());
         let imported_len = after_import(&mut h).await;
         h.world.change(|f| f.cwd = HERE_CWD.into());
-        h.run_in(AgentMode::Build).await;
+        h.run_turn().await;
         h.requests.lock().unwrap().clear();
         h.restart(imported_len);
-        h.run_in(AgentMode::Build).await;
-        h.run_in(AgentMode::Build).await;
+        h.run_turn().await;
+        h.run_turn().await;
 
         h.assert_append_only();
         assert_eq!(
@@ -3368,16 +2968,16 @@ mod tests {
     async fn rewind_past_an_update_before_a_rebuild_tells_it_again() {
         let mut h = Harness::new(Vec::new());
         h.world.change(|f| *f = origin_facts());
-        h.run_in(AgentMode::Build).await;
+        h.run_turn().await;
         let before_update = h.history.len();
         h.world.change(|f| f.cwd = HERE_CWD.into());
-        h.run_in(AgentMode::Build).await;
+        h.run_turn().await;
         *h.world.tool.lock().unwrap() = RELOADED_TOOL;
         h.world.change(|f| f.cwd = ELSEWHERE_CWD.into());
-        h.run_in(AgentMode::Build).await;
+        h.run_turn().await;
         h.restart(before_update);
         h.world.change(|f| f.cwd = HERE_CWD.into());
-        h.run_in(AgentMode::Build).await;
+        h.run_turn().await;
 
         assert_eq!(
             appended_updates(&h.history, before_update),
@@ -3394,15 +2994,9 @@ mod tests {
         let mut h = Harness::new(Vec::new());
         let from = setup(&mut h).await;
         h.world.change(|f| f.cwd = HERE_CWD.into());
-        h.run_in(AgentMode::Plan(PLAN_FILE.into())).await;
+        h.run_turn().await;
 
-        assert_eq!(
-            appended_updates(&h.history, from),
-            vec![FactsUpdate {
-                plan: Some(PlanChange::Entered(PLAN_FILE.into())),
-                ..cwd_moved()
-            }]
-        );
+        assert_eq!(appended_updates(&h.history, from), vec![cwd_moved()]);
     }
 
     /// Which servers are up by now is luck, so a resumed process sends the MCP
@@ -3437,7 +3031,7 @@ mod tests {
     #[tokio::test]
     async fn compaction_refreshes_the_frame() {
         let mut h = Harness::new(Vec::new());
-        h.run_in(AgentMode::Build).await;
+        h.run_turn().await;
         h.world.change(|f| f.date = NEXT_DATE.into());
         let replies = (0..3).map(|_| thought_response()).collect();
         h.run(default_input(), replies, with_compact).await;
@@ -3459,14 +3053,14 @@ mod tests {
     #[tokio::test]
     async fn a_cancel_during_the_context_build_stops_the_compaction_before_it_starts() {
         let mut h = Harness::new(Vec::new());
-        h.run_in(AgentMode::Build).await;
+        h.run_turn().await;
         let frame = h.history.frame().cloned();
 
         let (trigger, cancel) = CancelToken::new();
         let fire = trigger.handle();
         let world = h.world.builder();
         let builds = AtomicU32::new(0);
-        let replies = vec![thought_response(), summary_response()];
+        let replies = vec![thought_response(), text_response(StopReason::EndTurn)];
         let (reason, events) = h
             .run(default_input(), replies, |agent| {
                 with_compact(agent);
@@ -3493,133 +3087,6 @@ mod tests {
             REQUESTS_BEFORE_THE_SUMMARY,
             "{UNPAID_SUMMARY_MSG}"
         );
-    }
-
-    /// The prompt a compaction builds can't say plan mode either. If the
-    /// update was summarized away it has to be told again, and if it was
-    /// carried over with the unanswered prompt it must not be told twice.
-    #[test_case(false ; "summarized_away")]
-    #[test_case(true ; "carried_over")]
-    #[tokio::test]
-    async fn plan_mode_survives_compaction(carried: bool) {
-        let (prior, replies) = if carried {
-            let prior = (0..OVERFLOW_CHUNKS)
-                .map(|i| Message::user(format!("{OVERFLOW_CHUNK}{i}")))
-                .collect();
-            (prior, 2)
-        } else {
-            (Vec::new(), 3)
-        };
-        let mut h = Harness::new(prior);
-        if carried {
-            h.model = small_context_model(TINY_CONTEXT_WINDOW, TINY_MAX_OUTPUT);
-        }
-        let input = AgentInput {
-            mode: AgentMode::Plan(PLAN_FILE.into()),
-            ..default_input()
-        };
-        let replies = (0..replies)
-            .map(|_| text_response(StopReason::EndTurn))
-            .collect();
-        h.run(input, replies, |agent| {
-            if carried {
-                agent.auto_compact = true;
-            } else {
-                with_compact(agent);
-            }
-        })
-        .await;
-
-        let updates = updates(&h.history);
-        assert_eq!(updates.len(), 1, "{PLAN_TOLD_ONCE_MSG}");
-        assert!(updates[0].contains(PLAN_FILE), "{PLAN_TOLD_ONCE_MSG}");
-        let told_at = h
-            .history
-            .as_slice()
-            .iter()
-            .position(Message::is_context_update)
-            .unwrap();
-        let last_request = h.requests.lock().unwrap().last().unwrap().messages.len();
-        assert!(told_at < last_request, "{PLAN_TOLD_ONCE_MSG}");
-    }
-
-    /// The model never sees a dropped message, so it must not see the change
-    /// that came with it either. The next kept message brings it along, right
-    /// in front of itself and after anything a dropped message left behind.
-    #[tokio::test]
-    async fn dropped_message_leaves_the_change_for_the_next_kept_one() {
-        let mut h = Harness::new(Vec::new());
-        h.run_in(AgentMode::Build).await;
-        h.world.change(|f| f.date = NEXT_DATE.into());
-        let drop_layer = |agent: &mut Agent<'_>| {
-            script(&agent.registry, drop_blocked);
-        };
-        let blocked = AgentInput {
-            message: BLOCKED.into(),
-            ..default_input()
-        };
-        let (reason, _) = h.run(blocked, Vec::new(), drop_layer).await;
-        assert_eq!(reason, DoneReason::Dropped);
-        assert!(updates(&h.history).is_empty());
-
-        let burst = AgentInput {
-            earlier: vec![EarlierInput {
-                message: BLOCKED.into(),
-                images: Vec::new(),
-                preamble: vec![Message::observation(SHELL_RESULT.into())],
-            }],
-            ..default_input()
-        };
-        h.run(burst, vec![text_response(StopReason::EndTurn)], drop_layer)
-            .await;
-
-        h.assert_append_only();
-        let updates = updates(&h.history);
-        assert_eq!(updates.len(), 1);
-        assert!(updates[0].contains(NEXT_DATE));
-        let messages = h.history.as_slice();
-        let told_at = messages
-            .iter()
-            .position(Message::is_context_update)
-            .unwrap();
-        assert_eq!(messages[told_at - 1].user_text(), Some(SHELL_RESULT));
-        assert_eq!(
-            messages[told_at + 1].user_text(),
-            Some(default_input().message.as_str())
-        );
-    }
-
-    /// An interrupt can switch modes. The model hears it right before the
-    /// message that switched, not whenever another change comes along.
-    #[tokio::test]
-    async fn interrupt_switching_mode_is_told_with_it() {
-        let mut h = Harness::new(Vec::new());
-        let interrupt = AgentInput {
-            mode: AgentMode::Plan(PLAN_FILE.into()),
-            ..default_input()
-        };
-        let replies = vec![
-            tool_call_response("glob", "t1"),
-            text_response(StopReason::EndTurn),
-        ];
-        h.run(default_input(), replies, |agent| {
-            agent.interrupt_source =
-                Some(MockInterruptSource::new(vec![ExtractedCommand::Interrupt(
-                    vec![interrupt],
-                )]));
-        })
-        .await;
-
-        h.assert_append_only();
-        let messages = h.history.as_slice();
-        let told_at = messages
-            .iter()
-            .position(Message::is_context_update)
-            .unwrap();
-        assert!(updates(&h.history)[0].contains(PLAN_FILE));
-        assert!(has_interrupt_in_history(&messages[told_at + 1..]));
-        let last_request = h.requests.lock().unwrap().last().unwrap().messages.len();
-        assert_eq!(last_request, messages.len() - 1, "the update went out");
     }
 
     const CONTINUE_KEPT_MSG: &str =
@@ -3682,7 +3149,7 @@ mod tests {
     #[tokio::test]
     async fn change_waits_while_an_answer_is_continued() {
         let mut h = Harness::new(Vec::new());
-        h.run_in(AgentMode::Build).await;
+        h.run_turn().await;
         h.world.change(|f| f.date = NEXT_DATE.into());
         let builder = h.world.builder();
         let (mut agent, _event_rx) = make_agent_with(
@@ -3925,12 +3392,12 @@ mod tests {
             }),
             ..Default::default()
         };
-        let mut history = History::new(vec![Message::user(CARRIED.into())]);
+        let mut history = History::new(vec![Message::user("answer this next".into())]);
         let (mut agent, _event_rx) = make_agent_with(Arc::new(provider), model, &mut history);
         agent.opts.fast = true;
         agent.carry_from = agent.history.len();
 
-        let _ = agent.do_compact(CompactSteer::default()).await;
+        let _ = agent.do_compact(None).await;
 
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), attempts as usize);
@@ -3984,13 +3451,7 @@ mod tests {
     const OVERFLOW_CHUNKS: u32 = 400;
     const TINY_CONTEXT_WINDOW: u32 = 1_000;
     const TINY_MAX_OUTPUT: u32 = 256;
-    /// Wide enough that `usable` to `context_window - min_output` leaves room
-    /// for a defer, unlike [`TINY_CONTEXT_WINDOW`] where the two coincide.
-    const DEFER_CONTEXT_WINDOW: u32 = 200_000;
-    const DEFER_MAX_OUTPUT: u32 = 8_192;
-    const DEFER_GAUGE: u32 = 170_000;
     const PENDING_PROMPT: &str = "fix the flaky test in run.rs";
-    const NEXT_PROMPT: &str = "now do the next thing";
     const COMPACT_FIRST_MSG: &str =
         "a resumed session over the threshold must compact before its first request";
     const PROMPT_KEPT_MSG: &str =
@@ -4048,54 +3509,6 @@ mod tests {
 
     /// A defer at the start of a request must not let the save turn mark the
     /// prompt answered: it stays carried verbatim across the compaction.
-    #[tokio::test]
-    async fn resumed_overflowing_history_carries_the_prompt_past_a_defer() {
-        let prior = (0..OVERFLOW_CHUNKS)
-            .map(|i| Message::user(format!("{OVERFLOW_CHUNK}{i}")))
-            .collect();
-        let mut history = History::new(prior);
-        let (mut agent, mut event_rx) = make_agent(
-            MockProvider::new(vec![
-                tool_call_response("glob", "t1"),
-                summary_response(),
-                text_response(StopReason::EndTurn),
-            ]),
-            &mut history,
-        );
-        agent.model = Arc::new(small_context_model(DEFER_CONTEXT_WINDOW, DEFER_MAX_OUTPUT));
-        *agent.gauge = ContextGauge::restored(DEFER_GAUGE);
-        agent.auto_compact = true;
-        script(
-            &agent.registry,
-            answer_only(
-                AgentSlot::CompactBefore,
-                json!({ compaction::FIELD_DEFER: DEFER_NUDGE }),
-            ),
-        );
-
-        agent
-            .run(AgentInput {
-                message: PENDING_PROMPT.into(),
-                ..default_input()
-            })
-            .await
-            .unwrap();
-
-        let events = drain_events(&mut event_rx);
-        assert_nudge_shown(&events);
-        assert!(
-            has_event(&events, |e| matches!(e, AgentEvent::CompactionDone { .. })),
-            "the save turn is followed by the compaction"
-        );
-        assert!(
-            history
-                .as_slice()
-                .iter()
-                .any(|m| m.first_text_content() == Some(PENDING_PROMPT)),
-            "{PROMPT_KEPT_MSG}"
-        );
-    }
-
     const OVERFLOW_STATUS: u16 = 413;
     const OVERFLOW_MESSAGE: &str = "prompt is too long";
     const RECOVER_MSG: &str = "an overflow the gauge missed must compact and retry";
@@ -4777,1151 +4190,4 @@ mod tests {
         assert_eq!(agent.tool_context(Arc::default()).context_size, USED);
     }
 
-    fn answer_only(
-        slot: AgentSlot,
-        value: Value,
-    ) -> impl Fn(AgentSlot, &Value) -> Verdict + Send + Sync + 'static {
-        move |fired, _| {
-            if fired == slot {
-                Verdict::Replaced(value.clone())
-            } else {
-                Verdict::Unchanged
-            }
-        }
-    }
-
-    fn steers(events: &[Envelope]) -> Vec<(SteerKind, String)> {
-        events
-            .iter()
-            .filter_map(|e| match &e.event {
-                AgentEvent::Steered { kind, text } => Some((*kind, text.clone())),
-                _ => None,
-            })
-            .collect()
-    }
-
-    const TYPED: &str = "hello";
-    const REWRITTEN: &str = "hello, with the CI log attached";
-    const PREFIXED: &str = "Memories: the user prefers short answers.\n\nhello";
-    const REDACTED: &str = "h[REDACTED]";
-    const DROP_REASON: &str = "that prompt is on the blocklist";
-    const KEEP_GOING: &str = "The todo list still has open items.";
-    const BLOCKED: &str = "blocked";
-    const SHELL_RESULT: &str = "shell result";
-
-    fn drop_blocked(slot: AgentSlot, value: &Value) -> Verdict {
-        match slot {
-            AgentSlot::UserMessage if value[FIELD_TEXT] == BLOCKED => {
-                Verdict::Denied(DROP_REASON.into())
-            }
-            AgentSlot::CompactBefore => Verdict::Replaced(json!({ compaction::FIELD_SKIP: true })),
-            _ => Verdict::Unchanged,
-        }
-    }
-
-    #[tokio::test]
-    async fn user_message_rewrite_is_what_the_model_sees() {
-        let mut history = History::new(Vec::new());
-        let (mut agent, mut event_rx) = make_agent(
-            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
-            &mut history,
-        );
-        let seen = script(
-            &agent.registry,
-            answer_only(AgentSlot::UserMessage, json!({ FIELD_TEXT: REWRITTEN })),
-        );
-
-        agent.run(default_input()).await.unwrap();
-        drop(agent);
-
-        assert_eq!(history.as_slice()[0].user_text(), Some(REWRITTEN));
-        let (slot, value) = seen.lock().unwrap()[0].clone();
-        assert_eq!(slot, AgentSlot::UserMessage);
-        assert_eq!(value["source"], InputSource::Tui.as_str());
-        assert_eq!(
-            steers(&drain_events(&mut event_rx)),
-            [(SteerKind::MessageRewritten, REWRITTEN.to_owned())]
-        );
-    }
-
-    /// Context a layer wraps around the prompt must not name the session, but
-    /// a prompt it redacted or dropped offers nothing, so the secret it kept
-    /// out can never become the title.
-    #[test_case(|_, _| Verdict::Unchanged, Some(TYPED) ; "unchanged")]
-    #[test_case(|_, _| Verdict::Replaced(json!({ FIELD_TEXT: PREFIXED })), Some(TYPED) ; "prefixed")]
-    #[test_case(|_, _| Verdict::Replaced(json!({ FIELD_TEXT: REWRITTEN })), Some(TYPED) ; "suffixed")]
-    #[test_case(|_, _| Verdict::Replaced(json!({ FIELD_TEXT: REDACTED })), None ; "redacted")]
-    #[test_case(|_, _| Verdict::Denied(DROP_REASON.into()), None ; "denied")]
-    #[tokio::test]
-    async fn title_source_is_the_typed_text_only_when_the_layer_kept_it(
-        answer: fn(AgentSlot, &Value) -> Verdict,
-        expected: Option<&str>,
-    ) {
-        let mut history = History::new(Vec::new());
-        let (mut agent, _event_rx) = make_agent(
-            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
-            &mut history,
-        );
-        script(&agent.registry, answer);
-
-        agent.run(default_input()).await.unwrap();
-        drop(agent);
-
-        assert_eq!(history.snapshot().title_source.as_deref(), expected);
-    }
-
-    /// A cut turn ends on its marker, so a dropped interrupt still leaves
-    /// work to go on with. After a finished answer it leaves nothing, and a
-    /// request then would end on the model's own reply. The mock panics on a
-    /// request it has no reply for, so the second case proves none went out.
-    #[test_case(Message::synthetic(USER_CANCEL_MARKER.into()), vec![text_response(StopReason::EndTurn)], DoneReason::EndTurn ; "after_a_cut_turn_the_work_goes_on")]
-    #[test_case(text_response(StopReason::EndTurn).message, Vec::new(), DoneReason::Dropped ; "after_a_finished_answer_nothing_is_sent")]
-    #[tokio::test]
-    async fn resume_with_a_dropped_interrupt(
-        last: Message,
-        replies: Vec<StreamResponse>,
-        expected: DoneReason,
-    ) {
-        let mut history = History::new(vec![Message::user("go".into()), last]);
-        let (agent, _event_rx) = make_agent(MockProvider::new(replies), &mut history);
-        let mut agent = agent.with_interrupt_source(MockInterruptSource::new(vec![
-            ExtractedCommand::Interrupt(vec![AgentInput {
-                message: BLOCKED.into(),
-                ..default_input()
-            }]),
-        ]));
-        script(&agent.registry, drop_blocked);
-
-        let reason = agent
-            .resume(Vec::new(), RequestOptions::default())
-            .await
-            .unwrap();
-        drop(agent);
-
-        assert_eq!(reason, expected);
-        assert!(matches!(
-            history.as_slice().last().unwrap().role,
-            Role::Assistant
-        ));
-    }
-
-    /// The mock has no responses and panics on any request, so passing proves
-    /// the model never heard the message.
-    #[test_case(|_, _| Verdict::Denied(DROP_REASON.into()), DROP_REASON ; "denied")]
-    #[test_case(|_, _| Verdict::Replaced(json!({ FIELD_TEXT: " " })), EMPTIED_MESSAGE ; "rewritten_to_nothing")]
-    #[tokio::test]
-    async fn user_message_drop_ends_the_run_before_any_request(
-        answer: fn(AgentSlot, &Value) -> Verdict,
-        reason: &str,
-    ) {
-        let mut history = History::new(Vec::new());
-        let (mut agent, mut event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
-        script(&agent.registry, answer);
-
-        let done = agent.run(default_input()).await.unwrap();
-        drop(agent);
-
-        assert_eq!(done, DoneReason::Dropped);
-        assert!(history.is_empty());
-        assert_eq!(
-            steers(&drain_events(&mut event_rx)),
-            [(SteerKind::MessageDropped, reason.to_owned())]
-        );
-    }
-
-    /// The mock holds one response, so a run that went on anyway would panic
-    /// on its second request.
-    #[test_case(ExtractedCommand::Interrupt(vec![AgentInput { message: BLOCKED.into(), ..default_input() }]) ; "dropped_interrupt")]
-    #[test_case(ExtractedCommand::Compact { instructions: None, reason: CompactReason::Manual } ; "skipped_compact")]
-    #[tokio::test]
-    async fn queued_command_that_lands_nothing_ends_the_run(cmd: ExtractedCommand) {
-        let mut history = History::new(Vec::new());
-        let (agent, _event_rx) = make_agent(
-            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
-            &mut history,
-        );
-        let mut agent = agent.with_interrupt_source(MockInterruptSource::new(vec![cmd]));
-        script(&agent.registry, drop_blocked);
-
-        let reason = agent.run(default_input()).await.unwrap();
-        drop(agent);
-
-        assert_eq!(reason, DoneReason::EndTurn);
-        assert!(matches!(
-            history.as_slice().last().unwrap().role,
-            Role::Assistant
-        ));
-    }
-
-    /// The shell result lands in every case, even when every message around
-    /// it is dropped. The user already ran that command, so it is not a layer's
-    /// call to make.
-    #[test_case(BLOCKED, "hello", &[SHELL_RESULT, "hello"], DoneReason::EndTurn ; "earlier_dropped")]
-    #[test_case("first", BLOCKED, &[SHELL_RESULT, "first"], DoneReason::EndTurn ; "last_dropped")]
-    #[test_case(BLOCKED, BLOCKED, &[SHELL_RESULT], DoneReason::Dropped ; "all_dropped")]
-    #[tokio::test]
-    async fn burst_filters_every_message(
-        first: &str,
-        last: &str,
-        expected: &[&str],
-        expected_reason: DoneReason,
-    ) {
-        let mut history = History::new(Vec::new());
-        let (mut agent, _event_rx) = make_agent(
-            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
-            &mut history,
-        );
-        script(&agent.registry, drop_blocked);
-        let input = AgentInput {
-            message: last.into(),
-            earlier: vec![EarlierInput {
-                message: first.into(),
-                images: Vec::new(),
-                preamble: vec![Message::observation(SHELL_RESULT.into())],
-            }],
-            ..default_input()
-        };
-
-        let reason = agent.run(input).await.unwrap();
-        drop(agent);
-
-        assert_eq!(reason, expected_reason);
-        let users: Vec<_> = history
-            .as_slice()
-            .iter()
-            .filter(|m| matches!(m.role, Role::User))
-            .filter_map(Message::user_text)
-            .collect();
-        assert_eq!(users, expected);
-    }
-
-    /// A layer that always says "continue" is exactly what both bounds are
-    /// for. The mock holds one turn past what the bound allows, so a missing
-    /// bound panics instead of looping.
-    #[test_case(None, MAX_STOP_CONTINUATIONS ; "capped_in_a_row")]
-    #[test_case(Some(1), 0 ; "not_asked_on_the_last_turn")]
-    #[tokio::test]
-    async fn stop_continuations_are_bounded(max_turns: Option<u32>, allowed: u32) {
-        let allowed = allowed as usize;
-        let mut history = History::new(Vec::new());
-        let (mut agent, mut event_rx) = make_agent(
-            MockProvider::new(
-                (0..=allowed)
-                    .map(|_| text_response(StopReason::EndTurn))
-                    .collect(),
-            ),
-            &mut history,
-        );
-        agent.config.max_turns = max_turns;
-        script(
-            &agent.registry,
-            answer_only(AgentSlot::Stop, json!({ FIELD_CONTINUE: KEEP_GOING })),
-        );
-
-        let reason = agent.run(default_input()).await.unwrap();
-        drop(agent);
-
-        assert_eq!(reason, DoneReason::EndTurn);
-        assert_continued(&drain_events(&mut event_rx), &history, allowed);
-    }
-
-    /// The user is told about every continuation and the model reads each one.
-    fn assert_continued(events: &[Envelope], history: &History, expected: usize) {
-        assert_eq!(steers(events).len(), expected);
-        let continued = history
-            .as_slice()
-            .iter()
-            .filter(|m| m.first_text_content() == Some(KEEP_GOING))
-            .count();
-        assert_eq!(continued, expected);
-    }
-
-    /// A slow stop layer is the widest window a cancel can land in after the
-    /// answer is done, and the frontend must still hear it was cancelled.
-    #[tokio::test]
-    async fn cancel_during_stop_layer_reports_cancelled() {
-        let (trigger, cancel) = CancelToken::new();
-        let trigger = Mutex::new(Some(trigger));
-        let mut history = History::new(Vec::new());
-        let (agent, _event_rx) = make_agent(
-            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
-            &mut history,
-        );
-        let mut agent = agent.with_cancel(cancel);
-        script(&agent.registry, move |slot, _| {
-            if slot == AgentSlot::Stop
-                && let Some(trigger) = trigger.lock().unwrap().take()
-            {
-                trigger.cancel();
-            }
-            Verdict::Unchanged
-        });
-
-        let reason = agent.run(default_input()).await.unwrap();
-        drop(agent);
-
-        assert_eq!(reason, DoneReason::Cancelled);
-        assert_ends_with_cancel_marker(&history);
-    }
-
-    /// The mock has no responses, so a message that got through would panic
-    /// on the request.
-    #[tokio::test]
-    async fn cancel_during_user_message_layer_keeps_the_message_out() {
-        let (trigger, cancel) = CancelToken::new();
-        let trigger = Mutex::new(Some(trigger));
-        let mut history = History::new(Vec::new());
-        let (agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
-        let mut agent = agent.with_cancel(cancel);
-        script(&agent.registry, move |_, _| {
-            if let Some(trigger) = trigger.lock().unwrap().take() {
-                trigger.cancel();
-            }
-            Verdict::Unchanged
-        });
-
-        let reason = agent.run(default_input()).await.unwrap();
-        drop(agent);
-
-        assert_eq!(reason, DoneReason::Cancelled);
-        assert!(history.is_empty());
-    }
-
-    #[tokio::test]
-    async fn stop_sees_the_last_answer() {
-        let mut history = History::new(Vec::new());
-        let (mut agent, _event_rx) = make_agent(
-            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
-            &mut history,
-        );
-        let seen = script(&agent.registry, |_, _| Verdict::Unchanged);
-
-        agent.run(default_input()).await.unwrap();
-
-        let seen = seen.lock().unwrap();
-        let (_, stop) = seen.iter().find(|(s, _)| *s == AgentSlot::Stop).unwrap();
-        assert_eq!(stop["reason"], STOP_FINISHED);
-        assert_eq!(stop["last_message"], RESPONSE_TEXT);
-        assert_eq!(stop["num_turns"], 1);
-    }
-
-    #[test_case(drop_blocked, CompactReason::Auto, false ; "auto_is_skipped")]
-    #[test_case(drop_blocked, CompactReason::Overflow, true ; "overflow_ignores_the_skip")]
-    #[test_case(|_, _| Verdict::Denied(DROP_REASON.into()), CompactReason::Auto, false ; "denied_auto_is_skipped")]
-    #[test_case(|_, _| Verdict::Denied(DROP_REASON.into()), CompactReason::Overflow, true ; "denied_overflow_still_compacts")]
-    #[tokio::test]
-    async fn compact_before_skip(
-        answer: fn(AgentSlot, &Value) -> Verdict,
-        reason: CompactReason,
-        compacts: bool,
-    ) {
-        let mut history = History::new(vec![Message::user("go".into())]);
-        let (mut agent, mut event_rx) = make_agent(
-            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
-            &mut history,
-        );
-        script(&agent.registry, answer);
-
-        agent.compact_now(reason).await.unwrap();
-        drop(agent);
-
-        let events = drain_events(&mut event_rx);
-        assert_eq!(
-            matches!(
-                compaction_events(&events).as_slice(),
-                [
-                    AgentEvent::AutoCompacting { .. },
-                    AgentEvent::CompactionStarted,
-                    AgentEvent::CompactionDone { .. }
-                ]
-            ),
-            compacts
-        );
-        if !compacts {
-            assert!(compaction_events(&events).is_empty());
-        }
-    }
-
-    const POST_COMPACTION: &str = "Re-read plan.md";
-
-    const DEFER_NUDGE: &str = "save your session state before this compaction";
-    const DEFER_SKIPPED_MSG: &str = "a deferred compaction must not compact or announce one";
-
-    fn nudges(messages: &[Message]) -> usize {
-        messages
-            .iter()
-            .filter(|m| m.first_text_content() == Some(DEFER_NUDGE))
-            .count()
-    }
-
-    #[tokio::test]
-    async fn defer_skips_one_ask_and_renews_after_the_compaction() {
-        let mut history = History::new(vec![Message::user("go".into())]);
-        let (mut agent, mut event_rx) = make_agent(
-            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
-            &mut history,
-        );
-        script(
-            &agent.registry,
-            answer_only(
-                AgentSlot::CompactBefore,
-                json!({ compaction::FIELD_DEFER: DEFER_NUDGE }),
-            ),
-        );
-
-        agent.compact_now(CompactReason::Auto).await.unwrap();
-        assert!(agent.gauge.defer_used(), "the one defer is spent");
-        assert_eq!(
-            nudges(agent.history.as_slice()),
-            1,
-            "the nudge lands as a message"
-        );
-        let events = drain_events(&mut event_rx);
-        assert!(
-            !has_event(&events, |e| matches!(e, AgentEvent::AutoCompacting { .. })),
-            "{DEFER_SKIPPED_MSG}"
-        );
-        assert_nudge_shown(&events);
-
-        agent.compact_now(CompactReason::Auto).await.unwrap();
-        assert!(
-            has_event(&drain_events(&mut event_rx), |e| matches!(
-                e,
-                AgentEvent::CompactionDone { .. }
-            )),
-            "the next ask compacts, whatever the hook still says"
-        );
-        assert!(
-            !agent.gauge.defer_used(),
-            "the compaction renews the one defer"
-        );
-
-        agent.compact_now(CompactReason::Auto).await.unwrap();
-        assert_eq!(
-            nudges(agent.history.as_slice()),
-            2,
-            "a new crossing buys a new turn"
-        );
-        drop(agent);
-    }
-
-    #[test_case(CompactReason::Manual ; "manual_is_not_deferred")]
-    #[test_case(CompactReason::Overflow ; "overflow_is_not_deferred")]
-    #[tokio::test]
-    async fn defer_only_licenses_auto(reason: CompactReason) {
-        let mut history = History::new(vec![Message::user("go".into())]);
-        let (mut agent, mut event_rx) = make_agent(
-            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
-            &mut history,
-        );
-        script(
-            &agent.registry,
-            answer_only(
-                AgentSlot::CompactBefore,
-                json!({ compaction::FIELD_DEFER: DEFER_NUDGE }),
-            ),
-        );
-
-        agent.compact_now(reason).await.unwrap();
-        let events = drain_events(&mut event_rx);
-
-        assert!(
-            has_event(&events, |e| matches!(e, AgentEvent::CompactionDone { .. })),
-            "a {reason:?} compaction does not wait on a defer"
-        );
-        assert_eq!(
-            nudges(agent.history.as_slice()),
-            0,
-            "the ignored nudge stays out"
-        );
-        assert!(!agent.gauge.defer_used(), "an ignored defer is not spent");
-        drop(agent);
-    }
-
-    /// The nudge buys one model turn, not a final answer. When that turn
-    /// saves with a tool, the gate asks again at the top of the loop and
-    /// lands the compaction without asking the model to wrap up first. The
-    /// prompt that triggered the defer stays carried verbatim.
-    #[tokio::test]
-    async fn defer_compacts_after_the_save_turn() {
-        let prior = (0..OVERFLOW_CHUNKS)
-            .map(|i| Message::user(format!("{OVERFLOW_CHUNK}{i}")))
-            .collect();
-        let mut history = History::new(prior);
-        // The save turn, the summary, and the model's turn on the carried save.
-        let (mut agent, mut event_rx) = make_agent(
-            MockProvider::new(vec![
-                tool_call_response("glob", "t1"),
-                summary_response(),
-                text_response(StopReason::EndTurn),
-            ]),
-            &mut history,
-        );
-        agent.model = Arc::new(small_context_model(DEFER_CONTEXT_WINDOW, DEFER_MAX_OUTPUT));
-        *agent.gauge = ContextGauge::restored(DEFER_GAUGE);
-        agent.auto_compact = true;
-        script(
-            &agent.registry,
-            answer_only(
-                AgentSlot::CompactBefore,
-                json!({ compaction::FIELD_DEFER: DEFER_NUDGE }),
-            ),
-        );
-
-        assert_eq!(
-            agent
-                .run(AgentInput {
-                    message: PENDING_PROMPT.into(),
-                    ..default_input()
-                })
-                .await
-                .unwrap(),
-            DoneReason::EndTurn
-        );
-
-        let events = drain_events(&mut event_rx);
-        assert_nudge_shown(&events);
-        assert!(
-            has_event(&events, |e| matches!(e, AgentEvent::CompactionDone { .. })),
-            "the save turn is followed by the compaction"
-        );
-        assert!(
-            !agent.gauge.defer_used(),
-            "the compaction renews the one defer"
-        );
-        let messages = agent.history.as_slice();
-        let summary_at = messages
-            .iter()
-            .position(|m| m.first_text_content() == Some(SUMMARY))
-            .expect("the compaction wrote its summary");
-        let prompt_at = messages
-            .iter()
-            .position(|m| m.first_text_content() == Some(PENDING_PROMPT))
-            .expect(PROMPT_KEPT_MSG);
-        assert!(
-            summary_at < prompt_at,
-            "the prompt that triggered the defer stays carried past the summary"
-        );
-        assert!(
-            messages
-                .last()
-                .is_some_and(|m| matches!(m.role, Role::Assistant)),
-            "the model answered the carried save turn"
-        );
-    }
-
-    /// A run that ends on the nudge's answer has nothing left to save, so it
-    /// ends like any other run: the next request compacts first.
-    #[tokio::test]
-    async fn a_defer_waits_for_the_next_request_when_the_model_answers() {
-        let prior = (0..OVERFLOW_CHUNKS)
-            .map(|i| Message::user(format!("{OVERFLOW_CHUNK}{i}")))
-            .collect();
-        let mut history = History::new(prior);
-        let (mut agent, mut event_rx) = make_agent(
-            MockProvider::new(vec![text_response(StopReason::EndTurn), summary_response()]),
-            &mut history,
-        );
-        agent.model = Arc::new(small_context_model(DEFER_CONTEXT_WINDOW, DEFER_MAX_OUTPUT));
-        *agent.gauge = ContextGauge::restored(DEFER_GAUGE);
-        agent.auto_compact = true;
-        script(
-            &agent.registry,
-            answer_only(
-                AgentSlot::CompactBefore,
-                json!({ compaction::FIELD_DEFER: DEFER_NUDGE }),
-            ),
-        );
-
-        assert_eq!(
-            agent
-                .run(AgentInput {
-                    message: PENDING_PROMPT.into(),
-                    ..default_input()
-                })
-                .await
-                .unwrap(),
-            DoneReason::EndTurn
-        );
-
-        let events = drain_events(&mut event_rx);
-        assert_nudge_shown(&events);
-        assert!(
-            !has_event(&events, |e| matches!(e, AgentEvent::CompactionDone { .. })),
-            "the run does not compact after its own answer"
-        );
-        assert!(agent.gauge.defer_used(), "the defer is still owed");
-
-        agent.try_auto_compact().await.unwrap();
-        assert!(
-            has_event(&drain_events(&mut event_rx), |e| matches!(
-                e,
-                AgentEvent::CompactionDone { .. }
-            )),
-            "the next request compacts first"
-        );
-    }
-
-    /// A defer owed from a finished run lands on the next run's first request.
-    /// That run already answered its prompt, so the compaction summarizes the
-    /// transcript instead of carrying all of it.
-    #[tokio::test]
-    async fn a_defer_owed_from_a_finished_run_lands_without_carrying_it() {
-        let prior = (0..OVERFLOW_CHUNKS)
-            .map(|i| Message::user(format!("{OVERFLOW_CHUNK}{i}")))
-            .collect();
-        let mut history = History::new(prior);
-        let mut gauge = ContextGauge::restored(DEFER_GAUGE);
-        let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![
-            text_response(StopReason::EndTurn),
-            summary_response(),
-            text_response(StopReason::EndTurn),
-        ]));
-        let model = small_context_model(DEFER_CONTEXT_WINDOW, DEFER_MAX_OUTPUT);
-
-        let (mut agent, _event_rx) = make_agent_with_gauge(
-            Arc::clone(&provider),
-            model.clone(),
-            &mut history,
-            &mut gauge,
-        );
-        agent.auto_compact = true;
-        script(
-            &agent.registry,
-            answer_only(
-                AgentSlot::CompactBefore,
-                json!({ compaction::FIELD_DEFER: DEFER_NUDGE }),
-            ),
-        );
-        agent
-            .run(AgentInput {
-                message: PENDING_PROMPT.into(),
-                ..default_input()
-            })
-            .await
-            .unwrap();
-        assert!(agent.gauge.defer_used(), "the defer is still owed");
-        drop(agent);
-
-        let (mut agent, mut event_rx) =
-            make_agent_with_gauge(provider, model, &mut history, &mut gauge);
-        agent.auto_compact = true;
-        script(
-            &agent.registry,
-            answer_only(
-                AgentSlot::CompactBefore,
-                json!({ compaction::FIELD_DEFER: DEFER_NUDGE }),
-            ),
-        );
-        agent
-            .run(AgentInput {
-                message: NEXT_PROMPT.into(),
-                ..default_input()
-            })
-            .await
-            .unwrap();
-        drop(agent);
-
-        let events = drain_events(&mut event_rx);
-        assert!(
-            has_event(&events, |e| matches!(e, AgentEvent::CompactionDone { .. })),
-            "the owed defer lands on the next run"
-        );
-        let messages = history.as_slice();
-        assert!(
-            messages
-                .iter()
-                .any(|m| m.first_text_content() == Some(SUMMARY)),
-            "the finished run's transcript is summarized"
-        );
-        assert!(
-            !messages
-                .iter()
-                .any(|m| m.first_text_content() == Some(PENDING_PROMPT)),
-            "a finished run already answered its prompt, so it is not carried"
-        );
-        assert!(
-            messages
-                .iter()
-                .any(|m| m.first_text_content() == Some(NEXT_PROMPT)),
-            "the new run's prompt is carried"
-        );
-    }
-
-    /// A defer mid-run has no unanswered input to protect, so the save turn
-    /// counts as answered and the compaction still tells the model to go on.
-    #[tokio::test]
-    async fn a_mid_run_defer_compacts_with_the_continue_message() {
-        let mut crossing = tool_call_response("glob", "t1");
-        crossing.usage.input = u64::from(DEFER_GAUGE);
-        let mut history = History::new(Vec::new());
-        let (mut agent, mut event_rx) = make_agent(
-            MockProvider::new(vec![
-                crossing,
-                tool_call_response("glob", "t2"),
-                summary_response(),
-                text_response(StopReason::EndTurn),
-            ]),
-            &mut history,
-        );
-        agent.model = Arc::new(small_context_model(DEFER_CONTEXT_WINDOW, DEFER_MAX_OUTPUT));
-        agent.auto_compact = true;
-        script(
-            &agent.registry,
-            answer_only(
-                AgentSlot::CompactBefore,
-                json!({ compaction::FIELD_DEFER: DEFER_NUDGE }),
-            ),
-        );
-
-        agent
-            .run(AgentInput {
-                message: PENDING_PROMPT.into(),
-                ..default_input()
-            })
-            .await
-            .unwrap();
-
-        let events = drain_events(&mut event_rx);
-        assert_nudge_shown(&events);
-        assert!(
-            has_event(&events, |e| matches!(e, AgentEvent::CompactionDone { .. })),
-            "the save turn is followed by the compaction"
-        );
-        assert_eq!(
-            nudges(agent.history.as_slice()),
-            0,
-            "nothing pins the nudge past the save turn"
-        );
-        let continue_text = compaction::continue_message(None);
-        assert!(
-            agent
-                .history
-                .as_slice()
-                .iter()
-                .any(|m| m.first_text_content() == Some(continue_text.as_str())),
-            "the model is told to go on after the compaction"
-        );
-    }
-
-    /// A skip on the ask after the save turn must not keep the pin for the
-    /// rest of the run, or an overflow compaction frees nothing.
-    #[tokio::test]
-    async fn a_skip_after_the_save_turn_releases_the_pin() {
-        let prior = (0..OVERFLOW_CHUNKS)
-            .map(|i| Message::user(format!("{OVERFLOW_CHUNK}{i}")))
-            .collect();
-        let mut history = History::new(prior);
-        let (mut agent, mut event_rx) = make_agent(
-            MockProvider::new(vec![
-                tool_call_response("glob", "t1"),
-                tool_call_response("glob", "t2"),
-                summary_response(),
-                text_response(StopReason::EndTurn),
-            ]),
-            &mut history,
-        );
-        agent.model = Arc::new(small_context_model(DEFER_CONTEXT_WINDOW, DEFER_MAX_OUTPUT));
-        *agent.gauge = ContextGauge::restored(DEFER_GAUGE);
-        agent.auto_compact = true;
-        let asks = AtomicU32::new(0);
-        script(&agent.registry, move |slot, _| {
-            if slot != AgentSlot::CompactBefore {
-                return Verdict::Unchanged;
-            }
-            match asks.fetch_add(1, Ordering::SeqCst) {
-                0 => Verdict::Replaced(json!({ compaction::FIELD_DEFER: DEFER_NUDGE })),
-                1 => Verdict::Replaced(json!({ compaction::FIELD_SKIP: true })),
-                _ => Verdict::Unchanged,
-            }
-        });
-
-        agent
-            .run(AgentInput {
-                message: PENDING_PROMPT.into(),
-                ..default_input()
-            })
-            .await
-            .unwrap();
-
-        let events = drain_events(&mut event_rx);
-        assert_nudge_shown(&events);
-        assert!(
-            has_event(&events, |e| matches!(e, AgentEvent::CompactionDone { .. })),
-            "the ask after the skip compacts"
-        );
-        assert!(
-            !agent
-                .history
-                .as_slice()
-                .iter()
-                .any(|m| m.first_text_content() == Some(PENDING_PROMPT)),
-            "the skip releases the pin, so the prompt is summarized"
-        );
-        let continue_text = compaction::continue_message(None);
-        assert!(
-            agent
-                .history
-                .as_slice()
-                .iter()
-                .any(|m| m.first_text_content() == Some(continue_text.as_str())),
-            "the compaction tells the model to go on"
-        );
-    }
-
-    /// A defer needs room for the turn that saves before it: past
-    /// `context_window - min_output` it is refused and the compaction lands.
-    #[tokio::test]
-    async fn a_defer_with_no_room_for_the_turn_is_refused() {
-        let mut history = History::new(vec![Message::user("go".into())]);
-        let (mut agent, mut event_rx) =
-            make_agent(MockProvider::new(vec![summary_response()]), &mut history);
-        agent.model = Arc::new(small_context_model(TINY_CONTEXT_WINDOW, TINY_MAX_OUTPUT));
-        *agent.gauge = ContextGauge::restored(TINY_CONTEXT_WINDOW);
-        script(
-            &agent.registry,
-            answer_only(
-                AgentSlot::CompactBefore,
-                json!({ compaction::FIELD_DEFER: DEFER_NUDGE }),
-            ),
-        );
-
-        agent.compact_now(CompactReason::Auto).await.unwrap();
-
-        assert_eq!(nudges(agent.history.as_slice()), 0, "no room, no nudge");
-        assert!(!agent.gauge.defer_used(), "the refused defer is not spent");
-        assert!(
-            has_event(&drain_events(&mut event_rx), |e| matches!(
-                e,
-                AgentEvent::CompactionDone { .. }
-            )),
-            "the compaction lands at once"
-        );
-    }
-
-    /// A task child runs the same gate, so a defer works there too.
-    #[tokio::test]
-    async fn a_subagent_run_can_defer() {
-        let mut history = History::new(vec![Message::user("go".into())]);
-        let (mut agent, _event_rx) = make_agent(
-            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
-            &mut history,
-        );
-        *agent.gauge = ContextGauge::restored(DEFER_GAUGE);
-        agent.model = Arc::new(small_context_model(DEFER_CONTEXT_WINDOW, DEFER_MAX_OUTPUT));
-        agent.task_id = Some(Arc::from("toolu_sub"));
-        script(
-            &agent.registry,
-            answer_only(
-                AgentSlot::CompactBefore,
-                json!({ compaction::FIELD_DEFER: DEFER_NUDGE }),
-            ),
-        );
-
-        agent.try_auto_compact().await.unwrap();
-        assert!(agent.gauge.defer_used());
-        assert_eq!(nudges(agent.history.as_slice()), 1);
-        drop(agent);
-    }
-
-    /// Above whatever `usable` the tiny model computes: the provider's own
-    /// count is what pushes a gauge over the threshold after a final answer;
-    /// a byte estimate of a mock response never reaches it.
-    const CLOSING_CROSSING_TOKENS: u64 = 2_000;
-
-    /// The provider's own count can cross the threshold only after the
-    /// final answer. With no plugin installed the run must end right
-    /// there: no reply nobody asked for, and the compaction waits for the
-    /// next request.
-    #[tokio::test]
-    async fn a_closing_crossing_waits_for_the_next_request() {
-        let mut history = History::new(vec![Message::user("go".into())]);
-        let mut crossing = text_response(StopReason::EndTurn);
-        crossing.usage.input = CLOSING_CROSSING_TOKENS;
-        // The answer crosses the threshold; the summary is for the next
-        // request only.
-        let (mut agent, mut event_rx) = make_agent(
-            MockProvider::new(vec![crossing, text_response(StopReason::EndTurn)]),
-            &mut history,
-        );
-        agent.model = Arc::new(small_context_model(TINY_CONTEXT_WINDOW, TINY_MAX_OUTPUT));
-        agent.auto_compact = true;
-
-        assert_eq!(
-            agent
-                .run(AgentInput {
-                    message: PENDING_PROMPT.into(),
-                    ..default_input()
-                })
-                .await
-                .unwrap(),
-            DoneReason::EndTurn
-        );
-
-        let events = drain_events(&mut event_rx);
-        assert!(
-            steers(&events).is_empty(),
-            "a plugin-less run announces nothing"
-        );
-        assert!(
-            !has_event(&events, |e| matches!(e, AgentEvent::CompactionDone { .. })),
-            "the run does not compact after its own answer"
-        );
-        let messages = agent.history.as_slice();
-        assert!(
-            matches!(messages[messages.len() - 1].role, Role::Assistant),
-            "the real answer is the last message"
-        );
-
-        agent.try_auto_compact().await.unwrap();
-        let events = drain_events(&mut event_rx);
-        assert!(
-            has_event(&events, |e| matches!(e, AgentEvent::CompactionDone { .. })),
-            "the next request compacts first"
-        );
-    }
-
-    fn assert_nudge_shown(events: &[Envelope]) {
-        assert_eq!(
-            steers(events),
-            [(SteerKind::CompactDeferred, DEFER_NUDGE.to_owned())],
-            "the nudge shows as it lands"
-        );
-    }
-
-    fn assert_words_shown(events: &[Envelope]) {
-        assert_eq!(
-            steers(events),
-            [(SteerKind::CompactContinued, KEEP_GOING.to_owned())],
-            "the layer's words show apart from the host's own nudge"
-        );
-    }
-
-    #[tokio::test]
-    async fn compact_before_continue_follows_the_configured_instructions() {
-        let mut history = History::new(vec![Message::user("go".into())]);
-        let (mut agent, mut event_rx) = make_agent(
-            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
-            &mut history,
-        );
-        agent.config.post_compaction_instructions = Some(POST_COMPACTION.into());
-        agent.carry_from = agent.history.len();
-        script(
-            &agent.registry,
-            answer_only(
-                AgentSlot::CompactBefore,
-                json!({ FIELD_CONTINUE: KEEP_GOING }),
-            ),
-        );
-
-        agent.compact_now(CompactReason::Auto).await.unwrap();
-        assert_words_shown(&drain_events(&mut event_rx));
-        drop(agent);
-
-        let last = history
-            .as_slice()
-            .last()
-            .unwrap()
-            .first_text_content()
-            .unwrap();
-        assert_eq!(
-            history.as_slice()[2].first_text_content(),
-            Some(POST_COMPACTION)
-        );
-        assert_eq!(last, compaction::continue_message(Some(KEEP_GOING)));
-    }
-
-    const CARRIED: &str = "answer this next";
-    const SUMMARY: &str = "We fixed the flaky test in run.rs";
-
-    /// The carried prompt already says what to do next, so the layer's words
-    /// follow it and the generic nudge stays out.
-    #[tokio::test]
-    async fn compact_before_continue_follows_carried_input() {
-        let mut history = History::new(vec![
-            Message::user("go".into()),
-            Message::user(CARRIED.into()),
-        ]);
-        let (mut agent, mut event_rx) = make_agent(
-            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
-            &mut history,
-        );
-        agent.carry_from = 1;
-        script(
-            &agent.registry,
-            answer_only(
-                AgentSlot::CompactBefore,
-                json!({ FIELD_CONTINUE: KEEP_GOING }),
-            ),
-        );
-
-        agent.compact_now(CompactReason::Auto).await.unwrap();
-        assert_words_shown(&drain_events(&mut event_rx));
-        drop(agent);
-
-        let tail: Vec<_> = history.as_slice()[2..]
-            .iter()
-            .map(Message::first_text_content)
-            .collect();
-        assert_eq!(tail, [Some(CARRIED), Some(KEEP_GOING)]);
-    }
-
-    fn summary_response() -> StreamResponse {
-        assistant_response(vec![ContentBlock::Text {
-            text: SUMMARY.into(),
-        }])
-    }
-
-    /// The continuation lands after the summary, so measuring before it would
-    /// report a context short by that message.
-    #[tokio::test]
-    async fn compaction_done_describes_the_final_history() {
-        let mut history = History::new(vec![Message::user("go".into())]);
-        let (mut agent, mut event_rx) =
-            make_agent(MockProvider::new(vec![summary_response()]), &mut history);
-        agent.carry_from = agent.history.len();
-
-        agent
-            .do_compact(CompactSteer {
-                continue_text: Some(KEEP_GOING.into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-
-        let mut expected_gauge = ContextGauge::default();
-        let (system, tools) = agent.history.request_prefix().unwrap();
-        expected_gauge.reset(agent.history.as_slice(), system, tools);
-        assert_eq!(agent.gauge.size(), expected_gauge.size());
-        let completions: Vec<_> = drain_events(&mut event_rx)
-            .into_iter()
-            .filter_map(|e| match e.event {
-                AgentEvent::CompactionDone {
-                    summary,
-                    context_size_after,
-                    ..
-                } => Some((summary, context_size_after)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(completions, [(SUMMARY.into(), expected_gauge.size())]);
-    }
-
-    /// Messages are compared by content and order here; the append paths stamp
-    /// `created_at`, and pinning that is compaction.rs and history.rs's job.
-    fn without_clock(msgs: &[Message]) -> Vec<Message> {
-        msgs.iter()
-            .map(|m| Message {
-                created_at: None,
-                ..m.clone()
-            })
-            .collect()
-    }
-
-    /// The configured instructions close the summary block, ahead of the
-    /// carried input. A truncated answer stays last so it can be continued, and
-    /// the next compaction summarizes the old copy instead of carrying it.
-    #[test_case(Vec::new(), 1 ; "not_carried")]
-    #[test_case(vec![Message::user(CARRIED.into())], 1 ; "carried")]
-    #[test_case(vec![Message::user(CARRIED.into())], 2 ; "repeated_compaction")]
-    #[test_case(
-        vec![Message::user(PENDING_PROMPT.into()), text_response(StopReason::MaxTokens).message], 1
-        ; "truncated_answer"
-    )]
-    #[tokio::test]
-    async fn post_compaction_instructions_close_the_summary(
-        carried: Vec<Message>,
-        compactions: usize,
-    ) {
-        let mut history = History::new(
-            [Message::user("go".into())]
-                .into_iter()
-                .chain(carried.iter().cloned())
-                .collect(),
-        );
-        let (mut agent, _event_rx) = make_agent(
-            MockProvider::new((0..compactions).map(|_| summary_response()).collect()),
-            &mut history,
-        );
-        agent.config.post_compaction_instructions = Some(POST_COMPACTION.into());
-        agent.carry_from = 1;
-
-        for _ in 0..compactions {
-            agent.do_compact(CompactSteer::default()).await.unwrap();
-        }
-
-        let messages = agent.history.as_slice();
-        assert_eq!(
-            without_clock(&messages[1..agent.carry_from]),
-            without_clock(&[
-                summary_response().message,
-                Message::synthetic(POST_COMPACTION.into()),
-            ])
-        );
-        let expected_tail = if carried.is_empty() {
-            vec![Message::synthetic(compaction::continue_message(None))]
-        } else {
-            carried
-        };
-        assert_eq!(
-            without_clock(&messages[agent.carry_from..]),
-            without_clock(&expected_tail)
-        );
-    }
-
-    /// Lands its command once the stop layer has spent the allowance, keyed on
-    /// what the layer was asked rather than on how often the loop polls.
-    struct InterruptWhenSpent {
-        seen: Seen,
-        cmd: Mutex<Option<ExtractedCommand>>,
-    }
-
-    impl InterruptSource for InterruptWhenSpent {
-        fn poll(&self) -> Option<ExtractedCommand> {
-            let stops = self
-                .seen
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(slot, _)| *slot == AgentSlot::Stop)
-                .count();
-            (stops >= MAX_STOP_CONTINUATIONS as usize)
-                .then(|| self.cmd.lock().unwrap().take())
-                .flatten()
-        }
-    }
-
-    /// The mock holds exactly two allowances' worth of turns plus the one the
-    /// interrupt adds, so a missing reset ends the run early and a missing
-    /// bound panics on the request after.
-    #[tokio::test]
-    async fn interrupt_restores_the_stop_allowance() {
-        let allowed = 2 * MAX_STOP_CONTINUATIONS as usize;
-        let mut history = History::new(Vec::new());
-        let (agent, mut event_rx) = make_agent(
-            MockProvider::new(
-                (0..allowed + 2)
-                    .map(|_| text_response(StopReason::EndTurn))
-                    .collect(),
-            ),
-            &mut history,
-        );
-        let seen = script(
-            &agent.registry,
-            answer_only(AgentSlot::Stop, json!({ FIELD_CONTINUE: KEEP_GOING })),
-        );
-        let mut agent = agent.with_interrupt_source(Arc::new(InterruptWhenSpent {
-            seen,
-            cmd: Mutex::new(Some(ExtractedCommand::Interrupt(vec![AgentInput {
-                message: QUEUED_INPUT.into(),
-                ..default_input()
-            }]))),
-        }));
-
-        let reason = agent.run(default_input()).await.unwrap();
-        drop(agent);
-
-        assert_eq!(reason, DoneReason::EndTurn);
-        assert_continued(&drain_events(&mut event_rx), &history, allowed);
-    }
 }

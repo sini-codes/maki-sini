@@ -313,12 +313,11 @@ impl fmt::Debug for SessionControl {
 pub(crate) mod testing {
     use maki_providers::ThinkingConfig;
 
-    use crate::{AgentInput, AgentMode, InputSource};
+    use crate::{AgentInput, InputSource};
 
     pub(crate) fn input(message: &str, source: InputSource) -> AgentInput {
         AgentInput {
             message: message.into(),
-            mode: AgentMode::Build,
             images: Vec::new(),
             preamble: Vec::new(),
             earlier: Vec::new(),

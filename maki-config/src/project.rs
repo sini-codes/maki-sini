@@ -39,7 +39,6 @@ const REJECTION_NOT_SAVED: &str = "folder rejection was not saved";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, VariantArray)]
 pub enum GatedFile {
     Env,
-    Permissions,
     InitLua,
     Mcp,
 }
@@ -56,7 +55,6 @@ impl GatedFile {
     pub const fn file_name(self) -> &'static str {
         match self {
             GatedFile::Env => ".env",
-            GatedFile::Permissions => "permissions.toml",
             GatedFile::InitLua => "init.lua",
             GatedFile::Mcp => "mcp.toml",
         }
@@ -68,7 +66,6 @@ impl GatedFile {
             GatedFile::Env => {
                 "sets environment variables, including secrets, for Maki and every process it starts"
             }
-            GatedFile::Permissions => "decides which tools run without asking",
             GatedFile::InitLua => "runs Lua inside Maki's own process at startup",
             GatedFile::Mcp => "starts MCP servers as child processes",
         }
@@ -654,13 +651,11 @@ mod tests {
 
     const INIT_SOURCE: &str = "return {}";
     const MCP_SOURCE: &str = "[servers]\n";
-    const PERMISSIONS_SOURCE: &str = "[bash]\n";
     const INIT_FILE: &str = ".maki/init.lua";
     const MCP_FILE: &str = ".maki/mcp.toml";
     const CONFIG_FILE: &str = ".maki/config.toml";
-    const PERMISSIONS_FILE: &str = ".maki/permissions.toml";
     const INIT_NAME: &str = "init.lua";
-    const PERMISSIONS_NAME: &str = "permissions.toml";
+    const MCP_NAME: &str = "mcp.toml";
     const DECLINE: &[u8] = b"n\n";
     /// A run with no question to answer; whatever is passed is never reached.
     const ANSWER_UNUSED: Option<TrustAnswer> = None;
@@ -707,7 +702,6 @@ mod tests {
     /// The store keys on these names, so a rename would silently orphan every
     /// recorded answer.
     #[test_case(GatedFile::Env, ".env" ; "env")]
-    #[test_case(GatedFile::Permissions, "permissions.toml" ; "permissions")]
     #[test_case(GatedFile::InitLua, "init.lua" ; "init_lua")]
     #[test_case(GatedFile::Mcp, "mcp.toml" ; "mcp")]
     fn gated_file_names_are_the_wire_format(file: GatedFile, expected: &str) {
@@ -1055,7 +1049,7 @@ mod tests {
         );
         // Without a store behind it there is no answer to widen, so a gated
         // file written during the run cannot enrol the folder by the back door.
-        record_written_file(&decision.project_config, PERMISSIONS_NAME);
+        record_written_file(&decision.project_config, MCP_NAME);
         assert_eq!(
             TrustedFolders::new(&storage).status(&folder).unwrap(),
             before
@@ -1343,10 +1337,10 @@ mod tests {
     fn a_gated_file_added_after_the_answer_asks_again() {
         let (_state, project, storage) = setup();
         fs::remove_file(project.path().join(INIT_FILE)).unwrap();
-        fs::write(project.path().join(PERMISSIONS_FILE), PERMISSIONS_SOURCE).unwrap();
+        fs::write(project.path().join(MCP_FILE), MCP_SOURCE).unwrap();
         let folder = CanonicalFolder::resolve(project.path()).unwrap();
         TrustedFolders::new(&storage)
-            .add(&folder, &[PERMISSIONS_NAME])
+            .add(&folder, &[GatedFile::Mcp.file_name()])
             .unwrap();
 
         fs::write(project.path().join(INIT_FILE), INIT_SOURCE).unwrap();
@@ -1359,7 +1353,7 @@ mod tests {
         assert!(answered.config.is_trusted());
         assert!(answered.asked_about(GatedFile::InitLua));
         assert!(
-            !answered.asked_about(GatedFile::Permissions),
+            !answered.asked_about(GatedFile::Mcp),
             "the file already covered is not new"
         );
 
@@ -1368,9 +1362,6 @@ mod tests {
         assert!(again.asked.is_none(), "the widened answer must stick");
     }
 
-    /// Maki writes `.maki/permissions.toml` itself the first time somebody
-    /// answers "allow always for this project", so the next start must not
-    /// turn that write into a question about a file the project never added.
     #[test]
     fn a_gated_file_maki_wrote_itself_asks_nothing() {
         let (_state, project, storage) = setup();
@@ -1379,9 +1370,9 @@ mod tests {
             .add(&folder, &[INIT_NAME])
             .unwrap();
 
-        fs::write(project.path().join(PERMISSIONS_FILE), PERMISSIONS_SOURCE).unwrap();
+        fs::write(project.path().join(MCP_FILE), MCP_SOURCE).unwrap();
         let written = project_at(project.path()).with_trust(true);
-        record_written_file_in(&storage, &written, PERMISSIONS_NAME);
+        record_written_file_in(&storage, &written, GatedFile::Mcp.file_name());
 
         let answered = answer_question(&storage, project_at(project.path()), ANSWER_UNUSED);
 
@@ -1390,16 +1381,14 @@ mod tests {
         assert!(answered.warning.is_empty(), "{:?}", answered.warning);
     }
 
-    /// The other side of the same rule: a file Maki wrote into a folder that
-    /// was never trusted must not hand that folder an answer nobody gave.
     #[test]
     fn recording_a_written_file_never_creates_trust() {
         let (_state, project, storage) = setup();
         let folder = CanonicalFolder::resolve(project.path()).unwrap();
 
-        fs::write(project.path().join(PERMISSIONS_FILE), PERMISSIONS_SOURCE).unwrap();
+        fs::write(project.path().join(MCP_FILE), MCP_SOURCE).unwrap();
         let written = project_at(project.path()).with_trust(true);
-        record_written_file_in(&storage, &written, PERMISSIONS_NAME);
+        record_written_file_in(&storage, &written, GatedFile::Mcp.file_name());
 
         assert_eq!(
             TrustedFolders::new(&storage).status(&folder).unwrap(),
@@ -1512,8 +1501,8 @@ mod tests {
         let granted = apply_answer(&storage, decision, TrustAnswer::Trust);
 
         fs::create_dir(project.path().join(PROJECT_DIR)).unwrap();
-        fs::write(project.path().join(PERMISSIONS_FILE), PERMISSIONS_SOURCE).unwrap();
-        record_written_file_in(&storage, &granted.project_config, PERMISSIONS_NAME);
+        fs::write(project.path().join(MCP_FILE), MCP_SOURCE).unwrap();
+        record_written_file_in(&storage, &granted.project_config, GatedFile::Mcp.file_name());
         let later = resolve_recorded(&storage, project_at(project.path()));
 
         assert_eq!(later.state, TrustState::Trusted);

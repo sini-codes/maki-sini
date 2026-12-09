@@ -37,11 +37,10 @@ pub use live_session::{
     AgentSeed, BackgroundNotice, CompactRequest, MailboxError, SessionMailbox, TaskLabel,
     receipt_tag, result_notice,
 };
-pub use maki_config::{AgentConfig, PermissionsConfig, SessionDefaults, ToolOutputLines};
+pub use maki_config::{AgentConfig, SessionDefaults, ToolOutputLines};
 pub use session_loop::{CutShort, TurnHost, run_turns};
 pub mod command;
 pub mod diff;
-pub mod permissions;
 pub mod prompt;
 pub mod template;
 pub mod tools;
@@ -49,7 +48,6 @@ pub use tools::ToolFilter;
 pub mod types;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 
 pub use maki_providers::AgentError;
 use maki_providers::Message;
@@ -63,22 +61,6 @@ pub use types::{
     SnapshotSpan, SpanColor, SpanStyle, SteerKind, SubagentInfo, TextOutput, ToolDoneEvent,
     ToolInput, ToolOutput, ToolPart, ToolStartEvent, TurnCompleteEvent, UiWaker, event_stream,
 };
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub enum AgentMode {
-    #[default]
-    Build,
-    Plan(PathBuf),
-}
-
-impl AgentMode {
-    pub fn plan_path(&self) -> Option<&Path> {
-        match self {
-            Self::Plan(p) => Some(p),
-            Self::Build => None,
-        }
-    }
-}
 
 pub enum ExtractedCommand {
     /// Every message the user queued back to back, so one turn answers them
@@ -151,7 +133,6 @@ impl From<AgentInput> for EarlierInput {
 
 pub struct AgentInput {
     pub message: String,
-    pub mode: AgentMode,
     pub images: Vec<ImageSource>,
     pub preamble: Vec<Message>,
     /// The rest of a burst of queued messages, oldest first.
@@ -170,14 +151,12 @@ impl AgentInput {
     /// here and a knob added to [`SessionDefaults`] reaches every one of them.
     pub fn from_defaults(
         message: String,
-        mode: AgentMode,
         images: Vec<ImageSource>,
         defaults: SessionDefaults,
         source: InputSource,
     ) -> Self {
         Self {
             message,
-            mode,
             images,
             preamble: Vec::new(),
             earlier: Vec::new(),

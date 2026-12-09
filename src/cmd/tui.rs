@@ -11,7 +11,7 @@ use color_eyre::eyre::Context;
 use maki_agent::command::{self, CustomCommand};
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
-use maki_config::{Config, ProjectConfig, load_env_files, load_permissions};
+use maki_config::{Config, load_env_files};
 use maki_lua::{InitFiles, Interaction, PackPlan, PackReport, PluginHost};
 use maki_providers::model::Model;
 use maki_storage::StateDir;
@@ -83,7 +83,6 @@ fn load_config(
     plugin_host: &PluginHost,
     cli: &Cli,
     init_files: InitFiles,
-    project_config: &ProjectConfig,
     names: &super::KnownNames<'_>,
     warnings: &mut Vec<String>,
 ) -> Result<Config> {
@@ -95,12 +94,6 @@ fn load_config(
         .unwrap_or_default()
         .into_config(&names(plugin_host)?)
         .context("invalid config")?;
-    config.permissions = load_permissions(project_config);
-
-    if cli.yolo || config.always_yolo {
-        config.permissions.yolo = true;
-    }
-    cli.apply_tool_flags(&mut config.agent)?;
     // A turn cap would cut an interactive session short, so
     // `Cli::check_run_path_flags` already refused it outside `-p` and SDK mode.
     config.agent.max_turns = cli.max_turns;
@@ -163,7 +156,6 @@ async fn build_stack(
                 host,
                 cli,
                 InitFiles::resolve(&trust.project_config, cli.no_plugins),
-                &trust.project_config,
                 names,
                 warnings,
             );
@@ -401,12 +393,10 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
             claim,
             model: stack.model,
             config: stack.config.agent,
-            permissions_config: stack.config.permissions,
             timeouts,
             prompt_slots,
             defaults: stack.config.session_defaults,
             model_policy: Arc::new(stack.config.provider.model_policy.clone()),
-            plugin_rules: stack.plugin_host.plugin_rules(),
             lua_handle: stack.plugin_host.event_handle(),
             project_config: trust.project_config.clone(),
         })
@@ -430,12 +420,10 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
             format: cli.output_format,
             verbose: cli.verbose,
             config: stack.config.agent,
-            permissions_config: stack.config.permissions,
             timeouts,
             lua_handle: stack.plugin_host.event_handle(),
             defaults: stack.config.session_defaults,
             model_policy: Arc::new(stack.config.provider.model_policy.clone()),
-            plugin_rules: stack.plugin_host.plugin_rules(),
             project_config: trust.project_config.clone(),
             host_prompt,
             resumed,
@@ -500,12 +488,6 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                 ui_config: stack.config.ui.clone(),
                 input_history_size: stack.config.storage.input_history_size,
                 max_log_bytes: stack.config.storage.max_log_bytes,
-                permissions: Arc::new(maki_agent::permissions::PermissionManager::new(
-                    stack.config.permissions.clone(),
-                    cwd.clone(),
-                    trust.project_config.clone(),
-                    stack.plugin_host.plugin_rules(),
-                )),
                 timeouts: stack.timeouts(),
                 exit_on_done: cli.exit_on_done,
                 background_wait: cli.background_wait(),
@@ -730,7 +712,6 @@ mod tests {
             &plugin_host,
             &cli,
             InitFiles::Disabled,
-            &project::resolve_noninteractive(dir.path(), TrustMode::Session).project_config,
             &no_names,
             &mut Vec::new(),
         )
@@ -771,7 +752,6 @@ mod tests {
             &plugin_host,
             &cli,
             InitFiles::GlobalAndProject(maki_dir.join("init.lua")),
-            &project::resolve_noninteractive(dir.path(), TrustMode::Session).project_config,
             &no_names,
             &mut Vec::new(),
         ) {

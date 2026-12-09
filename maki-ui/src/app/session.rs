@@ -24,8 +24,8 @@ use maki_storage::sessions::{
 
 use crate::{AppSession, OpenSession};
 
-use super::session_state::{SessionState, rules_to_stored, stored_to_rules};
-use super::{App, MAIN_CHAT, Mode, PlanState, Sending, Status};
+use super::session_state::SessionState;
+use super::{App, MAIN_CHAT, Sending, Status};
 
 /// The shortest gap between two writes that carry only UI state.
 const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
@@ -224,9 +224,9 @@ impl App {
         let has_draft = !draft.is_empty();
         SessionMeta {
             mode: Some(state.mode.into()),
-            plan_path: state.plan.path().map(|p| p.to_string_lossy().into_owned()),
-            plan_written: state.plan.is_ready(),
-            session_rules: rules_to_stored(&self.permissions.session_rules_snapshot()),
+            plan_path: None,
+            plan_written: false,
+            session_rules: Vec::new(),
             context_size: state.context_size,
             input_draft_writers: stored_writers(writers).filter(|_| has_draft),
             input_draft: has_draft.then_some(draft),
@@ -238,7 +238,7 @@ impl App {
             thinking: Some(state.thinking_intent().into()),
             fast: state.fast_intent(),
             workflow: state.workflow,
-            yolo: self.permissions.persisted_yolo(),
+            yolo: None,
             pending_background: self.live_mailbox().map_or_else(
                 || state.session.meta.pending_background.clone(),
                 SessionMailbox::unsettled,
@@ -320,12 +320,6 @@ impl App {
         self.early_finals.clear();
         self.forget_untasked_parts();
         self.restoring = Arc::new(AtomicBool::new(false));
-        self.plan_form.reset();
-        // The draft this chrome belonged to is gone, and the Lua thread still
-        // owes answers about it. Retiring them here is what keeps a handler
-        // that comes back after a `/new`, a rewind or a tab switch from
-        // implementing a plan in a session the user never picked in.
-        self.plan_answers.abandon();
     }
 
     pub(crate) fn restore_display(&mut self) {
@@ -412,18 +406,6 @@ impl App {
         } else {
             eh.send_restore_complete(restoring);
         }
-    }
-
-    /// The one funnel from a session's meta to the manager that enforces it,
-    /// `App::new` included. A tab keeps one manager while sessions come and go
-    /// under it, and a new tab forks the prototype the process started with, so
-    /// whoever takes a session has to state its answer in full, rules and yolo
-    /// both, or it runs on what the last one was granted. A session that stored
-    /// no yolo falls back to `--yolo` and `always_yolo`.
-    pub(super) fn apply_stored_permissions(&self, meta: &SessionMeta) {
-        self.permissions
-            .load_session_rules(stored_to_rules(&meta.session_rules));
-        self.permissions.set_session_yolo(meta.yolo);
     }
 
     /// Resume at process start, or a stored session loaded, forked or handed
@@ -551,7 +533,7 @@ impl App {
             input_draft: None,
             input_draft_writers: None,
             queued_messages: Vec::new(),
-            yolo: self.permissions.persisted_yolo(),
+            yolo: None,
             pending_background: Vec::new(),
         };
         open
@@ -598,10 +580,6 @@ impl App {
         self.state.token_usage = TokenUsage::default();
         self.state.cost = None;
         self.state.context_size = 0;
-        self.state.plan = PlanState::None;
-        if self.state.mode == Mode::Plan {
-            self.enter_plan();
-        }
         // Fire before the swap. A handler cleaning up after the session
         // that just ended needs its id, and the stamp always reads
         // whichever session is current.
@@ -611,7 +589,6 @@ impl App {
         // Swapping the claim is what gives the old session back: the snapshot
         // `checkpoint_now` just queued holds its own clone until it lands.
         let OpenSession { session, claim } = self.blank_session();
-        self.apply_stored_permissions(&session.meta);
         self.state.session = Arc::new(session);
         self.state.claim = claim;
         self.reset_ui_chrome();
@@ -770,7 +747,6 @@ impl App {
     ) -> Vec<Message> {
         let previous = self.state.session.id;
         self.checkpoint_now();
-        self.apply_stored_permissions(&open.session.meta);
         self.state = SessionState::from_session(open, model, &self.storage);
         if previous != self.state.session.id {
             self.lua_event_handle

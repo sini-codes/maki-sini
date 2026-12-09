@@ -3,12 +3,12 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
-$Repo = "tontinton/maki"
-$Binary = "maki"
+$Repo = "sini-codes/maki-sini"
+$Binary = "maki-sini"
 $InstallDir = if ($env:MAKI_INSTALL_DIR) {
     $env:MAKI_INSTALL_DIR
 } else {
-    Join-Path $env:LOCALAPPDATA "maki"
+    Join-Path $env:LOCALAPPDATA $Binary
 }
 
 function Write-Err([string]$Message) {
@@ -127,7 +127,7 @@ function Add-ToUserPath([string]$Dir) {
     $newPath = if ($userPath.Trim()) { "$userPath$sep$Dir" } else { $Dir }
     [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
     $env:Path = "$env:Path$sep$Dir"
-    Write-Host "added $Dir to user PATH (restart terminal if maki is not found)"
+    Write-Host "added $Dir to user PATH (restart terminal if $Binary is not found)"
 }
 
 $tag = if ($args.Count -ge 1) { $args[0] } else { $null }

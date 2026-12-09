@@ -18,7 +18,6 @@ use crate::markdown::truncate_output;
 
 use crate::selection::{DocPos, RowPos, Selection};
 use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry};
-use maki_agent::types::ALLOWED_BY;
 use maki_agent::{
     AgentEvent, BufferSnapshot, DisplayItem, SessionControl, SharedBuf, SteerKind, ToolDoneEvent,
     ToolOutput, ToolStartEvent, display_order, observation_detail,
@@ -59,7 +58,6 @@ pub enum ChatEventResult {
 /// A call this chat's agent started that has not reported done.
 pub(crate) struct RunningCall {
     pub(crate) id: String,
-    pub(crate) tool: Arc<str>,
 }
 
 pub struct Chat {
@@ -222,10 +220,7 @@ impl Chat {
             AgentEvent::ToolPending { id, name } => self.messages_panel.tool_pending(id, &name),
             AgentEvent::ToolStart(e) => {
                 if !self.running_calls.iter().any(|call| call.id == e.id) {
-                    self.running_calls.push(RunningCall {
-                        id: e.id.clone(),
-                        tool: Arc::clone(&e.tool),
-                    });
+                    self.running_calls.push(RunningCall { id: e.id.clone() });
                 }
                 self.messages_panel.tool_start(*e);
             }
@@ -278,11 +273,10 @@ impl Chat {
                     ),
                 ));
             }
-            // The App takes these before they reach a chat.
-            AgentEvent::QueueItemConsumed { .. }
-            | AgentEvent::PermissionRequest { .. }
-            | AgentEvent::AuthRequired
-            | AgentEvent::Retry { .. } => {}
+    // The App takes these before they reach a chat.
+    AgentEvent::QueueItemConsumed { .. }
+    | AgentEvent::AuthRequired
+    | AgentEvent::Retry { .. } => {}
             AgentEvent::QueueDrained => {}
             AgentEvent::ToolMovable { id, movable } => {
                 self.messages_panel.set_tool_movable(&id, movable);
@@ -311,9 +305,6 @@ impl Chat {
                     format!("{prefix}\n\n{text}"),
                 ));
             }
-            AgentEvent::AllowedByPlugin { id, plugin } => self
-                .messages_panel
-                .annotate_tool(&id, &format!("{ALLOWED_BY} {plugin}")),
             AgentEvent::ToolSnapshot {
                 id,
                 snapshot,
@@ -1237,27 +1228,6 @@ mod tests {
 
         chat.handle_event(tool_done("t1", "bash", ToolOutput::Plain("ok".into())));
         assert_eq!(chat.in_progress_count(), 0);
-    }
-
-    /// The call never opened a prompt, so the row is the only place the user
-    /// learns something let it through. A code_execution run marks its row
-    /// once per inner call, and the row needs to say it only once.
-    #[test]
-    fn a_call_a_plugin_allowed_is_marked_on_its_row_once() {
-        const PLUGIN: &str = "automode";
-        let mut chat = chat();
-        chat.handle_event(tool_start("t1", "code_execution"));
-        for _ in 0..2 {
-            chat.handle_event(AgentEvent::AllowedByPlugin {
-                id: "t1".into(),
-                plugin: PLUGIN.into(),
-            });
-        }
-        let row = chat.message_at(0).expect("the tool row");
-        assert_eq!(
-            row.annotation.as_deref(),
-            Some(format!("{ALLOWED_BY} {PLUGIN}").as_str())
-        );
     }
 
     #[test]

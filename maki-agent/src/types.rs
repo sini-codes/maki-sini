@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use futures::FutureExt;
-use maki_config::ToolKey;
 use maki_providers::{
     AgentError, ContentBlock, ImageSource, Message, RequestOptions, Role, StopReason, TaskEnd,
     TokenUsage, add_cost,
@@ -814,22 +813,6 @@ pub enum AgentEvent {
         /// so a frontend settles either ending alike. Empty when no run started.
         #[serde(flatten)]
         totals: RunTotals,
-    },
-    PermissionRequest {
-        id: String,
-        tool: ToolKey,
-        scopes: Vec<String>,
-        /// Why a plugin escalated this call to the user, if one did.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-    },
-    /// A `permission.prompt` layer allowed a call that would have prompted.
-    /// The prompt is where the user learns what the agent is about to do, so
-    /// a frontend marks the row instead. `id` is the closest row the user can
-    /// see: for a call inside `code_execution` that is the script's row.
-    AllowedByPlugin {
-        id: String,
-        plugin: String,
     },
     AuthRequired,
     Nudge,

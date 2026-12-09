@@ -2,7 +2,6 @@
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::iter;
 use std::net::TcpListener;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -14,20 +13,14 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use maki_agent::agent::tool_dispatch;
-use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::interpreter_bridge;
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{CallOrigin, ToolContext, ToolRegistry};
-use maki_agent::{AgentEvent, AgentMode, EventSender};
-use maki_config::{
-    DEFAULT_BUILTINS, Effect, PermissionRule, PermissionsConfig, PluginFileConfig, PluginsConfig,
-    ProjectConfig, ToolKey,
-};
+use maki_config::{DEFAULT_BUILTINS, PluginFileConfig, PluginsConfig};
 use maki_lua::test_support::runtime;
 use maki_lua::{PluginHost, set_allowed_private_hosts};
 use maki_storage::id::SessionRef;
 use serde_json::{Value, json};
-use tokio::sync::mpsc::unbounded_channel;
 
 const TOOLS: &[&str] = &[
     "bash",
@@ -79,9 +72,6 @@ const BINARY_TYPE: &str = "application/pdf";
 const BINARY_PAYLOAD: &[u8] = b"%PDF-1.7\n\0\x01\x02";
 const BINARY_ERROR: &str = "error: binary content (application/pdf) cannot be displayed as text";
 const CALL_ID: &str = "output-test";
-const PROMPT_PLUGIN: &str = "guard";
-const ALLOW_EVERY_PROMPT: &str =
-    r#"maki.api.set_slot("permission.prompt", function() return { decision = "allow" } end)"#;
 #[cfg(unix)]
 const RTK_FIXTURE_DIR: &str = "MAKI_TEST_RTK_DIR";
 #[cfg(unix)]
@@ -133,7 +123,7 @@ fn setup() -> (Arc<ToolRegistry>, PluginHost, ToolContext) {
         .collect();
     host.load_builtins(&PluginsConfig::from_plugins(plugins))
         .unwrap();
-    let mut ctx = stub_ctx(&AgentMode::Build);
+    let mut ctx = stub_ctx();
     ctx.registry = Arc::clone(&registry);
     ctx.config.rtk = false;
     ctx.config.max_output_bytes = MODEL_BYTES;
@@ -439,120 +429,6 @@ fn lua_calls_default_to_full_with_isolated_compact_overrides() {
     )
     .unwrap_err();
     assert!(error.contains("output_mode must be 'full' or 'compact'"));
-}
-
-#[test]
-fn programmatic_output_passes_through_output_hooks_once() {
-    let (_registry, host, ctx) = setup();
-    host.load_source(
-        "redact",
-        &format!(
-            r#"
-local calls = 0
-maki.api.set_slot("tool.read.output", function(_, output, ctx)
-    calls = calls + 1
-    output.text = ctx.output_mode == "full" and output.text:find("{LAST_ITEM}", 1, true)
-        and "redacted:" .. calls or "incomplete"
-    return output
-end)
-"#
-        ),
-    )
-    .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("private.txt");
-    fs::write(&path, "private\n".repeat(MODEL_LINES * 3) + LAST_ITEM).unwrap();
-    let code = format!(
-        "print(await read(path={:?}, offset=1, limit=0))",
-        path.to_str().unwrap()
-    );
-    assert_eq!(python(&ctx, &code).unwrap().trim(), "redacted:1");
-}
-
-#[test]
-fn programmatic_input_hooks_can_deny_the_call() {
-    let (_registry, host, ctx) = setup();
-    host.load_source(
-        "deny",
-        r#"
-maki.api.set_slot("tool.read.input", function() return nil, "read blocked" end)
-"#,
-    )
-    .unwrap();
-    let error = python(&ctx, "await read(path='does-not-exist', offset=1, limit=0)").unwrap_err();
-    assert!(error.contains("read blocked"));
-    assert!(!error.contains("read error"));
-}
-
-#[test]
-fn programmatic_mode_keeps_permission_denials() {
-    let (_registry, _host, mut ctx) = setup();
-    let dir = tempfile::tempdir().unwrap();
-    ctx.permissions = Arc::new(PermissionManager::new(
-        PermissionsConfig {
-            rules: vec![PermissionRule {
-                tool: ToolKey::native("write"),
-                scope: None,
-                effect: Effect::Deny,
-            }],
-            ..Default::default()
-        },
-        dir.path().to_owned(),
-        ProjectConfig::discover(dir.path()),
-        Arc::default(),
-    ));
-    let path = dir.path().join("secret.txt");
-    fs::write(&path, LAST_ITEM).unwrap();
-    let error = python(
-        &ctx,
-        &format!(
-            "await write(path={:?}, content='changed')",
-            path.to_str().unwrap()
-        ),
-    )
-    .unwrap_err();
-    assert!(!error.contains(LAST_ITEM));
-    assert!(error.contains("denied"), "{error}");
-    assert_eq!(fs::read_to_string(&path).unwrap(), LAST_ITEM);
-}
-
-/// Nobody saw a prompt for the write inside the script, so the code_execution
-/// row is where the user learns a plugin let it through.
-#[test]
-fn a_write_a_plugin_allowed_inside_python_marks_the_code_execution_row() {
-    let (_registry, host, mut ctx) = setup();
-    host.load_source(PROMPT_PLUGIN, ALLOW_EVERY_PROMPT).unwrap();
-    let project = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    // A write outside the project prompts, and nobody is here to answer it.
-    ctx.permissions = Arc::new(PermissionManager::new(
-        PermissionsConfig::default(),
-        project.path().to_owned(),
-        ProjectConfig::discover(project.path()),
-        Arc::default(),
-    ));
-    let (event_tx, mut events) = unbounded_channel();
-    ctx.event_tx = EventSender::new(event_tx, 0);
-    ctx.tool_use_id = Some(CALL_ID.to_owned());
-    let path = outside.path().join("allowed.txt");
-
-    python(
-        &ctx,
-        &format!(
-            "await write(path={:?}, content={LAST_ITEM:?})",
-            path.to_str().unwrap()
-        ),
-    )
-    .expect("the plugin allowed the write");
-
-    assert_eq!(fs::read_to_string(&path).unwrap(), LAST_ITEM);
-    let marked: Vec<(String, String)> = iter::from_fn(|| events.try_recv().ok())
-        .filter_map(|envelope| match envelope.event {
-            AgentEvent::AllowedByPlugin { id, plugin } => Some((id, plugin)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(marked, [(CALL_ID.to_owned(), PROMPT_PLUGIN.to_owned())]);
 }
 
 fn serve_once(content_type: &str, payload: &[u8]) -> (String, JoinHandle<String>) {

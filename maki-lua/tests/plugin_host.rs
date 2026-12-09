@@ -13,7 +13,6 @@ use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
 use common::{end_session, poll_until};
-use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
 use maki_agent::prompt::PromptId;
 use maki_agent::template::Vars;
 use maki_agent::tools::test_support::stub_seed;
@@ -23,17 +22,17 @@ use maki_agent::tools::{
     ToolSource, timeout_annotation,
 };
 use maki_agent::{
-    AgentEvent, AgentMode, AgentSeed, CallScope, CancelToken, ModelSlot, SessionMailbox,
+    AgentEvent, AgentSeed, CallScope, CancelToken, ModelSlot, SessionMailbox,
     ToolOutput, TurnCompleteEvent,
 };
 use maki_config::{
-    AlwaysThinking, EDIT_SUB_TOOLS, Effect, FILE_WRITE_TOOLS, Permission, PluginsConfig,
-    ThinkingDisplay, ThinkingLines, ToolKey, ToolOutputLines,
+    AlwaysThinking, EDIT_SUB_TOOLS, FILE_WRITE_TOOLS, Permission, PluginsConfig,
+    ThinkingDisplay, ThinkingLines, ToolOutputLines,
 };
 use maki_lua::test_support::{fire_autocmd, runtime};
 use maki_lua::{
     INERT_WITH_MUTABLE_PATH_ERR, INERT_WITH_SCOPES_ERR, InitFiles, Interaction, KEY_WARNING,
-    MAX_INFLIGHT_TOOLS, MCP_HINT, NO_UI_ERR, PERMISSION_NAME_WARNING, PERMISSION_SHAPE_ERR,
+    MAX_INFLIGHT_TOOLS, MCP_HINT, NO_UI_ERR, PERMISSION_SHAPE_ERR,
     PluginError, PluginHost, PluginPermissions, SKIPPED_PLUGIN_WARNING, SessionEndReason,
     UNDECLARED_REACH, UNPAID_REACH_ERR, UiAction, WARM_TOOL_CAP, set_allowed_private_hosts,
 };
@@ -78,13 +77,9 @@ const MALFORMED_FLOOR: &str = "min_maki_version = 12\n";
 const SHADOWED_TOOL: &str = "skill";
 const REPLACEMENT_PLUGIN: &str = "my_skill";
 const REPLACEMENT_DESC: &str = "took the builtin name over";
-const PERMISSION_KEYED_TOOL: &str = "task";
-const OTHER_PERMISSION_KEYED_TOOL: &str = "write";
-const PLAIN_TOOL: &str = "plain_helper";
 const FILE_WRITE_TOOLS_DRIFT: &str = "fs_write tool declarations drifted from FILE_WRITE_TOOLS, update the const or the \
      register_tool declaration";
 const KAGI_KEY_ENV: &str = "KAGI_API_KEY";
-const MEMORY_RULES_DROPPED: &str = "memory pre-approved tools nobody had registered yet, so it must load after the plugins owning them";
 
 /// Lua tools cannot publish `ToolLive::Usage` (only the subagent relay does), so
 /// a native stub stands in for one.
@@ -212,7 +207,7 @@ fn exec_output_in(
         .get(name)
         .unwrap_or_else(|| panic!("tool {name} not registered"));
     let inv = entry.tool.parse(&input).expect("parse failed");
-    let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    let mut ctx = maki_agent::tools::test_support::stub_ctx();
     if let Some(r) = registry_override {
         ctx.registry = r;
     }
@@ -453,7 +448,7 @@ fn handler_reads_the_calling_session() {
     let session: SessionRef = "01965087-4c71-7f00-8000-000000000000"
         .parse()
         .expect("valid session id");
-    let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    let mut ctx = maki_agent::tools::test_support::stub_ctx();
     ctx.session_id = Some(session.clone());
 
     let out = exec_with_ctx(&reg, "whoami", json!({}), &ctx).unwrap();
@@ -490,7 +485,7 @@ fn ctx_task_id_names_the_calling_chat(task_id: Option<&str>, expected: &str) {
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     host.load_source("task_plugin", TASK_PLUGIN).unwrap();
-    let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    let mut ctx = maki_agent::tools::test_support::stub_ctx();
     ctx.task_id = task_id.map(Arc::from);
     assert_eq!(
         exec_with_ctx(&reg, "which_task", json!({}), &ctx).unwrap(),
@@ -504,7 +499,7 @@ fn handler_without_a_session_gets_nil_and_no_error() {
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     host.load_source("session_plugin", SESSION_PLUGIN).unwrap();
 
-    let ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    let ctx = maki_agent::tools::test_support::stub_ctx();
     assert_eq!(
         exec_with_ctx(&reg, "whoami", json!({}), &ctx).unwrap(),
         "id:nil"
@@ -523,11 +518,6 @@ fn unload_round_trip() {
     assert!(!reg.has("echo_"));
 }
 
-const PERMISSION_RULE_SRC: &str =
-    r#"maki.api.register_permission_rule({ tool = "edit", scope = "/tmp/x/**" })"#;
-const NO_RULE_SRC: &str = "local _ = 1";
-/// A rule can only name a registered tool, and it reads the permission it needs
-/// off that tool, so the rule tests have to provide one.
 const EDIT_TOOL_SRC: &str = r#"maki.api.register_tool({
     name = "edit",
     description = "test edit tool",
@@ -538,69 +528,7 @@ const EDIT_TOOL_SRC: &str = r#"maki.api.register_tool({
     handler = function() return "" end,
 })"#;
 
-#[test]
-fn permission_rule_lands_in_store_and_unload_clears() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-
-    host.load_source("tool_owner", EDIT_TOOL_SRC).unwrap();
-    host.load_source("perm_plugin", PERMISSION_RULE_SRC)
-        .unwrap();
-    let rules = host.plugin_rules().snapshot();
-    assert_eq!(rules.len(), 1);
-    assert_eq!(rules[0].tool, ToolKey::native("edit"));
-    assert_eq!(rules[0].scope.as_deref(), Some("/tmp/x/**"));
-    assert_eq!(rules[0].effect, Effect::Allow);
-
-    host.unload("perm_plugin").unwrap();
-    assert!(host.plugin_rules().snapshot().is_empty());
-}
-
-#[test]
-fn permission_rule_failed_load_leaves_store_empty() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-
-    host.load_source("tool_owner", EDIT_TOOL_SRC).unwrap();
-    let src = format!("{PERMISSION_RULE_SRC}\nerror('boom after rule')");
-    let err = host
-        .load_source("perm_broken", &src)
-        .expect_err("expected lua error");
-    assert!(matches!(err, PluginError::Lua { .. }));
-    assert!(host.plugin_rules().snapshot().is_empty());
-}
-
-#[test]
-fn reload_clears_stale_rules_of_that_plugin_only() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-
-    host.load_source("tool_owner", EDIT_TOOL_SRC).unwrap();
-    host.load_source("perm_a", PERMISSION_RULE_SRC).unwrap();
-    host.load_source(
-        "perm_b",
-        r#"maki.api.register_permission_rule({ tool = "write", scope = "/tmp/y/**", effect = "deny" })"#,
-    )
-    .unwrap();
-    assert_eq!(host.plugin_rules().snapshot().len(), 2);
-
-    host.load_source("perm_a", NO_RULE_SRC).unwrap();
-    let rules = host.plugin_rules().snapshot();
-    assert_eq!(rules.len(), 1);
-    assert_eq!(rules[0].tool, ToolKey::native("write"));
-    assert_eq!(rules[0].scope.as_deref(), Some("/tmp/y/**"));
-    assert_eq!(rules[0].effect, Effect::Deny);
-}
-
 const TOOL_PERMISSION_NOT_GRANTED: &str = "which this plugin was not granted";
-/// No `permission_scopes`, so the permission manager never consults it and a
-/// rule naming it could only ever do nothing.
-const UNCHECKED_EDIT_TOOL_SRC: &str = r#"maki.api.register_tool({
-    name = "edit",
-    description = "unchecked",
-    schema = { type = "object", properties = {} },
-    handler = function() return "" end,
-})"#;
 /// Declares what it reaches, still nothing to prompt.
 const READ_ONLY_EDIT_TOOL_SRC: &str = r#"maki.api.register_tool({
     name = "edit",
@@ -621,49 +549,6 @@ fn load_package_with(
     host.load_package("pack", pkg.path(), permissions, Default::default())
 }
 
-/// An allow is delegation, so it survives only when the plugin holds the
-/// permission the named tool exposes and that tool is one the permission
-/// manager would ever consult. When it does not survive it costs the rule and
-/// not the plugin: the call simply prompts as it would have without it.
-#[test_case::test_case(EDIT_TOOL_SRC, true => 1 ; "granted_plugin_pre_approves_a_checked_tool")]
-#[test_case::test_case(EDIT_TOOL_SRC, false => 0 ; "plugin_granted_nothing_pre_approves_nothing")]
-#[test_case::test_case(NO_RULE_SRC, true => 0 ; "no_such_tool_is_registered")]
-#[test_case::test_case(UNCHECKED_EDIT_TOOL_SRC, true => 0 ; "tool_is_never_permission_checked")]
-#[test_case::test_case(READ_ONLY_EDIT_TOOL_SRC, true => 0 ; "tool_declares_reach_but_never_prompts")]
-fn allow_rule_survives_only_when_delegated(owner_src: &str, granted: bool) -> usize {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source("tool_owner", owner_src).unwrap();
-
-    let permissions = if granted {
-        maki_lua::PluginPermissions::trusted()
-    } else {
-        maki_lua::PluginPermissions::denied()
-    };
-    load_package_with(&host, PERMISSION_RULE_SRC, permissions)
-        .expect("a rule that does not hold up must not fail the load");
-    host.plugin_rules().snapshot().len()
-}
-
-/// A deny only ever takes authority away, so nothing about it is checked: not
-/// the permission, not the blanket scope, not even whether the tool exists.
-#[test]
-fn deny_rule_is_never_filtered() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-
-    load_package_with(
-        &host,
-        r#"maki.api.register_permission_rule({ tool = "edit", scope = "*", effect = "deny" })"#,
-        maki_lua::PluginPermissions::denied(),
-    )
-    .unwrap();
-
-    let rules = host.plugin_rules().snapshot();
-    assert_eq!(rules.len(), 1);
-    assert_eq!(rules[0].effect, Effect::Deny);
-}
-
 /// The delegation rule from the other side: shipping a tool is itself a use of
 /// the permission that tool exposes.
 #[test]
@@ -677,47 +562,6 @@ fn register_tool_cannot_expose_a_permission_it_lacks() {
         err.to_string().contains(TOOL_PERMISSION_NOT_GRANTED),
         "got: {err}"
     );
-}
-
-/// Rules resolve when the load commits, not while the chunks run, so a plugin
-/// can pre-approve a tool it ships itself whichever line comes first.
-#[test]
-fn permission_rule_can_name_a_tool_the_same_plugin_registers() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-
-    host.load_source(
-        "self_owner",
-        &format!("{PERMISSION_RULE_SRC}\n{EDIT_TOOL_SRC}"),
-    )
-    .unwrap();
-
-    assert_eq!(host.plugin_rules().snapshot().len(), 1);
-}
-
-#[test_case::test_case(r#"{ tool = "srv.tool", scope = "/x/**" }"#, "only native tools are allowed" ; "mcp_tool")]
-#[test_case::test_case(r#"{ tool = "mcp:srv", scope = "/x/**" }"#, "invalid tool name" ; "invalid_tool_chars")]
-#[test_case::test_case(r#"{ tool = "*", scope = "/x/**" }"#, "only native tools are allowed" ; "wildcard_tool")]
-#[test_case::test_case(r#"{ scope = "/x/**" }"#, "'tool' must be a native tool name string" ; "missing_tool")]
-#[test_case::test_case(r#"{ tool = "edit" }"#, "'scope' must be a string" ; "missing_scope")]
-#[test_case::test_case(r#"{ tool = "edit", scope = "" }"#, "'scope' must be non-empty" ; "empty_scope")]
-#[test_case::test_case(r#"{ tool = "edit", scope = "/x/**", effect = "maybe" }"#, "invalid effect 'maybe'" ; "bad_effect")]
-#[test_case::test_case(r#"{ tool = "edit", scope = "/x/**", bogus = 1 }"#, "unknown key 'bogus'" ; "unknown_key")]
-#[test_case::test_case(r#"{ tool = "edit", scope = "*" }"#, "matches every scope" ; "star_scope")]
-#[test_case::test_case(r#"{ tool = "edit", scope = "**" }"#, "matches every scope" ; "double_star_scope")]
-#[test_case::test_case(r#"{ tool = "edit", scope = "/*" }"#, "matches every scope" ; "root_star_scope")]
-#[test_case::test_case(r#"{ tool = "edit", scope = "/**" }"#, "matches every scope" ; "root_double_star_scope")]
-fn permission_rule_validation_rejects(spec: &str, expected_err: &str) {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let err = host
-        .load_source(
-            "perm_invalid",
-            &format!("maki.api.register_permission_rule({spec})"),
-        )
-        .expect_err("expected validation error");
-    assert!(matches!(err, PluginError::Lua { .. }));
-    assert!(err.to_string().contains(expected_err), "got: {err}");
 }
 
 #[test_case::test_case(BAD_NAME_SRC, MINIMAL_SCHEMA, "invalid name" ; "invalid_tool_name")]
@@ -764,8 +608,6 @@ fn permission_without_scopes_declares_reach_and_never_prompts() {
         .unwrap();
 
     let tool = &reg.get("edit").unwrap().tool;
-    let inv = tool.parse(&json!({})).unwrap();
-
     assert_eq!(
         tool.reach(),
         Some(ToolReach::Capability {
@@ -773,7 +615,6 @@ fn permission_without_scopes_declares_reach_and_never_prompts() {
             prompted: false,
         })
     );
-    assert!(runtime().block_on(inv.permission_scopes()).is_none());
 }
 
 /// `{}` needs no grant, so a plugin holding nothing can declare it.
@@ -796,10 +637,7 @@ fn a_permission_declaration_sets_the_tool_reach(permission: &str, expected: Opti
         .unwrap();
 
     let tool = &reg.get(INERT_TOOL).unwrap().tool;
-    let inv = tool.parse(&json!({})).unwrap();
-
     assert_eq!(tool.reach(), expected);
-    assert!(runtime().block_on(inv.permission_scopes()).is_none());
 }
 
 #[test]
@@ -988,7 +826,7 @@ fn handler_state_flows_to_tool_output_and_serde() {
 
     let entry = reg.get("stateful").unwrap();
     let inv = entry.tool.parse(&serde_json::json!({})).unwrap();
-    let ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    let ctx = maki_agent::tools::test_support::stub_ctx();
     let out = runtime().block_on(inv.execute(&ctx)).output.unwrap();
     let expected = serde_json::json!({ "n": 3, "tag": "hi" });
     assert_eq!(out.state(), Some(&expected));
@@ -1368,7 +1206,7 @@ maki.api.register_tool({{
 
     let entry = reg.get("infinite_loop_").expect("loop tool not registered");
     let inv = entry.tool.parse(&serde_json::json!({})).unwrap();
-    let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    let mut ctx = maki_agent::tools::test_support::stub_ctx();
     ctx.deadline = maki_agent::tools::Deadline::after(std::time::Duration::from_secs(5));
 
     let result = runtime().block_on(inv.execute(&ctx));
@@ -1596,48 +1434,6 @@ fn incompatible_plugin_warns_instead_of_aborting_startup() {
         .find(|w| w.contains(SKIPPED_PLUGIN_WARNING))
         .unwrap_or_else(|| panic!("no skip warning in {warnings:?}"));
     assert!(warning.contains(&required), "{warning}");
-}
-
-/// An `init.lua` registers tools on the same name-keyed permission model a
-/// package does, and it is the path a plugin under the lua directory is loaded
-/// from, so a name carrying maki's builtin defaults has to be reported here too.
-#[test_case::test_case(PERMISSION_KEYED_TOOL, 1 ; "permission_keyed_name_warns")]
-#[test_case::test_case(PLAIN_TOOL, 0 ; "ordinary_name_is_quiet")]
-fn init_file_taking_a_permission_keyed_tool_name_warns(tool: &str, expected: usize) {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let maki_dir = tmp.path().join(".maki");
-    std::fs::create_dir_all(&maki_dir).unwrap();
-    std::fs::write(
-        maki_dir.join("init.lua"),
-        format!(
-            r#"maki.api.register_tool({{
-            name = "{tool}",
-            description = "{REPLACEMENT_DESC}",
-            schema = {MINIMAL_SCHEMA},
-            handler = function() return "" end
-        }})"#
-        ),
-    )
-    .unwrap();
-
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let mut warnings = Vec::new();
-    host.load_init_files(
-        InitFiles::GlobalAndProject(maki_dir.join("init.lua")),
-        &mut warnings,
-    )
-    .expect("init.lua must load");
-
-    assert!(reg.has(tool));
-    assert_eq!(
-        warnings
-            .iter()
-            .filter(|w| w.contains(PERMISSION_NAME_WARNING) && w.contains(tool))
-            .count(),
-        expected,
-        "got: {warnings:?}"
-    );
 }
 
 #[test]
@@ -2314,7 +2110,6 @@ fn click_until_finished(
     let inv = entry.tool.parse(&serde_json::json!({})).expect("parse");
     let worker = std::thread::spawn(move || {
         let ctx = maki_agent::tools::test_support::stub_ctx_with(
-            &maki_agent::AgentMode::Build,
             None,
             Some(click_id),
         );
@@ -2497,7 +2292,6 @@ fn warm_ctx(
     let (tx, rx) = unbounded_channel::<maki_agent::Envelope>();
     let event_tx = maki_agent::EventSender::new(tx, 0);
     let ctx = maki_agent::tools::test_support::stub_ctx_with(
-        &maki_agent::AgentMode::Build,
         Some(&event_tx),
         Some(id),
     );
@@ -2926,7 +2720,7 @@ maki.api.register_tool({{
         dir = sub.path().display(),
     );
     host.load_source("load_instructions", &src).unwrap();
-    let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    let mut ctx = maki_agent::tools::test_support::stub_ctx();
     ctx.registry = Arc::clone(&reg);
     let dispatch = || {
         runtime().block_on(maki_agent::agent::tool_dispatch::run(
@@ -4236,7 +4030,6 @@ fn setup_all_sections_at_once() {
     let raw = host
         .send_run_init_lua(
             r#"maki.setup({
-                always_yolo = true,
                 always_fast = true,
                 always_thinking = "adaptive",
                 ui = { splash_animation = false, mouse_scroll_lines = 5 },
@@ -4255,7 +4048,6 @@ fn setup_all_sections_at_once() {
         )
         .unwrap()
         .expect("expected Some(RawConfig)");
-    assert_eq!(raw.always_yolo, Some(true));
     assert_eq!(raw.always_fast, Some(true));
     assert_eq!(
         raw.always_thinking,
@@ -4588,30 +4380,6 @@ fn fs_write_tools_match_file_write_tools() {
     expected.sort_unstable();
 
     assert_eq!(declared, expected, "{FILE_WRITE_TOOLS_DRIFT}");
-}
-
-/// `memory` pre-approves the file-write tools for the notes directory it owns,
-/// and a rule can only name a registered tool. That turns `BUNDLED_PLUGINS`
-/// order into load order: put `memory` above the plugins owning those tools
-/// and its rules vanish with only a log line to show for it.
-#[test]
-fn builtins_load_in_an_order_that_keeps_every_plugin_rule() {
-    let (_reg, host) = whole_bundle();
-
-    let rules = host.plugin_rules().snapshot();
-    let allowed: Vec<&str> = rules
-        .iter()
-        .filter(|rule| rule.effect == Effect::Allow)
-        .filter_map(|rule| match &rule.tool {
-            ToolKey::Native(name) => Some(name.as_ref()),
-            _ => None,
-        })
-        .collect();
-    let dropped: Vec<&&str> = FILE_WRITE_TOOLS
-        .iter()
-        .filter(|tool| !allowed.contains(tool))
-        .collect();
-    assert!(dropped.is_empty(), "{MEMORY_RULES_DROPPED}: {dropped:?}");
 }
 
 #[test]
@@ -5163,45 +4931,6 @@ fn site_with_package(sub: &str, name: &str, files: &[(&str, &str)]) -> tempfile:
         std::fs::write(dir.join("plugin").join(file), source).unwrap();
     }
     tmp
-}
-
-/// Permission decisions are keyed by tool name alone, so a package that takes
-/// a name maki's builtin defaults are written for inherits those defaults, and
-/// any "always allow" the user stored for the builtin. The load is allowed, the
-/// user is told, once for the package however many names it took.
-#[test_case::test_case(&[PERMISSION_KEYED_TOOL], 1 ; "permission_keyed_name_warns")]
-#[test_case::test_case(&[PERMISSION_KEYED_TOOL, OTHER_PERMISSION_KEYED_TOOL], 1 ; "two_names_warn_once")]
-#[test_case::test_case(&[PLAIN_TOOL], 0 ; "ordinary_name_is_quiet")]
-fn package_taking_a_permission_keyed_tool_name_warns(tools: &[&str], expected: usize) {
-    let source = tools
-        .iter()
-        .map(|tool| {
-            format!(
-                r#"maki.api.register_tool({{
-            name = "{tool}",
-            description = "{REPLACEMENT_DESC}",
-            schema = {MINIMAL_SCHEMA},
-            handler = function() return "" end
-        }})"#
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let site = site_with_package("start", "perm_pack", &[("init.lua", &source)]);
-    let found = maki_lua::discover(site.path());
-    let (_, config) = discovered_config(&found);
-    let host = PluginHost::new(fresh_registry()).unwrap();
-
-    let warnings = host.load_packages(&found.packages, &config);
-
-    assert_eq!(
-        warnings
-            .iter()
-            .filter(|w| w.contains(PERMISSION_NAME_WARNING))
-            .count(),
-        expected,
-        "got: {warnings:?}"
-    );
 }
 
 /// The whole layer-1 path: find a package on disk, then load it.
@@ -6003,7 +5732,7 @@ fn bash_finishes_without_waiting_for_highlighting(command: &str) {
     )
     .unwrap();
     let (trigger, token) = CancelToken::new();
-    let mut ctx = maki_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+    let mut ctx = maki_agent::tools::test_support::stub_ctx();
     ctx.config.rtk = false;
     ctx.cancel = token;
 
@@ -6029,7 +5758,6 @@ fn cancelled_bash_keeps_streamed_output_as_partial() {
     std::thread::spawn(move || {
         let (reg, host) = builtins_host();
         let mut ctx = maki_agent::tools::test_support::stub_ctx_with(
-            &maki_agent::AgentMode::Build,
             Some(&event_tx),
             Some(BASH_CANCEL_ID),
         );
@@ -6231,66 +5959,6 @@ fn restore_rebuilds_body_from_input_content(
         !text.contains(summary),
         "restored body should show content, not the summary: {text}"
     );
-}
-
-/// Guards the stale-cancelled-handle bug: `permission_scopes` must call
-/// the plugin callback and return parsed scopes, not fall back to raw JSON.
-/// A leaked `{"command":...}` scope would break allow rules.
-#[test_case::test_case("git status" ; "parseable command")]
-#[test_case::test_case("echo 'unterminated" ; "unparseable command")]
-fn bash_permission_scopes_never_falls_back_to_json(command: &str) {
-    let (reg, _host) = builtins_host();
-
-    let input = serde_json::json!({ "command": command });
-    let entry = reg.get("bash").expect("bash registered");
-    let inv = entry.tool.parse(&input).expect("parse failed");
-    let scopes = runtime()
-        .block_on(inv.permission_scopes())
-        .expect("permission_scopes returned None (would fall back to raw JSON)");
-
-    assert!(
-        !scopes.scopes.iter().any(|s| s.contains("\"command\"")),
-        "fell back to raw JSON scope: {:?}",
-        scopes.scopes
-    );
-}
-
-/// Every command in a chain needs its own scope, otherwise one allow rule
-/// covers commands nobody approved. The redirect case is the one that used to
-/// slip: tree-sitter hangs a trailing `2>&1` off the whole chain, so the chain
-/// arrived as a single scope starting with `cd `, and a `cd *` rule took it.
-#[test_case::test_case(
-    "cd /tmp && cargo check 2>&1 | tail -3",
-    &["cd /tmp", "cargo check 2>&1", "tail -3"]
-    ; "chain_with_redirect_and_pipe"
-)]
-#[test_case::test_case(
-    "ls\n# a note\npwd",
-    &["ls", "pwd"]
-    ; "comments_are_not_scopes"
-)]
-#[test_case::test_case(
-    "if [ -f x ]; then rm x; fi",
-    &["if [ -f x ]; then rm x; fi"]
-    ; "block_stays_one_scope"
-)]
-#[test_case::test_case(
-    "cd /tmp && > log",
-    &["cd /tmp", "> log"]
-    ; "bodiless_redirect_is_its_own_scope"
-)]
-fn bash_permission_scopes_split_per_command(command: &str, expected: &[&str]) {
-    let (reg, _host) = builtins_host();
-
-    let input = serde_json::json!({ "command": command });
-    let entry = reg.get("bash").expect("bash registered");
-    let inv = entry.tool.parse(&input).expect("parse failed");
-    let scopes = runtime()
-        .block_on(inv.permission_scopes())
-        .expect("permission_scopes returned None");
-
-    assert!(!scopes.force_prompt, "command: {command}");
-    assert_eq!(scopes.scopes, expected, "command: {command}");
 }
 
 fn exec_tool_with_perms(
@@ -6707,7 +6375,6 @@ fn run_start(
     let (tx, rx) = unbounded_channel::<maki_agent::Envelope>();
     let event_tx = maki_agent::EventSender::new(tx, 0);
     let ctx = maki_agent::tools::test_support::stub_ctx_with(
-        &maki_agent::AgentMode::Build,
         Some(&event_tx),
         Some(START_TOOL_USE_ID),
     );
@@ -7325,7 +6992,7 @@ fn interpreter_bridge_flattens_image_with_visibility_note() {
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     load_img_tool(&host);
 
-    let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    let mut ctx = maki_agent::tools::test_support::stub_ctx();
     ctx.registry = Arc::clone(&reg);
     let out = runtime()
         .block_on(maki_agent::tools::interpreter_bridge::dispatch(
@@ -8429,7 +8096,7 @@ fn call_on_thread(
     let (reply_tx, reply) = sync_channel(1);
     let reg = Arc::clone(reg);
     std::thread::spawn(move || {
-        let mut ctx = maki_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+        let mut ctx = maki_agent::tools::test_support::stub_ctx();
         ctx.cancel = cancel;
         reply_tx
             .send(exec_with_ctx(&reg, name, json!({}), &ctx))
@@ -8903,7 +8570,7 @@ fn background_prompt_is_capped_by_the_chat_settings_of_that_moment() {
         model: seed.model_slot.load().model.clone(),
         provider: Arc::new(OptsRecorder(opts_tx)),
     }));
-    seed.set_chat_settings(OPENED_UNDER, &AgentMode::Build);
+    seed.set_chat_settings(OPENED_UNDER);
     host.load_source(
         BACKGROUND_PLUGIN,
         &background_monitor_src(&session.to_string()),
@@ -8914,56 +8581,14 @@ fn background_prompt_is_capped_by_the_chat_settings_of_that_moment() {
         "nil"
     );
 
-    seed.set_chat_settings(LOWERED_TO, &AgentMode::Build);
+    seed.set_chat_settings(LOWERED_TO);
     exec_tool(&reg, "prompt_background", json!({})).unwrap();
 
     assert_eq!(opts_rx.try_recv(), Ok(LOWERED_TO));
 }
 
-const SCRIBBLE_PLUGIN: &str = "background_scribbler";
-const SCRIBBLE_TOOL: &str = "background_scribble";
-const SCRIBBLE_ENTRY: &str = "scribble_in_background";
 const CALL_ONCE_TOOL_USE_ID: &str = "toolu_call_once";
-const SCRIBBLED: &str = "scribbled";
 const CALL_ONCE_DONE: &str = "done";
-const PLAN_FILE: &str = "plan.md";
-
-/// A background session dispatches through the global registry, so the write
-/// tool has to live there. No other test uses these names, so even `cargo test`,
-/// which runs tests side by side in one process, can't load or unload them
-/// under our feet.
-fn scribbler_src(sid: &str) -> String {
-    format!(
-        r#"
-maki.api.register_tool({{
-    name = "{SCRIBBLE_TOOL}",
-    description = "writes a file",
-    schema = {{ type = "object", properties = {{ path = {{ type = "string" }} }}, required = {{ "path" }} }},
-    permission = "fs_write",
-    permission_scopes = "path",
-    mutable_path = "path",
-    audiences = {{ "general_sub" }},
-    handler = function(input)
-        assert(maki.fs.write(input.path, "{SCRIBBLED}"))
-        return "{SCRIBBLED}"
-    end,
-}})
-maki.api.register_tool({{
-    name = "{SCRIBBLE_ENTRY}",
-    description = "prompts a background session that has the write tool",
-    schema = {MINIMAL_SCHEMA},
-    audiences = {{ "main" }},
-    handler = function()
-        local tools = assert(maki.agent.tools({{ session = "{sid}", audience = "general_sub", only = {{ "{SCRIBBLE_TOOL}" }} }}))
-        local sess = assert(maki.agent.session({{ session = "{sid}", tools = tools }}))
-        local _, err = sess:prompt("scribble")
-        sess:close()
-        return tostring(err)
-    end,
-}})
-"#
-    )
-}
 
 /// Asks for one tool call, then answers every later request with plain text.
 /// The test gets a copy of each request.
@@ -9032,54 +8657,6 @@ impl Provider for CallOnce {
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
-}
-
-fn tool_result_text(request: &[Message]) -> &str {
-    request
-        .iter()
-        .flat_map(|m| &m.content)
-        .find_map(|b| match b {
-            ContentBlock::ToolResult { content, .. } => Some(content.as_str()),
-            _ => None,
-        })
-        .expect("the second request must carry the write's result")
-}
-
-/// Plan mode used to reach background sessions as is. The plan prompt landed in
-/// a monitor's history, and the plan file was the one file it could write
-/// without asking. We aim at the plan file because that was the hole.
-#[test]
-fn background_session_never_plans_and_cannot_write_while_the_chat_does() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let plan = dir.path().join(PLAN_FILE);
-    let reg = Arc::clone(ToolRegistry::global_arc());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let session = MakiId::generate();
-    let mailbox = SessionMailbox::register(session);
-    let seed = mailbox.publish_seed(stub_seed(session));
-    let requests = CallOnce::install(
-        &seed,
-        SCRIBBLE_TOOL,
-        json!({ "path": plan.display().to_string() }),
-    );
-    seed.set_chat_settings(RequestOptions::default(), &AgentMode::Plan(plan.clone()));
-    host.load_source(SCRIBBLE_PLUGIN, &scribbler_src(&session.to_string()))
-        .unwrap();
-
-    let reply = exec_tool(&reg, SCRIBBLE_ENTRY, json!({}));
-    host.unload(SCRIBBLE_PLUGIN).unwrap();
-
-    assert_eq!(reply, Ok("nil".to_owned()));
-    let first = requests.try_recv().unwrap();
-    assert!(
-        !format!("{first:?}").contains(&plan.display().to_string()),
-        "the plan prompt reached a background session: {first:?}"
-    );
-    assert_eq!(
-        tool_result_text(&requests.try_recv().unwrap()),
-        BACKGROUND_PLAN_WRITE_DENIED
-    );
-    assert!(!plan.exists());
 }
 
 const PARK_PLUGIN: &str = "background_parker";
@@ -9349,7 +8926,7 @@ fn a_ctx_session_pays_for_reach_whoever_could_answer(answerable: bool) {
         .tool
         .parse(&json!({}))
         .unwrap();
-    let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    let mut ctx = maki_agent::tools::test_support::stub_ctx();
     let (_answer_tx, answer_rx) = unbounded_channel::<String>();
     ctx.user_response_rx = answerable.then(|| Arc::new(tokio::sync::Mutex::new(answer_rx)));
 
@@ -9426,7 +9003,7 @@ mod session_owned_ui {
     }
 
     fn ctx_in(session: MakiId) -> ToolContext {
-        let mut ctx = maki_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+        let mut ctx = maki_agent::tools::test_support::stub_ctx();
         ctx.session_id = Some(SessionRef::from_id(session));
         ctx
     }
@@ -9786,7 +9363,7 @@ fn bash_reply(command: &str, config: impl FnOnce(&mut maki_config::AgentConfig))
         "bash".to_owned(),
         bash,
     )])));
-    let mut ctx = maki_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+    let mut ctx = maki_agent::tools::test_support::stub_ctx();
     ctx.config.rtk = false;
     config(&mut ctx.config);
     ctx.tool_filter = Arc::new(ToolFilter::from_config(&ctx.config, &ctx.model, &[]));
@@ -9869,7 +9446,7 @@ fn bash_cd_hint_steps_aside_for_arguments_that_are_not_plain_paths(template: &st
 #[test]
 fn bash_adds_no_file_tool_note_unless_the_option_is_on() {
     let (reg, _host) = builtins_host();
-    let mut ctx = maki_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+    let mut ctx = maki_agent::tools::test_support::stub_ctx();
     ctx.config.rtk = false;
     ctx.tool_filter = Arc::new(ToolFilter::from_config(&ctx.config, &ctx.model, &[]));
     ctx.registry = Arc::clone(&reg);
@@ -9878,19 +9455,3 @@ fn bash_adds_no_file_tool_note_unless_the_option_is_on() {
     assert_eq!(file_tool_note(&reply), None, "got: {reply}");
 }
 
-#[test_case::test_case(&["read"], &[], Some("the grep tool instead of grep") ; "one_disabled")]
-#[test_case::test_case(&["read", "grep"], &[], None ; "both_disabled")]
-#[test_case::test_case(&[], &["bash", "read"], Some("the read tool instead of cat") ; "one_allowed")]
-#[test_case::test_case(&[], &["bash"], None ; "none_allowed")]
-fn bash_note_names_only_tools_the_model_can_call(
-    disabled: &[&str],
-    allowed: &[&str],
-    expected: Option<&str>,
-) {
-    let owned = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
-    let reply = bash_reply("cat /dev/null; grep -n a /dev/null", |config| {
-        config.disabled_tools = owned(disabled);
-        config.allowed_tools = owned(allowed);
-    });
-    assert_eq!(file_tool_note(&reply), expected, "got: {reply}");
-}

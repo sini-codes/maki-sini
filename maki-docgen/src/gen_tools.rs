@@ -1,8 +1,8 @@
 use maki_agent::template::Vars;
 use maki_agent::tools::{
-    Authority, DescriptionContext, ToolAudience, ToolFilter, ToolReach, ToolRegistry,
+    DescriptionContext, ToolAudience, ToolFilter, ToolReach, ToolRegistry,
 };
-use maki_config::{Permission, PluginFileConfig, PluginsConfig};
+use maki_config::{PluginFileConfig, PluginsConfig};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -142,15 +142,6 @@ fn write_param_table(out: &mut String, params: &[Param]) {
             writeln!(out, "| `{}` | {} | {} | {} |", p.name, p.ty, required, desc).unwrap();
         }
     }
-}
-
-fn undeclared_exempt() -> String {
-    Permission::ALL
-        .iter()
-        .filter(|&&perm| !Authority::Unbounded.requires(perm))
-        .map(|perm| format!("`{}`", perm.manifest_key()))
-        .collect::<Vec<_>>()
-        .join(" and ")
 }
 
 fn reach_label(reach: Option<ToolReach>) -> String {
@@ -342,11 +333,8 @@ pub fn generate() -> String {
     writeln!(
         out,
         "**Permission** is the [plugin permission](/docs/lua-api/#plugin-permissions) \
-         a tool declares. A plugin must hold it to [hook](/docs/hooks/#rules) the tool \
-         or to give the tool to a `maki.agent` session. A tool marked {INERT_REACH} \
-         reaches nothing past the conversation. A tool marked {UNDECLARED_REACH} \
-         may reach anything, so it costs every permission except {}.",
-        undeclared_exempt()
+         a tool declares. A tool marked {INERT_REACH} reaches nothing past the conversation. \
+         A tool marked {UNDECLARED_REACH} may reach anything."
     )
     .unwrap();
 

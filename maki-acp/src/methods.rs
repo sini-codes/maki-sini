@@ -9,7 +9,6 @@ use agent_client_protocol_schema::v1::{
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MODE_BUILD: &str = "build";
-const MODE_PLAN: &str = "plan";
 
 pub const MODEL_CONFIG_ID: &str = "model";
 
@@ -33,10 +32,10 @@ pub fn initialize_response() -> InitializeResponse {
 pub fn mode_state(current: &str) -> SessionModeState {
     SessionModeState::new(
         SessionModeId::from(current.to_string()),
-        vec![
-            SessionMode::new(SessionModeId::from(MODE_BUILD.to_string()), "Build"),
-            SessionMode::new(SessionModeId::from(MODE_PLAN.to_string()), "Plan"),
-        ],
+        vec![SessionMode::new(
+            SessionModeId::from(MODE_BUILD.to_string()),
+            "Build",
+        )],
     )
 }
 
@@ -63,14 +62,6 @@ pub fn model_config_option(current: &str, specs: &[String]) -> SessionConfigOpti
         .category(SessionConfigOptionCategory::Model)
 }
 
-pub fn mode_id_to_agent_mode(mode_id: &str) -> Option<maki_agent::AgentMode> {
-    match mode_id {
-        MODE_BUILD => Some(maki_agent::AgentMode::Build),
-        MODE_PLAN => {
-            let storage = maki_storage::StateDir::resolve().ok()?;
-            let plan_path = maki_storage::plans::new_plan_path(&storage).ok()?;
-            Some(maki_agent::AgentMode::Plan(plan_path))
-        }
-        _ => None,
-    }
+pub fn is_valid_mode_id(mode_id: &str) -> bool {
+    mode_id == MODE_BUILD
 }

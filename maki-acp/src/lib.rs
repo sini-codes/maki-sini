@@ -1,7 +1,6 @@
 pub mod commands;
 pub mod elicitation;
 pub mod methods;
-pub mod permissions;
 mod router;
 pub mod server;
 pub mod translate;
@@ -13,7 +12,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use maki_agent::permissions::PluginRuleStore;
 use maki_agent::prompt::ResolvedPrompts;
 use maki_agent::{AgentConfig, CancelToken, HostPrompt, SessionEndReason};
 use maki_config::project::TrustMode;
@@ -37,11 +35,9 @@ pub struct ProjectStack {
     /// answer for every prompt this server runs.
     pub defaults: SessionDefaults,
     pub model_policy: Arc<ModelPolicy>,
-    pub plugin_rules: Arc<PluginRuleStore>,
     /// Folders the global `init.lua` answered for in advance. ACP never asks,
     /// so this is the only yes a cwd with no stored decision can get.
     pub trust_policy: Arc<TrustConfig>,
-    pub yolo: bool,
     /// Called with the reason when an ACP session is replaced or the server
     /// exits. The hook answers with a future so its wait rides the executor
     /// instead of holding stdin for the whole `SessionEnd` grace period.

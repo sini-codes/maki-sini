@@ -1,14 +1,13 @@
 //! A bench links this crate from outside, so the few private items it needs
 //! to build an `App` and drive its input get a public door here.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use maki_agent::permissions::PermissionManager;
 use maki_agent::{McpConfigErrors, McpSnapshotReader, SnapshotSpan, SpanStyle};
-use maki_config::{PermissionsConfig, ProjectConfig, UiConfig};
+use maki_config::UiConfig;
 use maki_lua::{
     EventHandle, HintReader, InputEdit, InputRule, InputRulesReader, KeymapReader,
     LuaCommandReader, PatternRule, PluginPermissions, PluginReach, Reveal, SyntaxRule, TextEdit,
@@ -60,12 +59,6 @@ pub fn app(storage: StateDir) -> App {
     let model = Model::from_tier(PROVIDER, ModelTier::Medium).expect("provider has a default");
     let tab = OpenSession::fresh(&model.spec(), CWD, &storage);
     let writer = Arc::new(StorageWriter::new(storage.clone(), unbounded_channel().0));
-    let permissions = Arc::new(PermissionManager::new(
-        PermissionsConfig::default(),
-        PathBuf::from(CWD),
-        ProjectConfig::discover(Path::new(CWD)),
-        Arc::default(),
-    ));
     App::new(
         &model,
         tab,
@@ -81,7 +74,6 @@ pub fn app(storage: StateDir) -> App {
         writer,
         UiConfig::default(),
         INPUT_HISTORY_SIZE,
-        permissions,
         Arc::from([]),
         EventHandle::disconnected_for_test(),
     )

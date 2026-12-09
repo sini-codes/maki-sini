@@ -17,7 +17,6 @@ pub trait ValidNames: IntoEnumIterator + std::fmt::Display {
 }
 
 pub const SYSTEM_PROMPT: &str = include_str!("prompts/system.md");
-pub const PLAN_PROMPT: &str = include_str!("prompts/plan.md");
 pub const RESEARCH_PROMPT: &str = include_str!("prompts/research.md");
 pub const GENERAL_PROMPT: &str = include_str!("prompts/general.md");
 pub const COMPACTION_SYSTEM: &str = include_str!("prompts/compaction.md");
@@ -87,7 +86,6 @@ pub enum PromptId {
     System,
     Research,
     General,
-    Plan,
 }
 
 impl PromptId {
@@ -99,7 +97,6 @@ impl PromptId {
             PromptId::System => SYSTEM_PROMPT,
             PromptId::Research => RESEARCH_PROMPT,
             PromptId::General => GENERAL_PROMPT,
-            PromptId::Plan => PLAN_PROMPT,
         }
     }
 
@@ -215,7 +212,7 @@ impl ResolvedPrompts {
     /// delimiters in content from making distinct policies share a key.
     pub fn policy_key(&self) -> String {
         let mut key = String::new();
-        for prompt in [PromptId::System, PromptId::Plan] {
+        for prompt in [PromptId::System] {
             if let Some(content) = self.templates.get(&prompt) {
                 key.push_str(&format!("template:{prompt}:{}:{content};", content.len()));
             }
@@ -603,11 +600,9 @@ mod tests {
     #[test_case(PromptId::System, include_str!("prompts/tests/system.md") ; "system")]
     #[test_case(PromptId::Research, include_str!("prompts/tests/research.md") ; "research")]
     #[test_case(PromptId::General, include_str!("prompts/tests/general.md") ; "general")]
-    #[test_case(PromptId::Plan, include_str!("prompts/tests/plan.md") ; "plan")]
     fn defaults_preserve_pre_catalogue_bytes(id: PromptId, expected: &str) {
         let vars = Vars::new()
-            .set("{environment}", "Environment:\n- Working directory: /example\n- Platform: example\n- Date: 2000-01-01")
-            .set("{plan_path}", "/example/plan.md");
+            .set("{environment}", "Environment:\n- Working directory: /example\n- Platform: example\n- Date: 2000-01-01");
         assert_eq!(
             ResolvedPrompts::default().render(id, &vars, "\n\nEXAMPLE_INSTRUCTIONS"),
             expected
@@ -704,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_policy_covers_only_system_and_plan_static_replacements() {
+    fn frame_policy_covers_only_system_static_replacements() {
         let mut prompts = slots(PromptId::System, &[(Slot::Identity, "Legacy identity")]);
         assert!(prompts.policy_key().is_empty());
         for id in [PromptId::Research, PromptId::General] {
@@ -713,7 +708,7 @@ mod tests {
             assert!(prompts.policy_key().is_empty());
         }
         let mut keys = vec![prompts.policy_key()];
-        for id in [PromptId::System, PromptId::Plan] {
+        for id in [PromptId::System] {
             prompts.set_template(id, String::new());
             keys.push(prompts.policy_key());
             prompts.set_section(id, Slot::Objectivity, String::new());

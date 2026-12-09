@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-REPO="tontinton/maki"
-BINARY="maki"
+REPO="sini-codes/maki-sini"
+BINARY="maki-sini"
 
 github_curl() {
     token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
@@ -37,7 +37,7 @@ latest_tag() {
 default_install_dir() {
     if is_windows; then
         if [ -n "${LOCALAPPDATA:-}" ]; then
-            printf '%s\n' "${LOCALAPPDATA}/maki"
+            printf '%s\n' "${LOCALAPPDATA}/${BINARY}"
         else
             printf '%s\n' "${HOME}/.local/bin"
         fi
@@ -90,7 +90,7 @@ if (\$null -eq \$userPath) { \$userPath = '' }
 if (\$already) { exit 0 }
 \$newPath = if (\$userPath.Trim()) { \"\$userPath\$sep\$dir\" } else { \$dir }
 [Environment]::SetEnvironmentVariable('Path', \$newPath, 'User')
-Write-Host \"added \$dir to user PATH (restart terminal if maki is not found)\"
+Write-Host \"added \$dir to user PATH (restart terminal if ${BINARY} is not found)\"
 " || true
 }
 
@@ -137,8 +137,8 @@ main() {
 
     echo "downloading ${BINARY} ${tag} for ${target}..."
     if [ "${archive_ext}" = "zip" ]; then
-        github_curl "${url}" -o "${tmp}/maki.zip"
-        unzip -qo "${tmp}/maki.zip" -d "${tmp}"
+        github_curl "${url}" -o "${tmp}/${BINARY}.zip"
+        unzip -qo "${tmp}/${BINARY}.zip" -d "${tmp}"
     else
         github_curl "${url}" | tar xz -C "${tmp}"
     fi

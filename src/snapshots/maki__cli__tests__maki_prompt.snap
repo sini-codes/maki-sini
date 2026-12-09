@@ -14,9 +14,6 @@ Arguments:
           [possible values: system, research, general]
 
 Options:
-      --plan
-          Append the plan mode reminder to the system prompt
-
       --tools
           Show tool definitions (JSON) instead of prompt text
 

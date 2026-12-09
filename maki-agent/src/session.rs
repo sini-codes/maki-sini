@@ -18,7 +18,7 @@ use crate::agent::{
 };
 use crate::types::EventSender;
 use crate::{
-    AgentInput, AgentMode, AgentRunParams, RunLedger, RunTotals, SessionMailbox, ToolOutput,
+    AgentInput, AgentRunParams, RunLedger, RunTotals, SessionMailbox, ToolOutput,
 };
 
 pub const NOTHING_TO_STORE: &str = "session has no messages, nothing to store";
@@ -228,10 +228,7 @@ impl SessionTrack {
     /// turn's `Done` is where that spend shows up.
     pub fn turn(&mut self, model_spec: String, input: &AgentInput) -> SessionTurn<'_> {
         let meta = &mut Arc::make_mut(&mut self.store.session).meta;
-        meta.mode = Some(match input.mode {
-            AgentMode::Build => StoredMode::Build,
-            AgentMode::Plan(_) => StoredMode::Plan,
-        });
+        meta.mode = Some(StoredMode::Build);
         meta.thinking = Some(input.thinking.into());
         meta.fast = input.fast;
         meta.workflow = input.workflow;
@@ -524,7 +521,7 @@ mod tests {
         open_track(resumed(), claim(tmp))
     }
 
-    fn input(mode: AgentMode) -> AgentInput {
+    fn input() -> AgentInput {
         let defaults = SessionDefaults {
             fast: true,
             workflow: false,
@@ -532,7 +529,6 @@ mod tests {
         };
         AgentInput::from_defaults(
             PROMPT.into(),
-            mode,
             Vec::new(),
             defaults,
             InputSource::Headless,
@@ -547,7 +543,7 @@ mod tests {
     }
 
     fn push_turn(track: &mut SessionTrack, spec: &str, edit: impl FnOnce(AgentRunParams<'_>)) {
-        let mut turn = track.turn(spec.to_owned(), &input(AgentMode::Build));
+        let mut turn = track.turn(spec.to_owned(), &input());
         edit(run_params(&mut turn));
     }
 
@@ -784,7 +780,7 @@ mod tests {
         std::fs::hard_link(log_path(&tmp), &linked).unwrap();
         let first = std::fs::read(&linked).unwrap();
 
-        let mut turn = track.turn(MODEL_SPEC.into(), &input(AgentMode::Build));
+        let mut turn = track.turn(MODEL_SPEC.into(), &input());
         turn.ledger().add(tokens(TURN_INPUT_TOKENS), None, None);
         if grows {
             run_params(&mut turn)
@@ -901,7 +897,7 @@ mod tests {
         assert_eq!(opened.cwd, CWD);
         assert!(!opened.working);
 
-        let turn = track.turn(MODEL_SPEC.into(), &input(AgentMode::Build));
+        let turn = track.turn(MODEL_SPEC.into(), &input());
         let running = live_header(id).unwrap();
         assert_eq!(running.model, MODEL_SPEC);
         assert!(running.working);
@@ -973,7 +969,7 @@ mod tests {
             ..Default::default()
         };
         for _ in 0..TURNS {
-            let mut turn = track.turn(MODEL_SPEC.into(), &input(AgentMode::Plan(PLAN_PATH.into())));
+            let mut turn = track.turn(MODEL_SPEC.into(), &input());
             turn.ledger().add(usage, None, None);
             run_params(&mut turn)
                 .history
@@ -983,7 +979,7 @@ mod tests {
         let header = live_header(id).unwrap();
         let stored = SessionHeader::of(&StoredSession::load(id, &state_dir(&tmp)).unwrap());
         for header in [&*header, &stored] {
-            assert_eq!(header.mode, Some(StoredMode::Plan), "{SETTINGS_TRACKED}");
+            assert_eq!(header.mode, Some(StoredMode::Build), "{SETTINGS_TRACKED}");
             assert_eq!(header.thinking, Some(THINKING), "{SETTINGS_TRACKED}");
             assert!(header.fast, "{SETTINGS_TRACKED}");
             assert_eq!(
@@ -1001,7 +997,7 @@ mod tests {
         let claim = SessionClaim::acquire(id, &state_dir(&tmp)).expect("nothing else holds it");
         let mut track = open_track(Resumed::empty(SessionRef::from(id)), claim);
 
-        let turn = track.turn(MODEL_SPEC.into(), &input(AgentMode::Build));
+        let turn = track.turn(MODEL_SPEC.into(), &input());
         turn.ledger().add(tokens(TURN_INPUT_TOKENS), None, None);
         drop(turn);
 
@@ -1022,7 +1018,7 @@ mod tests {
     /// A turn that pays its own round and moves work off, which keeps billing
     /// the turn's ledger through the one returned.
     fn turn_leaving_moved_work(track: &mut SessionTrack) -> Arc<RunLedger> {
-        let mut turn = track.turn(MODEL_SPEC.into(), &input(AgentMode::Build));
+        let mut turn = track.turn(MODEL_SPEC.into(), &input());
         turn.ledger()
             .add(tokens(TURN_INPUT_TOKENS), Some(TURN_COST), None);
         run_params(&mut turn)
@@ -1043,7 +1039,7 @@ mod tests {
 
         let reports: Vec<RunTotals> = (0..TURNS)
             .map(|_| {
-                let mut turn = track.turn(MODEL_SPEC.into(), &input(AgentMode::Build));
+                let mut turn = track.turn(MODEL_SPEC.into(), &input());
                 run_params(&mut turn)
                     .history
                     .push(Message::user(PROMPT.into()));
@@ -1070,12 +1066,12 @@ mod tests {
         let mut track = track_on(&tmp);
         let moved = turn_leaving_moved_work(&mut track);
         let during = {
-            let turn = track.turn(MODEL_SPEC.into(), &input(AgentMode::Build));
+            let turn = track.turn(MODEL_SPEC.into(), &input());
             moved.add(tokens(LATE_INPUT_TOKENS), Some(LATE_COST), None);
             turn.ledger().totals()
         };
         let next = track
-            .turn(MODEL_SPEC.into(), &input(AgentMode::Build))
+            .turn(MODEL_SPEC.into(), &input())
             .ledger()
             .totals();
 

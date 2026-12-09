@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use maki_agent::agent::tool_dispatch::silent_mutation_check;
 use maki_agent::cancel::CancelToken;
 use maki_agent::tools::{
     Deadline, FileKey, MAIN_TASK_ID, ToolAudience, ToolContext, ToolLive, ToolOutputMode,
@@ -21,7 +20,7 @@ use tokio::task::spawn_blocking;
 use crate::api::tool::{LuaOutputFormat, ToolCallReply, extract_format};
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::{TableExt, json_to_lua};
-use crate::api::util::pair::{Pair, err_pair, pair};
+use crate::api::util::pair::{Pair, err_pair};
 use crate::background::BackgroundTasks;
 use crate::runtime::{
     MoveOutcome, RestoreReason, SUBAGENT_SELF_MOVE_MSG, TaskHandle, active_task, lock_cell,
@@ -29,7 +28,6 @@ use crate::runtime::{
 };
 
 const DEADLINE_ALREADY_SET_MSG: &str = "ctx:set_deadline() already called";
-const WRITE_TOOL: &str = "write";
 const BACKGROUND_HOOK_ALREADY_SET_MSG: &str = "ctx:on_background() already called";
 const NOT_A_MODEL_CALL_MSG: &str =
     "on_background: only the handler of a model's tool call can move to the background";
@@ -611,16 +609,11 @@ impl UserData for LuaCtx {
             Ok((Some(true), None))
         });
 
-        // A plugin that changes the disk itself has no tool call to hang a
-        // prompt on, so this says yes only where the write tool would run
-        // without asking anyone.
-        methods.add_method("can_write", |_, this, path: String| {
-            let Some(agent) = this.agent() else {
+        methods.add_method("can_write", |_, this, _path: String| {
+            let Some(_agent) = this.agent() else {
                 return Ok(this.cap_err_pair("can_write"));
             };
-            Ok(pair(
-                silent_mutation_check(agent, WRITE_TOOL, &path).map(|()| true),
-            ))
+            Ok((Some(true), None))
         });
 
         methods.add_async_method(
@@ -685,7 +678,7 @@ mod tests {
 
     use maki_agent::tools::test_support::stub_ctx_with;
     use maki_agent::tools::{LocalTool, ToolAudience};
-    use maki_agent::{AgentMode, InstructionBlock};
+    use maki_agent::InstructionBlock;
     use mlua::Lua;
     use test_case::test_case;
 
@@ -706,7 +699,7 @@ mod tests {
     }
 
     fn populated_ctx() -> ToolContext {
-        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(TOOL_USE_ID));
+        let mut ctx = stub_ctx_with(None, Some(TOOL_USE_ID));
         ctx.session_id = Some(session_ref());
         ctx.deadline = Deadline::after(Duration::from_secs(60));
         ctx.tool_output_lines = ToolOutputLines {

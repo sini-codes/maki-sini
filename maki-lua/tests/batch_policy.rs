@@ -17,7 +17,7 @@ use maki_agent::cancel::{CancelToken, CancelTrigger};
 use maki_agent::tools::test_support::{stub_ctx, stub_ctx_with};
 use maki_agent::tools::{ToolContext, ToolExecResult, ToolRegistry};
 use maki_agent::{
-    AgentEvent, AgentMode, AgentSeed, BufferSnapshot, Envelope, EventSender, PartStatus,
+    AgentEvent, AgentSeed, BufferSnapshot, Envelope, EventSender, PartStatus,
     SessionMailbox, SharedBuf, SpanStyle, TaskLabel, ToolDoneEvent, ToolOutput, result_notice,
 };
 use maki_config::ToolOutputLines;
@@ -252,7 +252,7 @@ fn exec_with_ctx(
 }
 
 fn exec_tool(reg: &ToolRegistry, name: &str, input: Value) -> Result<String, String> {
-    exec_with_ctx(reg, name, input, &stub_ctx(&AgentMode::Build)).map(output_text)
+    exec_with_ctx(reg, name, input, &stub_ctx()).map(output_text)
 }
 
 fn batch_input(tool_calls: Value) -> Value {
@@ -262,7 +262,7 @@ fn batch_input(tool_calls: Value) -> Value {
 /// Same as [`run_batch`], but the run's token is tripped before a single
 /// child starts, standing in for esc pressed while the batch is in flight.
 fn run_cancelled_batch(reg: &ToolRegistry, tool_calls: Value) -> Result<String, String> {
-    let mut ctx = stub_ctx(&AgentMode::Build);
+    let mut ctx = stub_ctx();
     let (trigger, token) = CancelToken::new();
     trigger.cancel();
     ctx.cancel = token;
@@ -278,7 +278,7 @@ fn run_batch_state(reg: &ToolRegistry, tool_calls: Value) -> Value {
         reg,
         BATCH_TOOL,
         batch_input(tool_calls),
-        &stub_ctx(&AgentMode::Build),
+        &stub_ctx(),
     )
     .expect("batch failed")
     .state()
@@ -372,7 +372,7 @@ fn start_batch_with(child_src: String, tool_calls: Value) -> RunningBatch {
     let (result_tx, result) = sync_channel(1);
     thread::spawn(move || {
         let (reg, _host) = load_batch_host_with(&child_src);
-        let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(BATCH_ID));
+        let mut ctx = stub_ctx_with(Some(&event_tx), Some(BATCH_ID));
         ctx.cancel = token;
         let input = batch_input(tool_calls);
         result_tx
@@ -1265,7 +1265,7 @@ fn exec_live(
 ) -> (ToolExecResult, Vec<BufferSnapshot>) {
     let (tx, mut rx) = unbounded_channel();
     let event_tx = EventSender::new(tx, 0);
-    let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(tool_use_id));
+    let mut ctx = stub_ctx_with(Some(&event_tx), Some(tool_use_id));
     ctx.registry = Arc::clone(reg);
     let inv = reg
         .get(tool)

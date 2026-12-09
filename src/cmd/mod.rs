@@ -12,7 +12,7 @@ use color_eyre::eyre::Context;
 
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, TrustMode};
-use maki_config::{Config, load_env_files, load_permissions};
+use maki_config::{Config, load_env_files};
 use maki_lua::{DiscoveredPackage, InitFiles, Interaction, PluginHost};
 use maki_storage::StateDir;
 
@@ -187,11 +187,10 @@ async fn cli_stack(
                     warnings,
                 )
                 .context("load init.lua files")?;
-            let mut config = raw
+            let config = raw
                 .unwrap_or_default()
                 .into_config(&names(host)?)
                 .context("invalid config")?;
-            config.permissions = load_permissions(&trust.project_config);
             config.validate()?;
             Ok(config)
         },
@@ -283,8 +282,8 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
         Some(Command::Rollback) => {
             update::rollback().map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
         }
-        Some(Command::Acp { model, yolo }) => {
-            acp::run(&cli, model, yolo, trust_mode, legacy_notice).await?;
+        Some(Command::Acp { model }) => {
+            acp::run(&cli, model, trust_mode, legacy_notice).await?;
         }
         Some(Command::Migrate { action }) => match action {
             MigrateAction::Xdg => migrate::xdg()?,

@@ -61,29 +61,16 @@ Options:
           Skip loading custom commands from .maki/commands, .claude/commands, etc
 
       --no-plugins
-          Skip user `init.lua` files (global and project) but keep the Lua host and every builtin plugin running, so tools and the default keymap still load. Use this to recover from a broken `init.lua` or keymap override. Only Lua `init.lua` files are affected; `permissions.toml`, custom commands, and env files load as usual
+          Skip user `init.lua` files (global and project) but keep the Lua host and every builtin plugin running, so tools and the default keymap still load. Use this to recover from a broken `init.lua` or keymap override. Only Lua `init.lua` files are affected; custom commands and env files load as usual
 
       --no-jit
           Run plugin Lua on the interpreter with full debug info (no native codegen)
-
-      --yolo
-          Skip all permission prompts (allow everything)
 
       --trust
           Load shared project `.maki` config for this run without asking and without recording an answer. For containers and CI, where the state directory is thrown away anyway. Only use it on a project you trust
 
       --exit-on-done
           Exit after the agent completes (for automation workflows)
-
-      --allowed-tools <ALLOWED_TOOLS>
-          Pre-approve tools (comma-separated). Accepts PascalCase (Claude Code) or snake_case
-          
-          [alias: --allowedTools]
-
-      --disallowed-tools <DISALLOWED_TOOLS>
-          Disallowed tools (comma-separated)
-          
-          [alias: --disallowedTools]
 
       --session-id <SESSION_ID>
           Write this run under a chosen session ID, unless one already exists there
@@ -102,9 +89,6 @@ Options:
 
       --append-system-prompt <APPEND_SYSTEM_PROMPT>
           Append text to the main agent's system prompt
-
-      --permission-mode <PERMISSION_MODE>
-          Permission mode for SDK
 
       --include-partial-messages
           Include partial streaming messages in SDK output

@@ -12,7 +12,7 @@ use common::{Chat, Parked, WAIT, call_ctx, done_text, exec, next_task_event, req
 use maki_agent::cancel::{CancelToken, CancelTrigger};
 use maki_agent::tools::ToolRegistry;
 use maki_agent::tools::test_support::stub_ctx;
-use maki_agent::{AgentEvent, AgentMode, CancelMap, Envelope, ToolDoneEvent};
+use maki_agent::{AgentEvent, CancelMap, Envelope, ToolDoneEvent};
 use maki_lua::{MoveOutcome, PluginHost, UiAction};
 use maki_storage::id::MakiId;
 use serde_json::json;
@@ -99,7 +99,7 @@ impl Host {
             &self.reg,
             OPENED,
             json!({}),
-            &stub_ctx(&AgentMode::Build),
+            &stub_ctx(),
         ));
         assert!(!failed, "{out}");
         out

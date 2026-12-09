@@ -28,8 +28,6 @@ const CWD_MODEL_SEPARATOR: &str = "  ";
 const FAST_LABEL: &str = " [fast]";
 const WORKFLOW_LABEL: &str = " [workflow]";
 const RESTRICTED_LABEL: &str = " [restricted]";
-const YOLO_LABEL: &str = " [yolo]";
-const YOLO_DIM_FACTOR: f32 = 0.15;
 
 pub struct UsageStats {
     /// The whole session's bill, drawn next to the focused chat's own once
@@ -72,7 +70,6 @@ pub struct StatusBarContext<'a> {
     /// the question, not from `!is_trusted()`, which is true in every folder
     /// with no `.maki` at all.
     pub restricted: bool,
-    pub yolo: bool,
     pub plugin_segments: Vec<(String, String)>,
 }
 
@@ -243,20 +240,9 @@ impl StatusBar {
             .as_ref()
             .map(|(msg, _)| Span::styled(format!(" {msg} "), theme::current().status_notice));
 
-        // An error takes the whole bar over. The label saying the agent
-        // approves everything has to survive that, so it is built out here
-        // and both arms place it.
-        let yolo_span = ctx.yolo.then(|| {
-            Span::styled(
-                YOLO_LABEL,
-                theme::dim_style(theme::current().error, YOLO_DIM_FACTOR),
-            )
-        });
-
         match ctx.status {
             Status::Error { message: e, .. } => {
                 left_spans.push(Span::styled(format!(" {e}"), theme::current().error));
-                right_spans.extend(yolo_span);
             }
             _ => {
                 let pct = if ctx.stats.context_window > 0 {
@@ -289,7 +275,6 @@ impl StatusBar {
                         theme::style_by_name(style),
                     ));
                 }
-                rest_spans.extend(yolo_span);
 
                 let context_text = format!(
                     "  {}/{} ({}%)",
@@ -491,17 +476,16 @@ mod tests {
     /// Long enough that the countdown cannot lapse mid-render.
     const RETRY_DELAY: Duration = Duration::from_secs(600);
 
-    fn render(global_cost: Option<f64>, show_global: bool, yolo: bool) -> String {
-        render_status(&Status::Idle, global_cost, show_global, yolo)
+    fn render(global_cost: Option<f64>, show_global: bool) -> String {
+        render_status(&Status::Idle, global_cost, show_global)
     }
 
     fn render_status(
         status: &Status,
         global_cost: Option<f64>,
         show_global: bool,
-        yolo: bool,
     ) -> String {
-        draw(&context(status, global_cost, show_global, yolo))
+        draw(&context(status, global_cost, show_global))
     }
 
     fn draw(ctx: &StatusBarContext<'_>) -> String {
@@ -519,7 +503,6 @@ mod tests {
         status: &'a Status,
         global_cost: Option<f64>,
         show_global: bool,
-        yolo: bool,
     ) -> StatusBarContext<'a> {
         StatusBarContext {
             status,
@@ -542,7 +525,6 @@ mod tests {
             fast: false,
             workflow: false,
             restricted: false,
-            yolo,
             plugin_segments: Vec::new(),
         }
     }
@@ -553,7 +535,7 @@ mod tests {
     #[test_case(true  => true  ; "a_restricted_folder_says_so")]
     #[test_case(false => false ; "a_trusted_folder_stays_quiet")]
     fn the_bar_advertises_restricted(restricted: bool) -> bool {
-        let mut ctx = context(&Status::Idle, None, false, false);
+        let mut ctx = context(&Status::Idle, None, false);
         ctx.restricted = restricted;
 
         draw(&ctx).contains(RESTRICTED_LABEL.trim())
@@ -561,7 +543,7 @@ mod tests {
 
     #[test]
     fn plugin_segments_render_with_their_style() {
-        let mut ctx = context(&Status::Idle, None, false, false);
+        let mut ctx = context(&Status::Idle, None, false);
         ctx.plugin_segments = vec![("2 running".into(), "error".into())];
 
         let text = draw(&ctx);
@@ -579,7 +561,7 @@ mod tests {
         global_cost: Option<f64>,
         show_global: bool,
     ) -> bool {
-        let text = render(global_cost, show_global, false);
+        let text = render(global_cost, show_global);
         assert_eq!(text.matches(CHAT_COST_TEXT).count(), 1, "{text}");
         let shown = text.matches(SESSION_COST_TEXT).count() == 1;
         assert_eq!(
@@ -590,14 +572,6 @@ mod tests {
         shown
     }
 
-    /// Yolo now outlives the process that turned it on, so the one-shot flash
-    /// is no longer enough to tell the user their prompts are being skipped.
-    #[test_case(true  => true  ; "a_bypassed_session_says_so")]
-    #[test_case(false => false ; "a_prompting_session_stays_quiet")]
-    fn the_bar_advertises_yolo(yolo: bool) -> bool {
-        render(None, false, yolo).contains(YOLO_LABEL.trim())
-    }
-
     /// The path and the model are there all day, so a message answering
     /// what the user just did is read in full before them.
     #[test]
@@ -606,19 +580,9 @@ mod tests {
         bar.cwd_branch = LONG_CWD.into();
         bar.flash(LONG_FLASH.into());
 
-        let text = draw_bar(&bar, &context(&Status::Idle, None, false, false));
+        let text = draw_bar(&bar, &context(&Status::Idle, None, false));
 
         assert!(text.contains(&format!("{LONG_FLASH} ")), "{text}");
-    }
-
-    #[test]
-    fn an_error_does_not_hide_yolo() {
-        let status = Status::Error {
-            message: "something went wrong".into(),
-            since: Instant::now(),
-        };
-        let text = render_status(&status, None, false, true);
-        assert!(text.contains(YOLO_LABEL.trim()), "{text}");
     }
 
     #[test_case("/home/user/projects/app", "/home/user", "~/projects/app" ; "inside_home")]
@@ -797,7 +761,7 @@ mod tests {
             message: RETRY_MESSAGE.into(),
             deadline: Instant::now() + delay,
         };
-        let mut ctx = context(&Status::Streaming, None, false, false);
+        let mut ctx = context(&Status::Streaming, None, false);
         ctx.motion.retry = Some(&retry);
 
         let text = draw(&ctx);
@@ -814,8 +778,8 @@ mod tests {
     #[test_case(false, true  ; "restoring")]
     fn a_spinner_is_drawn_exactly_while_the_bar_claims_frames(working: bool, restoring: bool) {
         let bar = StatusBar::new(FLASH_TTL);
-        let still = context(&Status::Idle, None, false, false);
-        let mut ctx = context(&Status::Idle, None, false, false);
+        let still = context(&Status::Idle, None, false);
+        let mut ctx = context(&Status::Idle, None, false);
         ctx.motion = Motion {
             working,
             restoring,

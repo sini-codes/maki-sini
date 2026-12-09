@@ -1,14 +1,13 @@
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::{Future, pending};
 use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::future::join_all;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, warn};
 
@@ -19,32 +18,21 @@ use crate::mcp::transport::ToolReply;
 use crate::mcp::{
     McpSession, TOOL_SEARCH_TOOL_NAME, ToolDeferral, UNKNOWN_MCP, internal_tool_name, is_wire_name,
 };
-use crate::permissions::{LayerAnswer, PermissionCheck, PromptLayers};
-use crate::tools::hook::{
-    Authority, ChainCut, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT, Verdict, bounded,
-};
-use crate::tools::registry::{BoxFuture, InstalledHook, RegisteredTool, Tool, ToolInvocation};
+use crate::tools::registry::{BoxFuture, RegisteredTool};
 use crate::tools::{
-    CallOrigin, FileKey, LocalTool, LocalToolFn, MovedCall, MovedLand, PermissionScopes,
-    ToolAudience, ToolContext, ToolExecResult, ToolLive, truncate_bytes,
+    CallOrigin, FileKey, LocalTool, LocalToolFn, MovedCall, MovedLand, ToolAudience, ToolContext,
+    ToolExecResult,
 };
 use crate::{
-    AgentError, AgentEvent, AgentSeed, CallRecord, TextOutput, ToolDoneEvent, ToolOutput,
-    ToolStartEvent,
+    AgentError, AgentEvent, CallRecord, TextOutput, ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
-use maki_config::ToolKey;
-use maki_storage::id::SessionRef;
 
 const DOOM_LOOP_THRESHOLD: usize = 3;
 const DOOM_LOOP_MESSAGE: &str = "You have called this tool with the same (or nearly identical) input 3 times in a row. You are stuck in a loop. Break out and try a different approach.";
 const UNKNOWN_TOOL_PREFIX: &str = "unknown tool";
 const INVALID_ARGUMENTS_PREFIX: &str = "invalid tool input: the arguments were not valid JSON";
-/// A frame never drops a tool, so a server that went away, or stopped
-/// publishing one, leaves its names listed. Saying so stops the model from
-/// retrying them.
 const MCP_SERVER_GONE: &str =
     "Its MCP server is not connected or no longer offers it, so it cannot be called now.";
-const MCP_PERM_SCOPE_MAX_BYTES: usize = 200;
 const MCP_SUMMARY_PREFIX: &str = "mcp: ";
 const SEARCH_QUERY_FIELD: &str = "query";
 
@@ -64,15 +52,7 @@ const ERROR_NOT_FOUND: &str = "not_found";
 const ERROR_INVALID_INPUT: &str = "invalid_input";
 const ERROR_OTHER: &str = "error";
 
-/// A telemetry counter is not worth an unbounded diff; past this,
-/// `similar` returns a coarser but still valid one.
 const DIFF_TIMEOUT: Duration = Duration::from_millis(100);
-
-/// The longest window a chain gets. An input chain ends sooner when its call
-/// does. Generous, because a layer may shell out before it decides, but a
-/// layer that parks and never comes back has to end somewhere short of "when
-/// the user gives up".
-const HOOK_CHAIN_MAX: Duration = Duration::from_secs(60);
 
 pub(super) struct RecentCalls(VecDeque<(String, u64)>);
 
@@ -121,12 +101,6 @@ fn trim_strings(value: &mut Value) {
     }
 }
 
-/// Every tool call in maki lands here (native, Lua, MCP, subagents, batch
-/// children), which makes it the one place telemetry has to wrap, the one
-/// place [hooks] fire, and the one place a model call's [`CallInstructions`]
-/// are drained onto its output.
-///
-/// [hooks]: crate::tools::hook
 pub async fn run(
     id: String,
     name: &str,
@@ -136,63 +110,25 @@ pub async fn run(
 ) -> ToolDoneEvent {
     let resolved = resolve(ctx, name);
     let name = resolved.name;
-    let hook = Hook::of(ctx, &resolved, origin);
-
-    let verdict = match &hook {
-        Some(hook) => hook.filter_input(&id, input).await,
-        None => Verdict::Unchanged,
-    };
-    let (input, ask) = match verdict {
-        Verdict::Unchanged => (Cow::Borrowed(input), None),
-        Verdict::Replaced(value) => {
-            debug!(tool = %name, "input hook rewrote the call");
-            (Cow::Owned(value), None)
-        }
-        Verdict::Ask {
-            reason,
-            input: rewritten,
-        } => {
-            debug!(tool = %name, reason = %reason, "input hook escalated the call to the user");
-            (
-                rewritten.map_or(Cow::Borrowed(input), Cow::Owned),
-                Some(reason),
-            )
-        }
-        Verdict::Denied(reason) => {
-            warn!(tool = %name, reason = %reason, "input hook stopped the call");
-            return ToolDoneEvent::new(id, Arc::from(name), ToolOutput::Plain(reason.into()), true);
-        }
-    };
-
     let source = maki_otel::enabled().then(|| resolved.route.source());
     let started = Instant::now();
-    let Ran { mut done, moved } = run_inner(
-        resolved,
-        id,
-        &input,
-        ctx,
-        origin,
-        ask.as_deref(),
-        hook.as_ref(),
-    )
-    .await;
+    let Ran { mut done, moved } = run_inner(resolved, id, input, ctx, origin).await;
     let took = started.elapsed();
     let output = OutputPipeline {
-        hook,
         ctx,
         origin,
         tool: name,
         source,
     };
     match moved {
-        None => output.apply(&mut done, &input, Filtered::Final(took)).await,
+        None => output.apply(&mut done, input, Filtered::Final(took)),
         Some(moved) => {
-            let tail = output.detach(&done, &input, started);
-            tail.publish(&mut done, moved).await;
+            let tail = output.detach(&done, input, started);
+            tail.publish(&mut done, moved);
         }
     }
     done.call = Some(Box::new(CallRecord {
-        input: input.into_owned(),
+        input: input.clone(),
         duration: took,
     }));
     done
@@ -236,15 +172,7 @@ fn ran(id: String, tool: Arc<str>, result: ToolExecResult) -> Ran {
     Ran { done, moved }
 }
 
-/// Everything a call's output passes through before anyone reads it: the
-/// output hook, the instructions its call found, telemetry. An unmoved call's
-/// output takes it in [`run`]. A moved call's receipt takes it in
-/// [`MovedPipeline::publish`], and its final result in
-/// [`MovedPipeline::land`], so none of them can skip a
-/// stage another has. Instructions are drained, so each block rides on the
-/// first of them that reaches the model.
 struct OutputPipeline<'a> {
-    hook: Option<Hook<'a>>,
     ctx: &'a ToolContext,
     origin: CallOrigin,
     tool: &'a str,
@@ -253,19 +181,12 @@ struct OutputPipeline<'a> {
 
 #[derive(Clone, Copy)]
 enum Filtered {
-    /// Tells a layer the call moved and its result comes later. It can still
-    /// carry the call's own output, like the last lines of a command.
     Receipt,
-    /// What the call ended with, the only one telemetry reports.
     Final(Duration),
 }
 
 impl OutputPipeline<'_> {
-    async fn apply(&self, done: &mut ToolDoneEvent, input: &Value, filtered: Filtered) {
-        if let Some(hook) = &self.hook {
-            hook.filter_output(done, input, matches!(filtered, Filtered::Receipt))
-                .await;
-        }
+    fn apply(&self, done: &mut ToolDoneEvent, input: &Value, filtered: Filtered) {
         if self.origin.is_model() {
             attach_call_instructions(self.ctx, done);
         }
@@ -274,13 +195,8 @@ impl OutputPipeline<'_> {
         }
     }
 
-    /// The call's own cancel belongs to its turn: a stop fires it before the
-    /// final reply exists, which would end the output chain unheard and let
-    /// the raw text through. So a moved call's outputs answer to their
-    /// [window](Hook::window) alone.
     fn detach(self, receipt: &ToolDoneEvent, input: &Value, started: Instant) -> MovedPipeline {
         MovedPipeline {
-            layer: self.hook.map(|hook| hook.layer),
             ctx: ToolContext {
                 cancel: CancelToken::none(),
                 ..self.ctx.clone()
@@ -295,11 +211,7 @@ impl OutputPipeline<'_> {
     }
 }
 
-/// A moved call's [`OutputPipeline`], owned, so it outlives the turn that
-/// dispatched the call. Only a native call moves, and its registry name is
-/// the name it was called by, so `tool` serves as both.
 struct MovedPipeline {
-    layer: Option<HookLayer>,
     ctx: ToolContext,
     origin: CallOrigin,
     source: Option<Cow<'static, str>>,
@@ -312,10 +224,6 @@ struct MovedPipeline {
 impl MovedPipeline {
     fn output(&self) -> OutputPipeline<'_> {
         OutputPipeline {
-            hook: self
-                .layer
-                .clone()
-                .map(|layer| layer.bind(&self.ctx, &self.tool)),
             ctx: &self.ctx,
             origin: self.origin,
             tool: &self.tool,
@@ -323,15 +231,9 @@ impl MovedPipeline {
         }
     }
 
-    /// The one place a move becomes the model's. A receipt the model reads as
-    /// an error (an output layer denied it) tells it the call failed, so the
-    /// move is dropped unpublished: its work is fired, its receipt forgotten,
-    /// and the call ends as the model was told rather than reporting back
-    /// later on a call it already retried.
-    async fn publish(self, receipt: &mut ToolDoneEvent, moved: MovedCall) {
+    fn publish(self, receipt: &mut ToolDoneEvent, moved: MovedCall) {
         self.output()
-            .apply(receipt, &self.input, Filtered::Receipt)
-            .await;
+            .apply(receipt, &self.input, Filtered::Receipt);
         if receipt.is_error {
             warn!(
                 id = %self.id,
@@ -355,8 +257,7 @@ impl MovedPipeline {
         let mut done = ran(self.id.clone(), Arc::clone(&self.tool), result).done;
         let took = self.started.elapsed();
         self.output()
-            .apply(&mut done, &self.input, Filtered::Final(took))
-            .await;
+            .apply(&mut done, &self.input, Filtered::Final(took));
         landing.land(Some(done));
     }
 }
@@ -409,222 +310,6 @@ fn attach_call_instructions(ctx: &ToolContext, done: &mut ToolDoneEvent) {
     }
 }
 
-/// The hook installed on this registry, bound to one call. `None` when nobody
-/// installed one, or when the name routes nowhere to run.
-///
-/// The call id is handed to each stage instead of held, because `run_inner`
-/// owns it in between.
-struct Hook<'a> {
-    layer: HookLayer,
-    ctx: &'a ToolContext,
-    tool: &'a str,
-}
-
-/// The part of a [`Hook`] that borrows nothing, so a moved call keeps the
-/// binding it was dispatched with, even after its plugin unloads.
-#[derive(Clone)]
-struct HookLayer {
-    installed: InstalledHook,
-    /// Held for `tool_kind`, which borrows from it. Copying the kind out would
-    /// cost an allocation on every call, even the ones no layer reads.
-    native: Option<Arc<dyn Tool>>,
-    origin: CallOrigin,
-    authority: Authority,
-}
-
-impl HookLayer {
-    fn bind<'a>(self, ctx: &'a ToolContext, tool: &'a str) -> Hook<'a> {
-        Hook {
-            layer: self,
-            ctx,
-            tool,
-        }
-    }
-}
-
-impl<'a> Hook<'a> {
-    fn of(ctx: &'a ToolContext, resolved: &Resolved<'a>, origin: CallOrigin) -> Option<Self> {
-        let layer = HookLayer {
-            installed: ctx.registry.hook()?,
-            native: match &resolved.route {
-                Route::Native(entry) => Some(Arc::clone(&entry.tool)),
-                _ => None,
-            },
-            origin,
-            authority: resolved.route.authority()?,
-        };
-        Some(layer.bind(ctx, resolved.name))
-    }
-
-    async fn filter_input(&self, tool_id: &str, input: &Value) -> Verdict {
-        if !self.layer.installed.wraps(self.tool, HookStage::Input) {
-            return Verdict::Unchanged;
-        }
-        let cancelled = Verdict::Denied(ERROR_CANCELLED.to_owned());
-        self.fire(
-            HookStage::Input,
-            self.call(HookStage::Input, tool_id, None),
-            input.clone(),
-            cancelled,
-        )
-        .await
-    }
-
-    /// Rewrites the finished event in place. Text and error flag move together,
-    /// so a hook that cannot reach the text cannot flip the flag either.
-    async fn filter_output(&self, done: &mut ToolDoneEvent, input: &Value, receipt: bool) {
-        if !self.layer.installed.wraps(self.tool, HookStage::Output) {
-            return;
-        }
-        let was_error = done.is_error;
-        // The output has not reached the session or the UI yet, so `make_mut`
-        // takes the allocation instead of cloning it. Publishing the event any
-        // earlier would still be correct, only silently back to deep copies.
-        debug_assert_eq!(
-            Arc::strong_count(&done.output),
-            1,
-            "a tool output hook ran on an already-published output: whoever \
-             published it before this point turned every hook into a deep copy"
-        );
-        let Some(text) = Arc::make_mut(&mut done.output).filterable_text_mut() else {
-            debug!(
-                tool = %self.tool,
-                "output hook skipped: this output renders from fields, not prose"
-            );
-            return;
-        };
-        let value = json!({ OUTPUT_TEXT: &*text, OUTPUT_IS_ERROR: was_error });
-        let call = HookCall {
-            receipt,
-            ..self.call(HookStage::Output, &done.id, Some(input))
-        };
-        let verdict = self
-            .fire(HookStage::Output, call, value, Verdict::Unchanged)
-            .await;
-        let denied = matches!(verdict, Verdict::Denied(_));
-        let (rewritten, is_error) = match verdict {
-            Verdict::Unchanged | Verdict::Ask { .. } => return,
-            // Nothing left to stop, so the reason becomes what the model reads.
-            Verdict::Denied(reason) => (reason, true),
-            Verdict::Replaced(value) => match value.get(OUTPUT_TEXT).and_then(Value::as_str) {
-                Some(replaced) => (
-                    replaced.to_owned(),
-                    value
-                        .get(OUTPUT_IS_ERROR)
-                        .and_then(Value::as_bool)
-                        .unwrap_or(was_error),
-                ),
-                None => {
-                    warn!(
-                        tool = %self.tool,
-                        field = OUTPUT_TEXT,
-                        "output hook replaced the output without a text field, leaving it alone"
-                    );
-                    return;
-                }
-            },
-        };
-        *text = rewritten;
-        done.is_error = is_error;
-        if denied {
-            Arc::make_mut(&mut done.output).drop_images();
-        }
-        debug!(tool = %self.tool, "output hook rewrote the output");
-    }
-
-    /// Cancellation outranks a hook: nobody is left to read the verdict, so
-    /// the wait ends with `on_cancel`. A chain the host never answers ends like
-    /// one the host dropped at its window: the value passes through unchanged.
-    async fn fire(
-        &self,
-        stage: HookStage,
-        call: HookCall<'_>,
-        value: Value,
-        on_cancel: Verdict,
-    ) -> Verdict {
-        let chain = self.layer.installed.run(stage, value, &call);
-        match self.bounded(call.deadline, chain).await {
-            Ok(verdict) => verdict,
-            Err(ChainCut::Cancelled) => on_cancel,
-            Err(ChainCut::Lapsed) => {
-                warn!(
-                    tool = %self.tool,
-                    stage = stage.as_str(),
-                    "hook chain never answered within its window, leaving the value as it was"
-                );
-                Verdict::Unchanged
-            }
-        }
-    }
-
-    async fn bounded<T>(
-        &self,
-        deadline: Instant,
-        chain: impl Future<Output = T>,
-    ) -> Result<T, ChainCut> {
-        let grace = self.layer.installed.answer_grace();
-        bounded(&self.ctx.cancel, deadline, grace, chain).await
-    }
-
-    fn call<'b>(
-        &'b self,
-        stage: HookStage,
-        tool_id: &'b str,
-        input: Option<&'b Value>,
-    ) -> HookCall<'b> {
-        HookCall {
-            tool: self.tool,
-            tool_id,
-            tool_kind: self.layer.native.as_deref().and_then(Tool::tool_kind),
-            input,
-            session_id: self.ctx.session_id.as_ref().map(SessionRef::as_str),
-            origin: self.layer.origin,
-            output_mode: self.ctx.output_mode,
-            authority: self.layer.authority,
-            receipt: false,
-            cancel: &self.ctx.cancel,
-            deadline: self.window(stage),
-        }
-    }
-
-    /// Read when a stage fires, not once per call. The input chain spends from
-    /// the call's budget, as the tool after it does. The output chain gets a
-    /// window of its own: the result is in hand by then, and a tool that ran
-    /// past its deadline would otherwise run out the layers that redact it.
-    fn window(&self, stage: HookStage) -> Instant {
-        let cap = Instant::now() + HOOK_CHAIN_MAX;
-        match stage {
-            HookStage::Input => self.ctx.deadline.at().map_or(cap, |at| at.min(cap)),
-            HookStage::Output => cap,
-        }
-    }
-}
-
-/// The hook, bound to the call whose permission prompt it may answer.
-struct PromptAsk<'a> {
-    hook: &'a Hook<'a>,
-    tool_id: &'a str,
-    input: &'a Value,
-}
-
-impl PromptLayers for PromptAsk<'_> {
-    fn answer<'a>(&'a self, scopes: &'a [String]) -> BoxFuture<'a, Option<LayerAnswer>> {
-        Box::pin(async move {
-            let call = self
-                .hook
-                .call(HookStage::Input, self.tool_id, Some(self.input));
-            let chain = self
-                .hook
-                .layer
-                .installed
-                .prompt(self.input, scopes, &call, self.hook.ctx);
-            self.hook.bounded(call.deadline, chain).await.ok().flatten()
-        })
-    }
-}
-
-/// Where a name goes for one context. Dispatch and telemetry read this one
-/// answer, so a name can never be reported as one thing and run as another.
 enum Route<'a> {
     Local(&'a LocalTool),
     Native(RegisteredTool),
@@ -634,8 +319,6 @@ enum Route<'a> {
 }
 
 impl Route<'_> {
-    /// Registry tools report the plugin behind them, because "native" alone
-    /// tells whoever reads the metric nothing.
     fn source(&self) -> Cow<'static, str> {
         match self {
             Self::Native(entry) => entry.source.as_log_field(),
@@ -643,22 +326,6 @@ impl Route<'_> {
             Self::Mcp(..) => Cow::Borrowed(SOURCE_MCP),
             Self::ToolSearch(_) => Cow::Borrowed(TOOL_SEARCH_TOOL_NAME),
             Self::Unknown => Cow::Borrowed(SOURCE_UNKNOWN),
-        }
-    }
-
-    /// What hooking this call would lend. Every route answers here, so a new
-    /// one cannot reach a hook without naming its price. Only a declared
-    /// capability, or an explicit declaration that the tool reaches nothing,
-    /// narrows it: reading undeclared as free is what would let an
-    /// unprivileged plugin steer `batch` or `code_execution` into any tool it
-    /// likes.
-    fn authority(&self) -> Option<Authority> {
-        match self {
-            Self::Native(entry) => Some(Authority::from(entry.tool.reach())),
-            Self::ToolSearch(_) | Self::Local(_) | Self::Mcp(..) => Some(Authority::Unbounded),
-            // A rewrite cannot make the name exist, so firing here would hand
-            // out a tool's authority without the tool.
-            Self::Unknown => None,
         }
     }
 }
@@ -820,45 +487,23 @@ fn identifier_alias(name: &str) -> Option<String> {
     })
 }
 
-/// Pure router: every arm owns its own start event, permission gate and
-/// telemetry, so adding a source never means editing another one's path.
-///
-/// `ask` is an input layer's reason to show the call to the user. Native and
-/// MCP tools raise it at their own gate, so the prompt names the scopes their
-/// rules would have judged. Local tools and tool search have no gate, so they
-/// get one here.
 async fn run_inner(
     resolved: Resolved<'_>,
     id: String,
     input: &Value,
     ctx: &ToolContext,
     origin: CallOrigin,
-    ask: Option<&str>,
-    hook: Option<&Hook<'_>>,
 ) -> Ran {
     let name = resolved.name;
-    if let (Some(_), Route::Local(_) | Route::ToolSearch(_)) = (ask, &resolved.route)
-        && let Err(e) = gate_on_input(ctx, &ToolKey::native(name), &id, input, ask, None).await
-    {
-        return ToolDoneEvent {
-            tool: Arc::from(name),
-            ..ToolDoneEvent::error(id, e)
-        }
-        .into();
-    }
     match resolved.route {
         Route::Local(local) => run_local_tool(&local.handler, id, name, input, ctx, origin)
             .await
             .into(),
-        Route::Native(entry) => {
-            run_native_tool(entry, id, name, input, ctx, origin, ask, hook).await
-        }
+        Route::Native(entry) => run_native_tool(entry, id, name, input, ctx, origin).await,
         Route::ToolSearch(mcp) => run_tool_search(mcp, id, input, ctx, origin).into(),
-        Route::Mcp(mcp, qualified) => {
-            execute_mcp_tool(ctx, mcp, &id, qualified, input, origin, ask, hook)
-                .await
-                .into()
-        }
+        Route::Mcp(mcp, qualified) => execute_mcp_tool(ctx, mcp, &id, qualified, input, origin)
+            .await
+            .into(),
         Route::Unknown => {
             warn!(tool = %name, "unknown tool");
             let mut text = format!("{UNKNOWN_TOOL_PREFIX}: {name}");
@@ -877,7 +522,6 @@ async fn run_inner(
 }
 
 /// Parse errors skip the start event so the UI never shows a phantom spinner.
-#[allow(clippy::too_many_arguments)]
 async fn run_native_tool(
     entry: RegisteredTool,
     id: String,
@@ -885,8 +529,6 @@ async fn run_native_tool(
     input: &Value,
     ctx: &ToolContext,
     origin: CallOrigin,
-    ask: Option<&str>,
-    hook: Option<&Hook<'_>>,
 ) -> Ran {
     let tool_id: Arc<str> = Arc::from(entry.tool.name());
     let started = Instant::now();
@@ -913,17 +555,7 @@ async fn run_native_tool(
         }
     };
 
-    // The one declaration a file-mutating tool makes, and the only place its
-    // four consequences live: plan-mode block, boundary block, write
-    // serialization, and the stale-read check. Keyed once so all four agree on
-    // what "the same file" means.
     let mutated = invocation.mutable_path().map(FileKey::new);
-
-    if let Some(key) = &mutated
-        && let Some(reason) = mutation_block(ctx, name, key)
-    {
-        return done_error(reason);
-    }
 
     let header_result = invocation.start_header().await;
     let start = ToolStartEvent {
@@ -942,18 +574,6 @@ async fn run_native_tool(
 
     invocation.start(ctx).await;
 
-    if let Err(e) = enforce_permission(invocation.as_ref(), name, input, ctx, &id, ask, hook).await
-    {
-        return done_error(e);
-    }
-
-    // Taken after the permission gate, so a pending approval prompt never
-    // holds a file lock, and around the whole handler, so it may `await`
-    // freely without a sibling call on the same file interleaving its
-    // read-modify-write. Every early return below drops it.
-    //
-    // The stale-read check belongs inside the lock: outside it, two siblings
-    // both pass before either writes.
     let _guard = match &mutated {
         Some(key) => {
             let guard = ctx.file_access.acquire(key).await;
@@ -1094,62 +714,6 @@ fn run_tool_search(
     ToolDoneEvent::new(id, tool_id, view.output(output), is_error)
 }
 
-/// Why a file-mutating tool is stopped before its permission check, if it is.
-fn mutation_block(ctx: &ToolContext, name: &str, key: &FileKey) -> Option<String> {
-    if let Some(chat) = ctx.background_for.chat()
-        && let Some(reason) = AgentSeed::background_write_block(chat)
-    {
-        warn!(
-            tool = %name,
-            %chat,
-            target = %key.as_path().display(),
-            reason = %reason,
-            "blocked background write"
-        );
-        return Some(reason);
-    }
-    let plan = ctx.mode.plan_path();
-    if plan.is_some_and(|plan| FileKey::new(plan) == *key) {
-        return None;
-    }
-    if plan.is_some() {
-        warn!(
-            tool = %name,
-            target = %key.as_path().display(),
-            "blocked write in plan mode"
-        );
-        return Some(crate::tools::PLAN_WRITE_RESTRICTED.into());
-    }
-    ctx.permissions.boundary_block_reason(key.as_path())
-}
-
-/// May `tool` change `path` right now without asking anyone? This is for a
-/// plugin that changes the disk itself, so there is no tool call to prompt
-/// on, and no call to hand an input hook that could rewrite, deny or
-/// escalate it. A rule or YOLO must already allow it.
-pub fn silent_mutation_check(ctx: &ToolContext, tool: &str, path: &str) -> Result<(), String> {
-    if let Some(reason) = mutation_block(ctx, tool, &FileKey::new(Path::new(path))) {
-        return Err(reason);
-    }
-    if ctx
-        .registry
-        .hook()
-        .is_some_and(|hook| hook.wraps(tool, HookStage::Input))
-    {
-        return Err(format!(
-            "a plugin hooks `{tool}`, so it must run as a tool call"
-        ));
-    }
-    match ctx
-        .permissions
-        .check(&ToolKey::native(tool), path, ctx.mode.plan_path())
-    {
-        PermissionCheck::Allowed => Ok(()),
-        PermissionCheck::Denied(reason) => Err(reason),
-        PermissionCheck::NeedsPrompt { .. } => Err(format!("`{tool}` on {path} needs permission")),
-    }
-}
-
 async fn run_local_tool(
     local: &LocalToolFn,
     id: String,
@@ -1174,132 +738,6 @@ async fn run_local_tool(
     ToolDoneEvent::new(id, tool_id, ToolOutput::Plain(output.into()), is_error)
 }
 
-/// Enforce permission for a native tool. MCP tools bypass this — they go
-/// through `execute_mcp_tool` which handles permission checking internally.
-///
-/// Returns an error if `name` contains dots (not a valid native tool name).
-async fn enforce_permission(
-    inv: &dyn ToolInvocation,
-    name: &str,
-    input: &Value,
-    ctx: &ToolContext,
-    id: &str,
-    ask: Option<&str>,
-    hook: Option<&Hook<'_>>,
-) -> Result<(), String> {
-    if name.contains('.') {
-        return Err(format!(
-            "enforce_permission called with dotted name: {name}"
-        ));
-    }
-    match (inv.permission_scopes().await, ask) {
-        (Some(scopes), ask) => {
-            gate(ctx, &ToolKey::native(name), &scopes, id, input, ask, hook).await
-        }
-        (None, Some(_)) => gate_on_input(ctx, &ToolKey::native(name), id, input, ask, hook).await,
-        (None, None) => Ok(()),
-    }
-}
-
-/// Every permission check passes through here, so this is where the clock
-/// stops while the user decides. Someone who answers a minute later should
-/// not find the call already timed out before it even started.
-async fn gate(
-    ctx: &ToolContext,
-    tool: &ToolKey,
-    scopes: &PermissionScopes,
-    id: &str,
-    input: &Value,
-    ask: Option<&str>,
-    hook: Option<&Hook<'_>>,
-) -> Result<(), String> {
-    let layers = hook.map(|hook| PromptAsk {
-        hook,
-        tool_id: id,
-        input,
-    });
-    // The prompt channel belongs to the turn. A moved call has left it, so
-    // nobody there answers for it, and a wait would hold the channel from
-    // every later ask. A move during the wait withdraws the ask.
-    let unmoved = ctx.call.as_deref().filter(|call| call.home().is_none());
-    let moved = ctx.call.is_some() && unmoved.is_none();
-    let user_response_rx = ctx.user_response_rx.as_deref().filter(|_| !moved);
-    let (withdraw, ask_cancel) = ctx.cancel.child();
-    let decision = ctx.permissions.enforce(
-        tool,
-        scopes,
-        ctx.session_id.as_ref(),
-        &ctx.event_tx,
-        user_response_rx,
-        id,
-        &ask_cancel,
-        ctx.mode.plan_path(),
-        ask,
-        layers.as_ref().map(|layers| layers as &dyn PromptLayers),
-    );
-    let withdrawn = async move {
-        if let Some(call) = unmoved {
-            call.moved().await;
-            withdraw.cancel();
-        }
-        pending().await
-    };
-    let allowed_by = ctx
-        .deadline
-        .paused_while(async {
-            tokio::select! {
-                decision = decision => decision,
-                never = withdrawn => never,
-            }
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    if let Some(plugin) = allowed_by {
-        mark_allowed_by(ctx, plugin);
-    }
-    Ok(())
-}
-
-/// The user never saw a prompt for this call, so its row says who let it
-/// through. A call inside `batch` or `code_execution` has no row of its own,
-/// so the mark goes up its caller's live stream, and `maki.agent.call_tool`
-/// puts it on the closest row that can show it.
-pub fn mark_allowed_by(ctx: &ToolContext, plugin: Arc<str>) {
-    if let Some(id) = &ctx.tool_use_id {
-        let _ = ctx.event_tx.send(AgentEvent::AllowedByPlugin {
-            id: id.clone(),
-            plugin: plugin.to_string(),
-        });
-    } else if let Some(sink) = &ctx.live_sink {
-        let _ = sink.send(ToolLive::AllowedBy(plugin));
-    }
-}
-
-/// For a call with no scopes of its own, like an MCP call or an escalated tool
-/// without a gate. The input becomes the scope, so the prompt has something
-/// to show.
-async fn gate_on_input(
-    ctx: &ToolContext,
-    tool: &ToolKey,
-    id: &str,
-    input: &Value,
-    ask: Option<&str>,
-    hook: Option<&Hook<'_>>,
-) -> Result<(), String> {
-    let scope = truncate_bytes(&input.to_string(), MCP_PERM_SCOPE_MAX_BYTES);
-    gate(
-        ctx,
-        tool,
-        &PermissionScopes::single(scope),
-        id,
-        input,
-        ask,
-        hook,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn execute_mcp_tool(
     ctx: &ToolContext,
     mcp: &McpSession,
@@ -1307,8 +745,6 @@ async fn execute_mcp_tool(
     tool: Arc<str>,
     input: &Value,
     origin: CallOrigin,
-    ask: Option<&str>,
-    hook: Option<&Hook<'_>>,
 ) -> ToolDoneEvent {
     let view = RoutedView::mcp(&tool);
     emit_raw_start(ctx, origin, id, &tool, view.summary.clone(), input);
@@ -1321,17 +757,6 @@ async fn execute_mcp_tool(
         )
     };
 
-    let perm_tool = match ToolKey::parse(&tool) {
-        Ok(k) => k,
-        Err(e) => {
-            return done(format!("invalid MCP tool key '{tool}': {e}").into(), true);
-        }
-    };
-    if let Err(e) = gate_on_input(ctx, &perm_tool, id, input, ask, hook).await {
-        return done(e.into(), true);
-    }
-
-    // Only a permitted call loads the tool.
     let loaded_tools = mcp.load_called(&tool, origin, ToolDeferral::for_model(&ctx.model));
     let (reply, is_error) = match mcp.call_tool(&tool, input).await {
         Ok(reply) => (reply, false),
@@ -1533,47 +958,25 @@ fn report(done: &ToolDoneEvent, name: &str, source: &str, input: &Value, took: D
 #[cfg(test)]
 mod tests {
     use std::iter;
-    use std::path::{Path, PathBuf};
-    use std::pin::pin;
-    use std::sync::Arc;
-    use std::sync::Mutex;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
-    use futures::FutureExt;
-    use maki_config::project::{self, TrustMode};
-    use maki_config::{Effect, Permission, PermissionRule, PermissionsConfig, ToolKey};
-    use maki_providers::{
-        ContentBlock, ImageMediaType, ImageSource, Message, Role, StreamResponse,
-    };
-    use maki_storage::id::MakiId;
+    use maki_providers::{ContentBlock, Message, Role, StreamResponse};
+    use serde_json::json;
     use test_case::test_case;
-    use tokio::sync::Mutex as AsyncMutex;
-    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-    use tokio::time::sleep;
+    use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
     use crate::agent::history::History;
-    use crate::call_scope::{MovedTrigger, TaskHome};
     use crate::cancel::CancelToken;
-    use crate::live_session::{BACKGROUND_PLAN_WRITE_DENIED, SessionMailbox};
     use crate::mcp::test_support::stub_session;
     use crate::mcp::{ToolDeferral, tool_names};
-    use crate::permissions::{
-        PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager, TaggedAnswer,
-    };
     use crate::template::Vars;
-    use crate::tools::registry::{ToolRegistry, ToolSource};
-    use crate::tools::schema::JsonPath;
-    use crate::tools::test_support::{
-        GUARDED_TOOL_NAME, GuardedMock, mock_tool, mock_tool_with_schema, stub_ctx, stub_ctx_with,
-        stub_ctx_with_permissions, stub_seed,
-    };
-    use crate::tools::{
-        BackgroundFor, BoxFuture, Deadline, DescriptionContext, ExecFuture, HeaderFuture,
-        HeaderResult, MovedCall, ParseError, PermissionScopes, RequestTools, TOOL_NAME_FIELD, Tool,
-        ToolAudience, ToolExecResult, ToolFilter, ToolHook, ToolReach, local_tool,
-    };
-    use crate::{AgentMode, Envelope, EventSender, InstructionBlock};
+    use crate::tools::registry::{Tool, ToolRegistry, ToolSource};
+    use crate::tools::test_support::{mock_tool, stub_ctx, stub_ctx_with};
+    use crate::tools::{RequestTools, TOOL_NAME_FIELD, ToolAudience, ToolFilter, local_tool};
+    use crate::{Envelope, EventSender, InstructionBlock};
 
     const TEST_ID: &str = "t1";
     const PROBE_WIRE: &str = "srv__probe";
@@ -1583,57 +986,19 @@ mod tests {
     const SHADOWED_NAME: &str = "batch";
     const CLIENT_NAME: &str = "client_probe";
     const TEST_PLUGIN: &str = "test";
-    const HOOK_TOOL_NAME: &str = "hook_probe";
-    const HOOK_FIELD: &str = "command";
+    const TEST_PLUGIN_SOURCE: &str = "lua:test";
     const INSTRUCTED_TOOL: &str = "instructed";
     const PARENT_TOOL: &str = "parent";
     const CHILD_TEXT: &str = "child_done";
     const INSTRUCTION_PATH: &str = "/repo/sub/AGENTS.md";
-    const MOVED_INSTRUCTION_PATH: &str = "/repo/moved/AGENTS.md";
     const INSTRUCTION_CONTENT: &str = "sub rules";
-    const HOOK_PLAIN: &str = "ls";
-    const HOOK_REWRITTEN_FROM: &str = "grep -r x .";
-    const HOOK_REWRITTEN_TO: &str = "rg x";
-    const HOOK_DENIED: &str = "sudo rm -rf /";
-    const HOOK_DENY_REASON: &str = "not on my watch";
-    const HOOK_OUTPUT_TEXT: &str = "trimmed";
-    const HOOK_PERMISSION: Permission = Permission::Run;
-    const HOOK_REACH: ToolReach = ToolReach::Capability {
-        permission: HOOK_PERMISSION,
-        prompted: true,
-    };
-    const HOOK_FIELD_TYPE: &str = "string";
-    const HOOK_DIFF_COMMAND: &str = "apply";
-    const HOOK_DIFF_PATH: &str = "/tmp/diffed.txt";
-    const HOOK_DIFF_SUMMARY: &str = "1 file changed";
-    const HOOK_SHOT_COMMAND: &str = "screenshot";
-    const HOOK_SHOT_PIXELS: &str = "aGVsbG8=";
-    const HOOK_ESCAPED_PATH: &str = "/tmp/not-the-plan.md";
-    const TEST_PLUGIN_SOURCE: &str = "lua:test";
-    const START_PROBE_NAME: &str = "start_probe";
-    /// Allowed by the shared stub permissions; nothing is ever written here.
-    const TEST_ROOT: &str = "/tmp";
-    const PLAN_PATH: &str = "/tmp/plan.md";
-    const INSIDE_ROOT: &str = "/tmp/maki-never-created/a";
-    const OUTSIDE_ROOT: &str = "/etc/maki-never-created/a";
-    const WRITE_TOOL: &str = "write";
-    const HOOK_CALL_DEADLINE: Duration = Duration::from_secs(7);
-    const HOOK_SLOW_COMMAND: &str = "slow";
-    /// Real elapsed time inside the call, so the gap between the two stages'
-    /// windows is a measurement rather than a race.
-    const HOOK_SLOW_RUN: Duration = Duration::from_millis(20);
-    const HOOK_TOOL_KIND: &str = "execute";
-    const HOOK_ASK_REASON: &str = "a human should see this";
-    const SCOPELESS_TOOL_NAME: &str = "scopeless";
     const SEARCH_QUERY_FIELD: &str = "query";
     const SEARCH_QUERY: &str = "probe";
-    const PROMPT_THINK_TIME: Duration = Duration::from_millis(20);
-    const HOOK_ANSWER_GRACE: Duration = Duration::from_millis(20);
-    const MOVED_TOOL_NAME: &str = "moved_probe";
-    const MOVED_RECEIPT: &str = "moved to the background";
-    const MOVED_FINAL: &str = "the secret result";
-    const MOVED_PANIC: &str = "the moved work blew up";
     const PARSE_ERROR: &str = "expected value at line 1 column 12";
+
+    fn search_input() -> Value {
+        json!({ SEARCH_QUERY_FIELD: SEARCH_QUERY })
+    }
 
     fn recent_calls(entries: &[(&str, Value)]) -> RecentCalls {
         let mut rc = RecentCalls::new();
@@ -1673,7 +1038,7 @@ mod tests {
         name: &str,
         f: impl Fn(&Value) -> Result<String, String> + Send + Sync + 'static,
     ) -> ToolContext {
-        let mut ctx = stub_ctx(&AgentMode::Build);
+        let mut ctx = stub_ctx();
         ctx.local_tools = Arc::new(HashMap::from([(
             name.to_owned(),
             local_tool(ToolAudience::all(), move |input, _ctx| {
@@ -1704,7 +1069,7 @@ mod tests {
     }
 
     fn mcp_ctx(mcp: &McpSession) -> ToolContext {
-        with_mcp(stub_ctx(&AgentMode::Build), mcp)
+        with_mcp(stub_ctx(), mcp)
     }
 
     fn registered(tool: Arc<dyn Tool>) -> Arc<ToolRegistry> {
@@ -1732,1169 +1097,6 @@ mod tests {
         Arc::new(registry)
     }
 
-    fn ruled_ctx(mode: &AgentMode, tool: ToolKey, effect: Effect) -> ToolContext {
-        rules_ctx(
-            mode,
-            vec![PermissionRule {
-                tool,
-                scope: None,
-                effect,
-            }],
-        )
-    }
-
-    fn rules_ctx(mode: &AgentMode, rules: Vec<PermissionRule>) -> ToolContext {
-        let config = PermissionsConfig {
-            rules,
-            ..Default::default()
-        };
-        let permissions = Arc::new(PermissionManager::new(
-            config,
-            PathBuf::from(TEST_ROOT),
-            project::resolve_noninteractive(Path::new(TEST_ROOT), TrustMode::Session)
-                .project_config,
-            Arc::default(),
-        ));
-        stub_ctx_with_permissions(mode, permissions)
-    }
-
-    fn denying_ctx(tool: ToolKey) -> ToolContext {
-        ruled_ctx(&AgentMode::Build, tool, Effect::Deny)
-    }
-
-    fn build_ctx() -> ToolContext {
-        stub_ctx(&AgentMode::Build)
-    }
-
-    /// Its permission scope, its write target and its output are all its
-    /// input, which is how a test sees the input each stage of dispatch got.
-    struct HookMock(Option<ToolReach>);
-
-    struct HookMockInvocation(String);
-
-    impl ToolInvocation for HookMockInvocation {
-        fn start_header(&self) -> HeaderFuture {
-            HeaderFuture::Ready(HeaderResult::plain(HOOK_TOOL_NAME.into()))
-        }
-        fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
-            Box::pin(std::future::ready(Some(PermissionScopes::single(
-                self.0.clone(),
-            ))))
-        }
-        fn mutable_path(&self) -> Option<&Path> {
-            Some(Path::new(&self.0))
-        }
-        fn execute<'a>(self: Box<Self>, _ctx: &'a ToolContext) -> ExecFuture<'a> {
-            Box::pin(async move {
-                if self.0 == HOOK_SLOW_COMMAND {
-                    sleep(HOOK_SLOW_RUN).await;
-                }
-                Ok(output_of(&self.0)).into()
-            })
-        }
-    }
-
-    fn ran(command: &str) -> String {
-        format!("ran {command}")
-    }
-
-    /// One command answers with a shape the UI renders from fields, the one
-    /// kind of output a hook may not touch.
-    fn output_of(command: &str) -> ToolOutput {
-        if command == HOOK_DIFF_COMMAND {
-            return ToolOutput::Diff {
-                path: HOOK_DIFF_PATH.to_owned(),
-                before: String::new(),
-                after: String::new(),
-                summary: HOOK_DIFF_SUMMARY.to_owned(),
-            };
-        }
-        if command == HOOK_SHOT_COMMAND {
-            return ToolOutput::Plain(TextOutput {
-                images: vec![ImageSource::new(
-                    ImageMediaType::Png,
-                    HOOK_SHOT_PIXELS.into(),
-                )],
-                ..ran(command).into()
-            });
-        }
-        ToolOutput::Plain(ran(command).into())
-    }
-
-    /// Shared by the mock and the assertion, so the test cannot pass against
-    /// some other error.
-    fn missing_command() -> ParseError {
-        ParseError::missing(&JsonPath::default(), HOOK_FIELD_TYPE, &[])
-    }
-
-    impl Tool for HookMock {
-        fn name(&self) -> &str {
-            HOOK_TOOL_NAME
-        }
-        fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
-            "hook mock".into()
-        }
-        fn schema(&self) -> Value {
-            serde_json::json!({"type": "object", "properties": {"command": {"type": "string"}}})
-        }
-        fn reach(&self) -> Option<ToolReach> {
-            self.0
-        }
-        fn tool_kind(&self) -> Option<&str> {
-            Some(HOOK_TOOL_KIND)
-        }
-        fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-            match input[HOOK_FIELD].as_str() {
-                Some(command) => Ok(Box::new(HookMockInvocation(command.to_owned()))),
-                None => Err(missing_command()),
-            }
-        }
-    }
-
-    /// One firing as the hook saw it.
-    #[derive(Clone, Debug)]
-    struct Seen {
-        stage: HookStage,
-        authority: Authority,
-        tool: String,
-        tool_id: String,
-        tool_kind: Option<String>,
-        input: Option<Value>,
-        session_id: Option<String>,
-        origin: CallOrigin,
-        value: Value,
-        receipt: bool,
-        cancelled: bool,
-        deadline: Instant,
-    }
-
-    #[derive(Clone, Copy)]
-    enum Reply {
-        Answers(fn(HookStage, &Value) -> Verdict),
-        /// Resolves on a later poll, the way a reply from the Lua thread does.
-        Late(fn(HookStage, &Value) -> Verdict),
-        /// Never resolves, so only cancellation or the window ends the wait.
-        Pending,
-    }
-
-    /// Stands in for the Lua slot chain: records every firing and answers with
-    /// whatever the test scripted.
-    #[derive(Clone)]
-    struct RecordingHook {
-        seen: Arc<Mutex<Vec<Seen>>>,
-        wrapped: &'static [HookStage],
-        reply: Reply,
-    }
-
-    impl Default for RecordingHook {
-        fn default() -> Self {
-            Self {
-                seen: Arc::default(),
-                wrapped: &HookStage::ALL,
-                reply: Reply::Answers(steer_the_call),
-            }
-        }
-    }
-
-    /// Rewrites, denies or defers on the way in, the way a plugin steering the
-    /// model off one command onto another would.
-    fn steer_the_call(stage: HookStage, value: &Value) -> Verdict {
-        match stage {
-            HookStage::Input => match value[HOOK_FIELD].as_str() {
-                Some(HOOK_DENIED) => Verdict::Denied(HOOK_DENY_REASON.into()),
-                Some(HOOK_REWRITTEN_FROM) => Verdict::Replaced(call_input(HOOK_REWRITTEN_TO)),
-                _ => Verdict::Unchanged,
-            },
-            HookStage::Output => Verdict::Unchanged,
-        }
-    }
-
-    impl RecordingHook {
-        fn wrapping(wrapped: &'static [HookStage]) -> Self {
-            Self {
-                wrapped,
-                ..Self::default()
-            }
-        }
-
-        fn answering(answer: fn(HookStage, &Value) -> Verdict) -> Self {
-            Self {
-                reply: Reply::Answers(answer),
-                ..Self::default()
-            }
-        }
-
-        fn never_answering(wrapped: &'static [HookStage]) -> Self {
-            Self {
-                wrapped,
-                reply: Reply::Pending,
-                ..Self::default()
-            }
-        }
-
-        fn seen(&self) -> Vec<Seen> {
-            self.seen.lock().unwrap().clone()
-        }
-
-        fn stages(&self) -> Vec<(HookStage, Authority)> {
-            self.seen().iter().map(|s| (s.stage, s.authority)).collect()
-        }
-
-        fn at(&self, stage: HookStage) -> Option<Seen> {
-            self.seen().into_iter().find(|s| s.stage == stage)
-        }
-    }
-
-    impl ToolHook for RecordingHook {
-        fn wraps(&self, _tool: &str, stage: HookStage) -> bool {
-            self.wrapped.contains(&stage)
-        }
-
-        /// Short only for a chain that never answers, which a test waits out.
-        /// A late answer gets a grace it never reaches, so a slow machine
-        /// cannot turn it into a lapse.
-        fn answer_grace(&self) -> Duration {
-            match self.reply {
-                Reply::Pending => HOOK_ANSWER_GRACE,
-                Reply::Answers(_) | Reply::Late(_) => HOOK_CHAIN_MAX,
-            }
-        }
-
-        fn run<'a>(
-            &'a self,
-            stage: HookStage,
-            value: Value,
-            call: &'a HookCall<'a>,
-        ) -> BoxFuture<'a, Verdict> {
-            self.seen.lock().unwrap().push(Seen {
-                stage,
-                authority: call.authority,
-                tool: call.tool.to_owned(),
-                tool_id: call.tool_id.to_owned(),
-                tool_kind: call.tool_kind.map(str::to_owned),
-                input: call.input.cloned(),
-                session_id: call.session_id.map(str::to_owned),
-                origin: call.origin,
-                value: value.clone(),
-                receipt: call.receipt,
-                cancelled: call.cancel.is_cancelled(),
-                deadline: call.deadline,
-            });
-            match self.reply {
-                Reply::Answers(answer) => Box::pin(std::future::ready(answer(stage, &value))),
-                Reply::Late(answer) => Box::pin(async move {
-                    tokio::task::yield_now().await;
-                    answer(stage, &value)
-                }),
-                Reply::Pending => Box::pin(std::future::pending()),
-            }
-        }
-
-        fn prompt<'a>(
-            &'a self,
-            _input: &'a Value,
-            _scopes: &'a [String],
-            _call: &'a HookCall<'a>,
-            _ctx: &'a ToolContext,
-        ) -> BoxFuture<'a, Option<LayerAnswer>> {
-            Box::pin(std::future::ready(None))
-        }
-    }
-
-    fn hooked_ctx(ctx: ToolContext) -> (ToolContext, RecordingHook) {
-        hooked_with(ctx, None, RecordingHook::default())
-    }
-
-    fn plain_hooked_ctx(hook: RecordingHook) -> (ToolContext, RecordingHook) {
-        hooked_with(build_ctx(), None, hook)
-    }
-
-    fn hooked_with(
-        mut ctx: ToolContext,
-        reach: Option<ToolReach>,
-        hook: RecordingHook,
-    ) -> (ToolContext, RecordingHook) {
-        ctx.registry = registered(Arc::new(HookMock(reach)));
-        ctx.registry.set_hook(hook.clone());
-        (ctx, hook)
-    }
-
-    fn cancelled_token() -> CancelToken {
-        let (trigger, token) = CancelToken::new();
-        trigger.cancel();
-        token
-    }
-
-    fn call_input(command: &str) -> Value {
-        serde_json::json!({ HOOK_FIELD: command })
-    }
-
-    fn both_stages(authority: Authority) -> Vec<(HookStage, Authority)> {
-        HookStage::ALL.map(|stage| (stage, authority)).into()
-    }
-
-    /// The rewritten call is the one that runs and the one the rules judge.
-    /// Were it the other way round, an `allow bash: git status` rule would be a
-    /// way to run anything.
-    #[test_case(build_ctx                                       , false ; "reaches_execute")]
-    #[test_case(|| denying_ctx(ToolKey::native(HOOK_TOOL_NAME))  , true  ; "reaches_the_permission_prompt")]
-    #[tokio::test]
-    async fn an_input_rewrite_is_the_call_that_runs(build: fn() -> ToolContext, is_error: bool) {
-        let (ctx, _hook) = hooked_ctx(build());
-        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_REWRITTEN_FROM)).await;
-
-        let text = done.output.as_text();
-        assert_eq!(done.is_error, is_error, "{text}");
-        assert!(
-            text.contains(HOOK_REWRITTEN_TO) && !text.contains(HOOK_REWRITTEN_FROM),
-            "everything downstream names the rewritten command: {text}"
-        );
-    }
-
-    #[tokio::test]
-    async fn input_hook_denial_never_runs_the_tool() {
-        let (ctx, hook) = hooked_ctx(stub_ctx(&AgentMode::Build));
-        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_DENIED)).await;
-
-        assert!(done.is_error);
-        assert_eq!(done.output.as_text(), HOOK_DENY_REASON);
-        assert_eq!(
-            hook.stages(),
-            vec![(HookStage::Input, Authority::Unbounded)],
-            "a stopped call has no output to hook"
-        );
-    }
-
-    /// Everything the model reads passes the output stage, so a hook that
-    /// redacts or trims cannot be walked around by failing the call.
-    #[tokio::test]
-    async fn a_refused_call_still_reaches_the_output_stage() {
-        let (ctx, hook) = hooked_ctx(denying_ctx(ToolKey::native(HOOK_TOOL_NAME)));
-        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
-
-        assert!(done.is_error);
-        assert!(done.output.as_text().contains(PERMISSION_DENIED_PREFIX));
-        assert_eq!(hook.stages(), both_stages(Authority::Unbounded));
-
-        let firing = hook.at(HookStage::Output).expect("the output stage fired");
-        assert_eq!(firing.value[OUTPUT_IS_ERROR], Value::Bool(true));
-        let text = firing.value[OUTPUT_TEXT].as_str().unwrap_or_default();
-        assert!(text.contains(PERMISSION_DENIED_PREFIX), "got: {text}");
-    }
-
-    /// A name that routes nowhere lends no authority, so nothing fires.
-    #[tokio::test]
-    async fn unknown_names_are_not_hooked() {
-        let (ctx, hook) = hooked_ctx(stub_ctx(&AgentMode::Build));
-        let done = dispatch(&ctx, "nope", &call_input(HOOK_DENIED)).await;
-
-        assert!(done.is_error);
-        assert!(done.output.as_text().contains(UNKNOWN_TOOL_PREFIX));
-        assert!(hook.stages().is_empty());
-    }
-
-    fn mcp_route_ctx() -> ToolContext {
-        mcp_ctx(&stub_mcp(&[PROBE_QUALIFIED]))
-    }
-
-    fn host_route_ctx() -> ToolContext {
-        local_ctx(CLIENT_NAME, |_| Ok(String::new()))
-    }
-
-    /// Hooking in dispatch is what reaches a route maki did not write the code
-    /// behind, and each one has to answer for what that lends. Only a declared
-    /// capability, or a declaration that the tool reaches nothing, narrows the
-    /// price. Everything else prices at the maximum.
-    /// The name stays the one the model called, not whatever dispatch routes
-    /// it to.
-    #[test_case(build_ctx,      HOOK_TOOL_NAME,        Some(HOOK_REACH),       Authority::Capability(HOOK_PERMISSION) ; "a_checked_tool_lends_its_capability")]
-    #[test_case(build_ctx,      HOOK_TOOL_NAME,        Some(ToolReach::Inert), Authority::Inert                       ; "an_inert_tool_lends_nothing")]
-    #[test_case(build_ctx,      HOOK_TOOL_NAME,        None,                   Authority::Unbounded                   ; "a_tool_declaring_nothing_declares_no_limit")]
-    #[test_case(mcp_route_ctx,  TOOL_SEARCH_TOOL_NAME, None,                   Authority::Unbounded                   ; "search_declares_nothing_either")]
-    #[test_case(mcp_route_ctx,  PROBE_WIRE,            None,                   Authority::Unbounded                   ; "an_mcp_tool_is_code_maki_does_not_own")]
-    #[test_case(host_route_ctx, CLIENT_NAME,           None,                   Authority::Unbounded                   ; "a_host_tool_is_code_maki_does_not_own")]
-    #[tokio::test]
-    async fn a_route_lends_the_authority_it_declares(
-        build: fn() -> ToolContext,
-        name: &str,
-        reach: Option<ToolReach>,
-        expected: Authority,
-    ) {
-        let (ctx, hook) = hooked_with(build(), reach, RecordingHook::default());
-        dispatch(&ctx, name, &call_input(HOOK_PLAIN)).await;
-
-        let firing = hook.at(HookStage::Input).expect("the input stage fired");
-        assert_eq!(firing.authority, expected);
-        assert_eq!(firing.tool, name, "hooked under the name the model called");
-    }
-
-    /// `wraps` is why an unwrapped slot costs nothing: a stage the hook
-    /// declines never reaches `run` at all.
-    #[test_case(&[HookStage::Input]  ; "input_only")]
-    #[test_case(&[HookStage::Output] ; "output_only")]
-    #[tokio::test]
-    async fn a_stage_the_hook_declines_never_fires(wrapped: &'static [HookStage]) {
-        let (ctx, hook) = plain_hooked_ctx(RecordingHook::wrapping(wrapped));
-        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
-
-        assert!(!done.is_error);
-        assert_eq!(done.output.as_text(), ran(HOOK_PLAIN));
-        let fired: Vec<HookStage> = hook.seen().iter().map(|s| s.stage).collect();
-        assert_eq!(fired, wrapped);
-    }
-
-    /// Nobody is left reading the answer, so waiting on a verdict that never
-    /// comes would only keep the call alive. Each stage keeps what it has: no
-    /// input was judged, and an output already produced stands.
-    #[test_case(&[HookStage::Input],  true,  ERROR_CANCELLED.to_owned() ; "input")]
-    #[test_case(&[HookStage::Output], false, ran(HOOK_PLAIN)            ; "output")]
-    #[tokio::test]
-    async fn a_cancelled_call_does_not_wait_for_a_verdict(
-        wrapped: &'static [HookStage],
-        is_error: bool,
-        expected: String,
-    ) {
-        let mut ctx = build_ctx();
-        ctx.cancel = cancelled_token();
-        let (ctx, _hook) = hooked_with(ctx, None, RecordingHook::never_answering(wrapped));
-
-        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
-
-        assert_eq!(done.is_error, is_error);
-        assert_eq!(done.output.as_text(), expected);
-    }
-
-    /// A host that never answers (one mid-reload) cannot hold the call. The
-    /// chain gives up a short grace after its window and lets the value
-    /// through unchanged, just like a chain the host dropped there.
-    #[tokio::test]
-    async fn a_chain_that_never_answers_ends_at_its_window() {
-        let mut ctx = build_ctx();
-        ctx.deadline = Deadline::after(Duration::ZERO);
-        let never = RecordingHook::never_answering(&[HookStage::Input]);
-        let (ctx, _hook) = hooked_with(ctx, None, never);
-
-        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
-
-        assert!(!done.is_error, "{}", done.output.as_text());
-        assert_eq!(done.output.as_text(), ran(HOOK_PLAIN));
-    }
-
-    /// The host polls a chain before it checks the deadline, so a verdict can
-    /// cross back after the call's deadline. It is still the verdict: a deny
-    /// layer skipped there would let the call run, a redaction layer skipped
-    /// there would hand back the raw text.
-    #[test_case(HOOK_DENIED, steer_the_call,     HOOK_DENY_REASON ; "input_deny")]
-    #[test_case(HOOK_PLAIN,  replace_the_output, HOOK_OUTPUT_TEXT ; "output_redaction")]
-    #[tokio::test]
-    async fn a_late_answer_past_the_calls_deadline_is_heard(
-        command: &str,
-        answer: fn(HookStage, &Value) -> Verdict,
-        expected: &str,
-    ) {
-        let mut ctx = build_ctx();
-        ctx.deadline = Deadline::after(Duration::ZERO);
-        let late = RecordingHook {
-            reply: Reply::Late(answer),
-            ..RecordingHook::default()
-        };
-        let (ctx, _hook) = hooked_with(ctx, None, late);
-
-        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(command)).await;
-
-        assert!(done.is_error);
-        assert_eq!(done.output.as_text(), expected);
-    }
-
-    /// A tool that overran its deadline does not take its output layers'
-    /// window with it, or the layers that redact it would be skipped.
-    #[tokio::test]
-    async fn an_output_chain_gets_a_window_past_the_calls_deadline() {
-        let mut ctx = build_ctx();
-        ctx.deadline = Deadline::after(Duration::ZERO);
-        let at = ctx.deadline.at();
-        let (ctx, hook) = hooked_ctx(ctx);
-        let before = Instant::now();
-
-        dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
-
-        let input = hook.at(HookStage::Input).expect("the input stage fired");
-        let output = hook.at(HookStage::Output).expect("the output stage fired");
-        assert_eq!(Some(input.deadline), at);
-        assert!(output.deadline >= before + HOOK_CHAIN_MAX);
-    }
-
-    /// A chain runs off this thread, so it only dies with the call it filters
-    /// when it is handed that call's own token and an instant to be killed at.
-    #[tokio::test]
-    async fn a_firing_carries_the_calls_cancellation_and_deadline() {
-        let mut ctx = build_ctx();
-        ctx.deadline = Deadline::after(HOOK_CALL_DEADLINE);
-        let at = ctx.deadline.at();
-        ctx.cancel = cancelled_token();
-        let (ctx, hook) = hooked_ctx(ctx);
-
-        dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
-
-        let firing = hook.at(HookStage::Input).expect("the input stage fired");
-        assert!(firing.cancelled, "the call's own token, not a fresh one");
-        assert_eq!(
-            Some(firing.deadline),
-            at,
-            "and no later than the call itself"
-        );
-    }
-
-    /// A call with no deadline of its own still bounds each chain, or a layer
-    /// that hangs hangs the call with it. Bounded from where the stage starts,
-    /// too: the input chain and the tool spend from the same budget, and an
-    /// output chain handed the entry-time answer would get whatever they left,
-    /// which for a slow tool is nothing.
-    #[tokio::test]
-    async fn a_call_without_a_deadline_bounds_each_stage_from_where_it_starts() {
-        let (ctx, hook) = hooked_ctx(build_ctx());
-        let before = Instant::now();
-
-        dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_SLOW_COMMAND)).await;
-
-        let input = hook.at(HookStage::Input).expect("the input stage fired");
-        let output = hook.at(HookStage::Output).expect("the output stage fired");
-        assert!(
-            input.deadline >= before && input.deadline <= Instant::now() + HOOK_CHAIN_MAX,
-            "a deadline already past kills every chain"
-        );
-        assert!(
-            output.deadline - input.deadline >= HOOK_SLOW_RUN,
-            "the output chain inherited a window the call had already spent"
-        );
-    }
-
-    fn replace_the_output(stage: HookStage, _value: &Value) -> Verdict {
-        match stage {
-            HookStage::Input => Verdict::Unchanged,
-            HookStage::Output => Verdict::Replaced(
-                serde_json::json!({OUTPUT_TEXT: HOOK_OUTPUT_TEXT, OUTPUT_IS_ERROR: true}),
-            ),
-        }
-    }
-
-    fn replace_the_output_without_text(stage: HookStage, _value: &Value) -> Verdict {
-        match stage {
-            HookStage::Input => Verdict::Unchanged,
-            HookStage::Output => Verdict::Replaced(serde_json::json!({OUTPUT_IS_ERROR: true})),
-        }
-    }
-
-    fn deny_the_output(stage: HookStage, _value: &Value) -> Verdict {
-        match stage {
-            HookStage::Input => Verdict::Unchanged,
-            HookStage::Output => Verdict::Denied(HOOK_DENY_REASON.into()),
-        }
-    }
-
-    /// Text and error flag move together, and a hook that has run out of call
-    /// to stop has only the text left to say so with.
-    #[test_case(replace_the_output,              true,  HOOK_OUTPUT_TEXT.to_owned() ; "a_replacement_moves_text_and_flag")]
-    #[test_case(replace_the_output_without_text, false, ran(HOOK_PLAIN)             ; "a_replacement_without_text_changes_neither")]
-    #[test_case(deny_the_output,                 true,  HOOK_DENY_REASON.to_owned() ; "a_denial_becomes_the_result")]
-    #[tokio::test]
-    async fn the_output_stage_decides_what_the_model_reads(
-        answer: fn(HookStage, &Value) -> Verdict,
-        is_error: bool,
-        expected: String,
-    ) {
-        let (ctx, _hook) = plain_hooked_ctx(RecordingHook::answering(answer));
-        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
-
-        assert_eq!(done.is_error, is_error);
-        assert_eq!(done.output.as_text(), expected);
-    }
-
-    #[test_case(replace_the_output, 1 ; "a_replacement_keeps_them")]
-    #[test_case(deny_the_output,    0 ; "a_denial_drops_them")]
-    #[tokio::test]
-    async fn the_output_stage_runs_on_text_beside_images(
-        answer: fn(HookStage, &Value) -> Verdict,
-        images: usize,
-    ) {
-        let (ctx, hook) = plain_hooked_ctx(RecordingHook::answering(answer));
-        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_SHOT_COMMAND)).await;
-
-        assert!(hook.at(HookStage::Output).is_some());
-        assert_eq!(done.output.images().len(), images);
-    }
-
-    /// An output the UI renders from fields carries no prose to lend, and
-    /// editing it would desync the fields from the text.
-    #[tokio::test]
-    async fn a_rendered_output_skips_the_output_stage() {
-        let (ctx, hook) = plain_hooked_ctx(RecordingHook::answering(deny_the_output));
-        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_DIFF_COMMAND)).await;
-
-        assert!(!done.is_error);
-        assert_eq!(done.output.as_text(), HOOK_DIFF_SUMMARY);
-        assert_eq!(
-            hook.stages(),
-            vec![(HookStage::Input, Authority::Unbounded)]
-        );
-    }
-
-    fn instruction(path: &str) -> InstructionBlock {
-        InstructionBlock {
-            path: path.into(),
-            content: INSTRUCTION_CONTENT.into(),
-        }
-    }
-
-    fn instruction_paths(done: &ToolDoneEvent) -> Vec<String> {
-        done.output
-            .instructions()
-            .into_iter()
-            .flatten()
-            .map(|block| block.path.clone())
-            .collect()
-    }
-
-    /// How a [`MovedMock`]'s work ends.
-    #[derive(Clone, Copy)]
-    enum MovedEnding {
-        Replies,
-        Silent,
-        Panics,
-    }
-
-    /// Finds [`INSTRUCTION_PATH`] and answers with a receipt. Its tail finds
-    /// [`MOVED_INSTRUCTION_PATH`], stops the call the way a user's stop does,
-    /// and ends as `ending` says. It lands where the test reads it.
-    #[derive(Clone)]
-    struct MovedMock {
-        landed: UnboundedSender<Option<ToolDoneEvent>>,
-        ending: MovedEnding,
-    }
-
-    struct MovedMockInvocation(MovedMock);
-
-    impl ToolInvocation for MovedMockInvocation {
-        fn start_header(&self) -> HeaderFuture {
-            HeaderFuture::Ready(HeaderResult::plain(MOVED_TOOL_NAME.into()))
-        }
-        fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
-            let MovedMock { landed, ending } = self.0;
-            let (instructions, call) = (ctx.call_instructions.clone(), ctx.call.clone());
-            instructions.record(vec![instruction(INSTRUCTION_PATH)]);
-            let result: BoxFuture<'static, Option<ToolExecResult>> = Box::pin(async move {
-                instructions.record(vec![instruction(MOVED_INSTRUCTION_PATH)]);
-                call.expect("a model call has a scope").end();
-                match ending {
-                    MovedEnding::Replies => Some(Ok(ToolOutput::Plain(MOVED_FINAL.into())).into()),
-                    MovedEnding::Silent => None,
-                    MovedEnding::Panics => panic!("{MOVED_PANIC}"),
-                }
-            });
-            Box::pin(async move {
-                ToolExecResult {
-                    moved: Some(MovedCall {
-                        result,
-                        land: Box::new(move |done| {
-                            let _ = landed.send(done);
-                        }),
-                    }),
-                    ..Ok(ToolOutput::Plain(MOVED_RECEIPT.into())).into()
-                }
-            })
-        }
-    }
-
-    impl Tool for MovedMock {
-        fn name(&self) -> &str {
-            MOVED_TOOL_NAME
-        }
-        fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
-            "moved mock".into()
-        }
-        fn schema(&self) -> Value {
-            json!({ "type": "object" })
-        }
-        fn parse(&self, _input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-            Ok(Box::new(MovedMockInvocation(self.clone())))
-        }
-    }
-
-    /// Dispatches a [`MovedMock`] as a model call under a hook answering
-    /// with `answer`, and returns its receipt, where it lands, the call's
-    /// scope and the hook.
-    async fn dispatch_moved(
-        ending: MovedEnding,
-        answer: fn(HookStage, &Value) -> Verdict,
-    ) -> (
-        ToolDoneEvent,
-        UnboundedReceiver<Option<ToolDoneEvent>>,
-        Arc<CallScope>,
-        RecordingHook,
-    ) {
-        let (landed, landed_rx) = unbounded_channel();
-        let scope = Arc::new(CallScope::new(TEST_ID.to_owned(), &CancelToken::none()));
-        let mut ctx = build_ctx();
-        ctx.cancel = scope.cancel().clone();
-        ctx.call = Some(Arc::clone(&scope));
-        ctx.registry = registered(Arc::new(MovedMock { landed, ending }));
-        let hook = RecordingHook::answering(answer);
-        ctx.registry.set_hook(hook.clone());
-
-        let receipt = dispatch(&ctx, MOVED_TOOL_NAME, &json!({})).await;
-        (receipt, landed_rx, scope, hook)
-    }
-
-    fn redact_the_output(stage: HookStage, _value: &Value) -> Verdict {
-        match stage {
-            HookStage::Input => Verdict::Unchanged,
-            HookStage::Output => Verdict::Replaced(
-                serde_json::json!({OUTPUT_TEXT: HOOK_OUTPUT_TEXT, OUTPUT_IS_ERROR: false}),
-            ),
-        }
-    }
-
-    fn output_firings(hook: &RecordingHook) -> Vec<Seen> {
-        hook.seen()
-            .into_iter()
-            .filter(|seen| seen.stage == HookStage::Output)
-            .collect()
-    }
-
-    /// The receipt can carry the call's own output, so a redacting layer
-    /// sees it as well as the final result, and can tell the two apart. A
-    /// stop that came first does not cut the final's layer short, and each
-    /// output carries the instructions found before it.
-    #[tokio::test]
-    async fn a_moved_calls_receipt_and_final_result_both_take_the_output_pipeline() {
-        let (receipt, mut landed, scope, hook) =
-            dispatch_moved(MovedEnding::Replies, redact_the_output).await;
-        let landed = landed
-            .recv()
-            .await
-            .expect("the tail landed")
-            .expect("the call replied");
-
-        assert!(receipt.backgrounded);
-        assert!(!landed.backgrounded);
-        assert!(scope.cancel().is_cancelled());
-        for done in [&receipt, &landed] {
-            assert!(!done.is_error);
-            let text = done.output.as_text();
-            assert!(text.starts_with(HOOK_OUTPUT_TEXT), "{text}");
-        }
-        assert_eq!(instruction_paths(&receipt), [INSTRUCTION_PATH]);
-        assert_eq!(instruction_paths(&landed), [MOVED_INSTRUCTION_PATH]);
-        let outputs = output_firings(&hook);
-        let filtered: Vec<_> = outputs
-            .iter()
-            .map(|seen| (seen.value[OUTPUT_TEXT].clone(), seen.receipt))
-            .collect();
-        assert_eq!(
-            filtered,
-            [(json!(MOVED_RECEIPT), true), (json!(MOVED_FINAL), false)]
-        );
-        assert!(outputs.iter().all(|seen| !seen.cancelled));
-    }
-
-    /// Once the model read the receipt it is owed an end, even when the work
-    /// gave no reply or the pipeline died on the way to landing it.
-    #[test_case(MovedEnding::Silent ; "the_work_ends_without_a_reply")]
-    #[test_case(MovedEnding::Panics ; "the_pipeline_dies")]
-    #[tokio::test]
-    async fn a_published_move_always_lands(ending: MovedEnding) {
-        let (receipt, mut landed, _scope, hook) = dispatch_moved(ending, redact_the_output).await;
-
-        assert!(receipt.backgrounded);
-        assert!(landed.recv().await.expect("the tail landed").is_none());
-        assert_eq!(hook.stages(), both_stages(Authority::Unbounded));
-    }
-
-    /// A receipt the model reads as an error tells it the call failed, so
-    /// the move is never published: nothing reports back later on a call the
-    /// model has likely retried.
-    #[test_case(deny_the_output    ; "a_denied_receipt")]
-    #[test_case(replace_the_output ; "a_receipt_rewritten_as_a_failure")]
-    #[tokio::test]
-    async fn a_receipt_failed_by_a_layer_unpublishes_the_move(
-        answer: fn(HookStage, &Value) -> Verdict,
-    ) {
-        let (receipt, mut landed, _scope, hook) =
-            dispatch_moved(MovedEnding::Replies, answer).await;
-
-        assert!(receipt.is_error);
-        assert!(!receipt.backgrounded);
-        assert!(
-            landed.recv().await.is_none(),
-            "dropped unlanded, which abandons the move"
-        );
-        let receipts: Vec<_> = output_firings(&hook)
-            .iter()
-            .map(|seen| seen.receipt)
-            .collect();
-        assert_eq!(receipts, [true], "the final result never ran");
-    }
-
-    fn drop_the_field(stage: HookStage, _value: &Value) -> Verdict {
-        match stage {
-            HookStage::Input => Verdict::Replaced(serde_json::json!({})),
-            HookStage::Output => Verdict::Unchanged,
-        }
-    }
-
-    /// The rewrite lands before the schema check, so a shape the tool cannot
-    /// parse is an ordinary parse error rather than something dispatch has to
-    /// survive.
-    #[tokio::test]
-    async fn a_rewrite_the_tool_cannot_parse_is_a_parse_error() {
-        let (ctx, _hook) = plain_hooked_ctx(RecordingHook::answering(drop_the_field));
-        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
-
-        assert!(done.is_error);
-        assert_eq!(done.output.as_text(), missing_command().to_string());
-    }
-
-    fn rewrite_the_target(stage: HookStage, _value: &Value) -> Verdict {
-        match stage {
-            HookStage::Input => Verdict::Replaced(call_input(HOOK_ESCAPED_PATH)),
-            HookStage::Output => Verdict::Unchanged,
-        }
-    }
-
-    /// The write gate reads its target off the rewritten input, so a hook
-    /// cannot point a plan-mode write anywhere but the plan file. The
-    /// untouched call is the control, otherwise the gate could be refusing for
-    /// some unrelated reason.
-    #[test_case(RecordingHook::answering(rewrite_the_target), crate::tools::PLAN_WRITE_RESTRICTED.to_owned() ; "rewritten_away_from_the_plan_file")]
-    #[test_case(RecordingHook::default(),                     ran(PLAN_PATH)                                 ; "left_on_the_plan_file")]
-    #[tokio::test]
-    async fn a_rewritten_write_target_is_still_plan_gated(hook: RecordingHook, expected: String) {
-        let plan = AgentMode::Plan(PathBuf::from(PLAN_PATH));
-        let (ctx, _hook) = hooked_with(stub_ctx(&plan), None, hook);
-        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(PLAN_PATH)).await;
-
-        assert_eq!(done.output.as_text(), expected);
-    }
-
-    fn planning() -> AgentMode {
-        AgentMode::Plan(PathBuf::from(PLAN_PATH))
-    }
-
-    /// Background work runs in build mode, so this gate is the only place the
-    /// chat's plan mode reaches it. Even the plan file gets no pass, because
-    /// nobody asked a monitor to write the user's plan. A write from inside
-    /// batch or code_execution must not slip past it either.
-    #[test_case(planning(),       PLAN_PATH,         CallOrigin::Model,  BACKGROUND_PLAN_WRITE_DENIED.to_owned() ; "plan_file_while_the_chat_plans")]
-    #[test_case(planning(),       HOOK_ESCAPED_PATH, CallOrigin::Nested, BACKGROUND_PLAN_WRITE_DENIED.to_owned() ; "nested_write_while_the_chat_plans")]
-    #[test_case(AgentMode::Build, PLAN_PATH,         CallOrigin::Model,  ran(PLAN_PATH)                          ; "building_chat_follows_the_rules")]
-    #[tokio::test]
-    async fn background_write_follows_the_chat_mode(
-        chat_mode: AgentMode,
-        target: &str,
-        origin: CallOrigin,
-        expected: String,
-    ) {
-        let chat = MakiId::generate();
-        let mailbox = SessionMailbox::register(chat);
-        let seed = mailbox.publish_seed(stub_seed(chat));
-        seed.set_chat_settings(Default::default(), &chat_mode);
-        let mut ctx = build_ctx();
-        ctx.registry = registered(Arc::new(HookMock(None)));
-        ctx.background_for = BackgroundFor::Chat(chat);
-
-        let done = run(
-            TEST_ID.into(),
-            HOOK_TOOL_NAME,
-            &call_input(target),
-            &ctx,
-            origin,
-        )
-        .await;
-
-        assert_eq!(done.output.as_text(), expected);
-    }
-
-    /// A plugin keys its state on these, so a stage firing under another
-    /// call's identity would write onto that other call.
-    #[tokio::test]
-    async fn both_stages_carry_the_call_id_the_session_and_the_origin() {
-        let session = SessionRef::generate();
-        let mut ctx = build_ctx();
-        ctx.session_id = Some(session.clone());
-        let (ctx, hook) = hooked_ctx(ctx);
-
-        dispatch_nested(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
-
-        let seen = hook.seen();
-        assert_eq!(seen.len(), HookStage::ALL.len(), "both stages fire");
-        for firing in seen {
-            assert_eq!(firing.tool_id, TEST_ID);
-            assert_eq!(firing.session_id.as_deref(), Some(session.as_str()));
-            assert_eq!(firing.origin, CallOrigin::Nested);
-        }
-    }
-
-    /// The call record is what plugins read back later, so it has to name the
-    /// call that ran, and a call that never ran has none.
-    #[test_case(HOOK_PLAIN,          Some(HOOK_PLAIN)        ; "an_untouched_call_records_its_input")]
-    #[test_case(HOOK_REWRITTEN_FROM, Some(HOOK_REWRITTEN_TO) ; "a_rewritten_call_records_the_rewrite")]
-    #[test_case(HOOK_DENIED,         None                    ; "a_stopped_call_records_nothing")]
-    #[tokio::test]
-    async fn the_call_record_holds_the_input_that_ran(command: &str, expected: Option<&str>) {
-        let (ctx, _hook) = hooked_ctx(build_ctx());
-        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(command)).await;
-
-        assert_eq!(done.call.map(|c| c.input), expected.map(call_input));
-    }
-
-    /// A layer judging a result sees the call that produced it, not the one
-    /// the model sent before the input stage had its say.
-    #[tokio::test]
-    async fn the_output_stage_sees_the_input_that_ran_and_the_tool_kind() {
-        let (ctx, hook) = hooked_ctx(build_ctx());
-        dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_REWRITTEN_FROM)).await;
-
-        let input = hook.at(HookStage::Input).expect("the input stage fired");
-        let output = hook.at(HookStage::Output).expect("the output stage fired");
-        assert_eq!(
-            input.input, None,
-            "the input stage gets the input as its value"
-        );
-        assert_eq!(output.input, Some(call_input(HOOK_REWRITTEN_TO)));
-        for firing in [input, output] {
-            assert_eq!(firing.tool_kind.as_deref(), Some(HOOK_TOOL_KIND));
-        }
-    }
-
-    #[derive(Debug, PartialEq)]
-    struct Prompt {
-        tool: ToolKey,
-        scopes: Vec<String>,
-        reason: Option<String>,
-    }
-
-    fn asked(tool: ToolKey, scope: String) -> Prompt {
-        Prompt {
-            tool,
-            scopes: vec![scope],
-            reason: Some(HOOK_ASK_REASON.to_owned()),
-        }
-    }
-
-    /// Queues the answer before anything asks, so a call that prompts finds it
-    /// waiting and one that does not leaves it unread.
-    fn answered(
-        mut ctx: ToolContext,
-        answer: PermissionAnswer,
-    ) -> (ToolContext, UnboundedReceiver<Envelope>) {
-        let (event_tx, events) = unbounded_channel();
-        let (answer_tx, answer_rx) = unbounded_channel();
-        answer_tx
-            .send(TaggedAnswer::new(TEST_ID, answer).encode())
-            .unwrap();
-        ctx.event_tx = EventSender::new(event_tx, 0);
-        ctx.user_response_rx = Some(Arc::new(AsyncMutex::new(answer_rx)));
-        (ctx, events)
-    }
-
-    fn prompts(events: &mut UnboundedReceiver<Envelope>) -> Vec<Prompt> {
-        iter::from_fn(|| events.try_recv().ok())
-            .filter_map(|envelope| match envelope.event {
-                AgentEvent::PermissionRequest {
-                    tool,
-                    scopes,
-                    reason,
-                    ..
-                } => Some(Prompt {
-                    tool,
-                    scopes,
-                    reason,
-                }),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn ask_as_is(stage: HookStage, _value: &Value) -> Verdict {
-        match stage {
-            HookStage::Input => Verdict::Ask {
-                reason: HOOK_ASK_REASON.into(),
-                input: None,
-            },
-            HookStage::Output => Verdict::Unchanged,
-        }
-    }
-
-    fn ask_with_a_rewrite(stage: HookStage, _value: &Value) -> Verdict {
-        match stage {
-            HookStage::Input => Verdict::Ask {
-                reason: HOOK_ASK_REASON.into(),
-                input: Some(call_input(HOOK_REWRITTEN_TO)),
-            },
-            HookStage::Output => Verdict::Unchanged,
-        }
-    }
-
-    fn allow_ruled_ctx() -> ToolContext {
-        ruled_ctx(
-            &AgentMode::Build,
-            ToolKey::native(HOOK_TOOL_NAME),
-            Effect::Allow,
-        )
-    }
-
-    fn yolo_ctx() -> ToolContext {
-        let ctx = rules_ctx(&AgentMode::Build, Vec::new());
-        ctx.permissions.toggle_yolo();
-        ctx
-    }
-
-    /// Escalating only ever makes a call harder to run: whatever would have
-    /// let it through on its own, the user is asked, and their answer decides.
-    #[test_case(build_ctx,       PermissionAnswer::AllowOnce, ran(HOOK_PLAIN)                     ; "a_default_allow_still_asks")]
-    #[test_case(allow_ruled_ctx, PermissionAnswer::AllowOnce, ran(HOOK_PLAIN)                     ; "an_allow_rule_still_asks")]
-    #[test_case(yolo_ctx,        PermissionAnswer::AllowOnce, ran(HOOK_PLAIN)                     ; "yolo_still_asks")]
-    #[test_case(allow_ruled_ctx, PermissionAnswer::Deny,      PERMISSION_DENIED_PREFIX.to_owned() ; "the_user_can_refuse")]
-    #[tokio::test]
-    async fn an_input_ask_prompts_whatever_the_rules_allow(
-        build: fn() -> ToolContext,
-        answer: PermissionAnswer,
-        expected_start: String,
-    ) {
-        let (ctx, mut events) = answered(build(), answer);
-        let (ctx, _hook) = hooked_with(ctx, None, RecordingHook::answering(ask_as_is));
-        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
-
-        assert_eq!(
-            prompts(&mut events),
-            vec![asked(
-                ToolKey::native(HOOK_TOOL_NAME),
-                HOOK_PLAIN.to_owned()
-            )]
-        );
-        let text = done.output.as_text();
-        assert!(text.starts_with(&expected_start), "got: {text}");
-    }
-
-    /// The rewrite riding along with an ask is what the user approves and what
-    /// runs, or approving one command would run another.
-    #[tokio::test]
-    async fn an_ask_with_a_rewrite_prompts_for_and_runs_the_rewrite() {
-        let (ctx, mut events) = answered(build_ctx(), PermissionAnswer::AllowOnce);
-        let (ctx, _hook) = hooked_with(ctx, None, RecordingHook::answering(ask_with_a_rewrite));
-        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
-
-        assert_eq!(
-            prompts(&mut events),
-            vec![asked(
-                ToolKey::native(HOOK_TOOL_NAME),
-                HOOK_REWRITTEN_TO.to_owned()
-            )]
-        );
-        assert_eq!(done.output.as_text(), ran(HOOK_REWRITTEN_TO));
-        assert_eq!(
-            done.call.map(|c| c.input),
-            Some(call_input(HOOK_REWRITTEN_TO))
-        );
-    }
-
-    /// The queued allow is the control: were the user asked, the call would run.
-    #[tokio::test]
-    async fn a_deny_rule_refuses_an_ask_without_prompting() {
-        let (ctx, mut events) = answered(
-            denying_ctx(ToolKey::native(HOOK_TOOL_NAME)),
-            PermissionAnswer::AllowOnce,
-        );
-        let (ctx, _hook) = hooked_with(ctx, None, RecordingHook::answering(ask_as_is));
-        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
-
-        assert!(done.is_error);
-        let text = done.output.as_text();
-        assert!(text.starts_with(PERMISSION_DENIED_PREFIX), "got: {text}");
-        assert!(prompts(&mut events).is_empty());
-    }
-
-    fn moved_away(scope: &CallScope) -> MovedTrigger {
-        scope
-            .move_to(TaskHome {
-                chat: MakiId::generate(),
-                id: TEST_ID.to_owned(),
-                plugin: Arc::from(HOOK_TOOL_NAME),
-            })
-            .unwrap()
-    }
-
-    /// The queued allow is the control: were the user asked, the call would run.
-    #[tokio::test]
-    async fn a_moved_call_asks_nobody() {
-        let (mut ctx, mut events) = answered(build_ctx(), PermissionAnswer::AllowOnce);
-        let scope = Arc::new(CallScope::new(TEST_ID.to_owned(), &CancelToken::none()));
-        let _task = moved_away(&scope);
-        ctx.call = Some(scope);
-        let (ctx, _hook) = hooked_with(ctx, None, RecordingHook::answering(ask_as_is));
-        let done = dispatch_nested(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
-
-        assert!(done.output.as_text().starts_with(PERMISSION_DENIED_PREFIX));
-        assert!(prompts(&mut events).is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_move_withdraws_the_ask_and_frees_the_prompt_channel() {
-        let (event_tx, mut events) = unbounded_channel();
-        let (_answer_tx, answer_rx) = unbounded_channel::<String>();
-        let mut ctx = build_ctx();
-        ctx.event_tx = EventSender::new(event_tx, 0);
-        let channel = Arc::new(AsyncMutex::new(answer_rx));
-        ctx.user_response_rx = Some(Arc::clone(&channel));
-        let scope = Arc::new(CallScope::new(TEST_ID.to_owned(), &CancelToken::none()));
-        ctx.call = Some(Arc::clone(&scope));
-        let (ctx, _hook) = hooked_with(ctx, None, RecordingHook::answering(ask_as_is));
-
-        let input = call_input(HOOK_PLAIN);
-        let mut done = pin!(dispatch_nested(&ctx, HOOK_TOOL_NAME, &input));
-        assert!(done.as_mut().now_or_never().is_none());
-        assert_eq!(prompts(&mut events).len(), 1);
-
-        let _task = moved_away(&scope);
-        let done = done.await;
-        assert!(done.output.as_text().starts_with(PERMISSION_DENIED_PREFIX));
-        assert!(channel.try_lock().is_ok());
-    }
-
-    fn scopeless_route_ctx() -> ToolContext {
-        let mut ctx = build_ctx();
-        ctx.registry = registered(mock_tool_with_schema(
-            SCOPELESS_TOOL_NAME,
-            ToolAudience::all(),
-            serde_json::json!({"type": "object"}),
-        ));
-        ctx
-    }
-
-    fn search_input() -> Value {
-        serde_json::json!({ SEARCH_QUERY_FIELD: SEARCH_QUERY })
-    }
-
-    /// A route with no scopes of its own still has to put the ask in front of
-    /// the user, so the input stands in as the scope.
-    #[test_case(host_route_ctx,      CLIENT_NAME,           ToolKey::native(CLIENT_NAME),           call_input(HOOK_PLAIN) ; "a_host_tool")]
-    #[test_case(scopeless_route_ctx, SCOPELESS_TOOL_NAME,   ToolKey::native(SCOPELESS_TOOL_NAME),   call_input(HOOK_PLAIN) ; "a_native_tool_without_scopes")]
-    #[test_case(mcp_route_ctx,       PROBE_WIRE,            ToolKey::parse(PROBE_QUALIFIED).unwrap(), call_input(HOOK_PLAIN) ; "an_mcp_tool")]
-    #[test_case(mcp_route_ctx,       TOOL_SEARCH_TOOL_NAME, ToolKey::native(TOOL_SEARCH_TOOL_NAME), search_input()         ; "tool_search")]
-    #[tokio::test]
-    async fn an_ask_on_a_route_without_scopes_prompts_on_the_input(
-        build: fn() -> ToolContext,
-        name: &str,
-        tool: ToolKey,
-        input: Value,
-    ) {
-        let (ctx, mut events) = answered(build(), PermissionAnswer::AllowOnce);
-        ctx.registry.set_hook(RecordingHook::answering(ask_as_is));
-        dispatch(&ctx, name, &input).await;
-
-        assert_eq!(prompts(&mut events), vec![asked(tool, input.to_string())]);
-    }
-
     #[tokio::test]
     async fn local_tool_shadows_registry_and_maps_errors() {
         let mut ctx = local_ctx(SHADOWED_NAME, |input| {
@@ -2913,7 +1115,7 @@ mod tests {
 
     #[tokio::test]
     async fn nested_call_instructions_surface_once_on_the_model_call() {
-        let mut ctx = stub_ctx(&AgentMode::Build);
+        let mut ctx = stub_ctx();
         ctx.local_tools = Arc::new(HashMap::from([
             (
                 INSTRUCTED_TOOL.to_owned(),
@@ -2958,7 +1160,7 @@ mod tests {
 
     #[tokio::test]
     async fn sibling_model_calls_carry_a_found_file_once() {
-        let mut ctx = stub_ctx(&AgentMode::Build);
+        let mut ctx = stub_ctx();
         ctx.local_tools = Arc::new(HashMap::from([(
             INSTRUCTED_TOOL.to_owned(),
             local_tool(ToolAudience::all(), |_, ctx| {
@@ -2998,7 +1200,7 @@ mod tests {
         let (tx, mut rx) = unbounded_channel::<Envelope>();
         let event_tx = crate::EventSender::new(tx, 0);
         let mut ctx =
-            crate::tools::test_support::stub_ctx_with(&AgentMode::Build, Some(&event_tx), None);
+            crate::tools::test_support::stub_ctx_with(Some(&event_tx), None);
         ctx.local_tools = Arc::new(HashMap::from([(
             "local_echo".to_owned(),
             local_tool(ToolAudience::all(), |input: Value, _ctx| {
@@ -3074,7 +1276,7 @@ mod tests {
 
         let (tx, mut events) = unbounded_channel();
         let ctx = with_mcp(
-            stub_ctx_with(&AgentMode::Build, Some(&EventSender::new(tx, 0)), None),
+            stub_ctx_with(Some(&EventSender::new(tx, 0)), None),
             &stub_mcp(&[PROBE_QUALIFIED]),
         );
         let done = dispatch(&ctx, name, &input).await;
@@ -3126,27 +1328,6 @@ mod tests {
             tool_names(&tools),
             vec![TOOL_SEARCH_TOOL_NAME],
             "a nested call must not change the next request"
-        );
-    }
-
-    #[tokio::test]
-    async fn denied_mcp_call_does_not_load_definition() {
-        let mcp = stub_mcp(&[PROBE_QUALIFIED]);
-        let ctx = with_mcp(denying_ctx(ToolKey::parse(PROBE_QUALIFIED).unwrap()), &mcp);
-        let done = dispatch(&ctx, PROBE_WIRE, &serde_json::json!({})).await;
-        assert!(done.is_error);
-        assert!(
-            done.output.as_text().starts_with(PERMISSION_DENIED_PREFIX),
-            "got: {}",
-            done.output.as_text()
-        );
-
-        let mut tools = serde_json::json!([]);
-        mcp.extend_tools(&mut tools, ToolDeferral::Client);
-        assert_eq!(
-            tool_names(&tools),
-            vec![TOOL_SEARCH_TOOL_NAME],
-            "denied call must not load the definition"
         );
     }
 
@@ -3232,19 +1413,16 @@ mod tests {
     /// The sandbox gets the same tools the request's array does. Otherwise a
     /// tool the user disabled, or one the host cannot service (ACP without
     /// form elicitation drops `question`), comes back through a script.
-    #[test_case(&[PROBE_WIRE], &[]           ; "config_disabled")]
-    #[test_case(&[],           &[PROBE_WIRE] ; "host_excluded")]
     #[tokio::test]
-    async fn callable_drops_what_the_requests_filter_dropped(disabled: &[&str], excluded: &[&str]) {
-        let mut ctx = stub_ctx(&AgentMode::Build);
+    async fn callable_drops_what_the_requests_filter_dropped() {
+        let mut ctx = stub_ctx();
         ctx.registry = registry_with(&[PROBE_WIRE, OTHER_WIRE]);
-        ctx.config.disabled_tools = disabled.iter().map(|n| (*n).to_owned()).collect();
         let tools = RequestTools::build(
             &ctx.registry,
             &Vars::new(),
             &ctx.model,
             &ctx.config,
-            excluded,
+            &[PROBE_WIRE],
             false,
             false,
         )
@@ -3260,7 +1438,7 @@ mod tests {
     /// than the session reaches.
     #[tokio::test]
     async fn dispatch_refuses_a_registry_name_the_filter_left_out() {
-        let mut ctx = stub_ctx(&AgentMode::Build);
+        let mut ctx = stub_ctx();
         ctx.registry = registry_with(&[PROBE_WIRE, OTHER_WIRE]);
         ctx.tool_filter = Arc::new(ToolFilter::Only(vec![OTHER_WIRE.to_owned()]));
 
@@ -3275,7 +1453,7 @@ mod tests {
     /// array.
     #[test]
     fn callable_drops_a_name_the_published_array_left_out() {
-        let mut ctx = stub_ctx(&AgentMode::Build);
+        let mut ctx = stub_ctx();
         ctx.registry = registry_with(&[PROBE_WIRE, OTHER_WIRE]);
         let tools = RequestTools::assembled(
             serde_json::json!([{ TOOL_NAME_FIELD: OTHER_WIRE }]),
@@ -3301,7 +1479,7 @@ mod tests {
     /// though `resolve` would route to it.
     #[test]
     fn callable_drops_names_this_audience_cannot_reach() {
-        let mut ctx = stub_ctx(&AgentMode::Build);
+        let mut ctx = stub_ctx();
         ctx.local_tools = Arc::new(HashMap::from([(
             CLIENT_NAME.to_owned(),
             local_tool(ToolAudience::MAIN, |_, _| {
@@ -3349,7 +1527,7 @@ mod tests {
         let mcp = published.map(|tool| stub_mcp(&[tool]));
         let ctx = match &mcp {
             Some(mcp) => mcp_ctx(mcp),
-            None => stub_ctx(&AgentMode::Build),
+            None => stub_ctx(),
         };
         let done = dispatch(&ctx, name, &serde_json::json!({})).await;
         assert!(done.is_error);
@@ -3358,233 +1536,6 @@ mod tests {
         assert!(text.starts_with(UNKNOWN_TOOL_PREFIX), "got: {text}");
         assert!(text.contains(name), "got: {text}");
         assert_eq!(text.contains(MCP_SERVER_GONE), server_gone, "got: {text}");
-    }
-
-    /// Outside the project only a rule lets the write through, since there is
-    /// nobody to ask. Plan mode blocks even what a rule allows.
-    #[test_case(AgentMode::Build, None, INSIDE_ROOT, true ; "inside_the_project")]
-    #[test_case(AgentMode::Build, None, OUTSIDE_ROOT, false ; "outside_needs_a_prompt")]
-    #[test_case(AgentMode::Build, Some(Effect::Allow), OUTSIDE_ROOT, true ; "outside_allowed_by_rule")]
-    #[test_case(AgentMode::Build, Some(Effect::Deny), INSIDE_ROOT, false ; "inside_denied_by_rule")]
-    #[test_case(AgentMode::Plan(PathBuf::from(PLAN_PATH)), Some(Effect::Allow), INSIDE_ROOT, false ; "plan_mode")]
-    fn silent_mutation_needs_no_prompt(
-        mode: AgentMode,
-        rule: Option<Effect>,
-        path: &str,
-        allowed: bool,
-    ) {
-        let ctx = match rule {
-            Some(effect) => ruled_ctx(&mode, ToolKey::native(WRITE_TOOL), effect),
-            None => rules_ctx(&mode, Vec::new()),
-        };
-        let result = silent_mutation_check(&ctx, WRITE_TOOL, path);
-        assert_eq!(result.is_ok(), allowed, "got {result:?}");
-    }
-
-    #[test]
-    fn silent_mutation_refused_while_hooked() {
-        let ctx = rules_ctx(&AgentMode::Build, Vec::new());
-        ctx.registry
-            .set_hook(RecordingHook::never_answering(&[HookStage::Input]));
-        assert!(silent_mutation_check(&ctx, WRITE_TOOL, INSIDE_ROOT).is_err());
-    }
-
-    /// Plan mode puts MCP behind the user, it does not block it outright. An
-    /// allow rule is the user's answer already, so the call goes through.
-    #[tokio::test]
-    async fn mcp_tool_allowed_by_rule_in_plan_mode() {
-        let plan = AgentMode::Plan(PathBuf::from(PLAN_PATH));
-        let ctx = with_mcp(
-            ruled_ctx(
-                &plan,
-                ToolKey::parse(PROBE_QUALIFIED).unwrap(),
-                Effect::Allow,
-            ),
-            &stub_mcp(&[PROBE_QUALIFIED]),
-        );
-        let done = dispatch(&ctx, PROBE_WIRE, &serde_json::json!({})).await;
-        // The stub transport fails every call, so a successful run surfaces
-        // its error: the proof the call was neither plan-blocked nor
-        // permission-denied and actually reached MCP.
-        assert_eq!(done.tool.as_ref(), PROBE_QUALIFIED, "must route to MCP");
-        let text = done.output.as_text();
-        assert!(
-            !text.starts_with(PERMISSION_DENIED_PREFIX)
-                && text != crate::tools::PLAN_WRITE_RESTRICTED,
-            "plan mode must not block or deny the call, got: {text}"
-        );
-        let mut tools = serde_json::json!([]);
-        ctx.mcp
-            .as_ref()
-            .unwrap()
-            .extend_tools(&mut tools, ToolDeferral::Client);
-        assert!(
-            tool_names(&tools).contains(&&PROBE_WIRE.to_owned()[..]),
-            "a permitted plan-mode call must load the definition"
-        );
-    }
-
-    /// An MCP server can write without announcing it, so a plan-mode session
-    /// asks first even where everything else is approved automatically. The
-    /// stub has no channel to ask on, hence the denial below.
-    #[tokio::test]
-    async fn mcp_tool_in_plan_mode_is_never_auto_approved() {
-        let plan = AgentMode::Plan(PathBuf::from(PLAN_PATH));
-        let ctx = with_mcp(stub_ctx(&plan), &stub_mcp(&[PROBE_QUALIFIED]));
-        let done = dispatch(&ctx, PROBE_WIRE, &serde_json::json!({})).await;
-        assert!(done.is_error);
-        let text = done.output.as_text();
-        assert!(text.starts_with(PERMISSION_DENIED_PREFIX), "got: {text}");
-        assert!(done.output.loaded_tools().is_empty());
-        let mut tools = serde_json::json!([]);
-        ctx.mcp
-            .as_ref()
-            .unwrap()
-            .extend_tools(&mut tools, ToolDeferral::Client);
-        assert!(
-            !tool_names(&tools).contains(&&PROBE_WIRE.to_owned()[..]),
-            "an unapproved call must not load the definition"
-        );
-    }
-
-    #[tokio::test]
-    async fn mcp_tool_denied_by_rule_in_plan_mode() {
-        let plan = AgentMode::Plan(PathBuf::from(PLAN_PATH));
-        let ctx = with_mcp(
-            ruled_ctx(
-                &plan,
-                ToolKey::parse(PROBE_QUALIFIED).unwrap(),
-                Effect::Deny,
-            ),
-            &stub_mcp(&[PROBE_QUALIFIED]),
-        );
-        let done = dispatch(&ctx, PROBE_WIRE, &serde_json::json!({})).await;
-        assert!(done.is_error, "plan mode must not bypass deny rules");
-        assert!(
-            done.output.as_text().starts_with(PERMISSION_DENIED_PREFIX),
-            "got: {}",
-            done.output.as_text()
-        );
-    }
-
-    #[tokio::test]
-    async fn permission_denial_short_circuits_execute() {
-        let mut ctx = denying_ctx(ToolKey::native(GUARDED_TOOL_NAME));
-        ctx.registry = registered(Arc::new(GuardedMock));
-
-        let done = dispatch(&ctx, GUARDED_TOOL_NAME, &serde_json::json!({})).await;
-
-        assert!(done.is_error, "permission denial must produce error event");
-        assert!(
-            done.output.as_text().starts_with(PERMISSION_DENIED_PREFIX),
-            "error should be the permission-denied message, got: {}",
-            done.output.as_text()
-        );
-    }
-
-    /// We measure the pause on the call's deadline instead of racing the tool
-    /// against a tiny budget, so a slow machine can't fail this.
-    #[tokio::test]
-    async fn time_on_a_permission_prompt_does_not_spend_the_deadline() {
-        let mut ctx = rules_ctx(&AgentMode::Build, Vec::new());
-        ctx.registry = registered(Arc::new(GuardedMock));
-        let (event_tx, mut events) = unbounded_channel();
-        let (answer_tx, answer_rx) = unbounded_channel();
-        ctx.event_tx = EventSender::new(event_tx, 0);
-        ctx.user_response_rx = Some(Arc::new(AsyncMutex::new(answer_rx)));
-        ctx.deadline = Deadline::after(HOOK_CALL_DEADLINE);
-        let at = ctx.deadline.at().expect("the call has a deadline");
-
-        let user = async {
-            while !matches!(
-                events.recv().await.unwrap().event,
-                AgentEvent::PermissionRequest { .. }
-            ) {}
-            sleep(PROMPT_THINK_TIME).await;
-            answer_tx
-                .send(TaggedAnswer::new(TEST_ID, PermissionAnswer::AllowOnce).encode())
-                .unwrap();
-        };
-        let input = serde_json::json!({});
-        let (done, ()) = tokio::join!(dispatch(&ctx, GUARDED_TOOL_NAME, &input), user);
-
-        assert!(!done.is_error, "got: {}", done.output.as_text());
-        let moved = ctx.deadline.at().expect("the call has a deadline");
-        assert!(
-            moved - at >= PROMPT_THINK_TIME,
-            "the prompt ate into the call's budget"
-        );
-    }
-
-    #[derive(Default)]
-    struct StartProbe {
-        started: Arc<AtomicBool>,
-        executed: Arc<AtomicBool>,
-    }
-
-    struct StartProbeInvocation {
-        started: Arc<AtomicBool>,
-        executed: Arc<AtomicBool>,
-    }
-
-    impl ToolInvocation for StartProbeInvocation {
-        fn start_header(&self) -> HeaderFuture {
-            HeaderFuture::Ready(HeaderResult::plain("probe".into()))
-        }
-        fn start<'a>(&'a self, _ctx: &'a ToolContext) -> BoxFuture<'a, ()> {
-            self.started.store(true, Ordering::SeqCst);
-            Box::pin(std::future::ready(()))
-        }
-        fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
-            Box::pin(std::future::ready(Some(PermissionScopes::single(
-                "probe".into(),
-            ))))
-        }
-        fn execute<'a>(self: Box<Self>, _ctx: &'a ToolContext) -> ExecFuture<'a> {
-            self.executed.store(true, Ordering::SeqCst);
-            Box::pin(async {
-                ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain("ok".into())))
-            })
-        }
-    }
-
-    impl Tool for StartProbe {
-        fn name(&self) -> &str {
-            START_PROBE_NAME
-        }
-        fn description(&self, _ctx: &DescriptionContext) -> std::borrow::Cow<'_, str> {
-            "start probe".into()
-        }
-        fn schema(&self) -> Value {
-            serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false})
-        }
-        fn parse(&self, _input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-            Ok(Box::new(StartProbeInvocation {
-                started: Arc::clone(&self.started),
-                executed: Arc::clone(&self.executed),
-            }))
-        }
-    }
-
-    /// A denied tool should still get its preview, but never its `execute`.
-    #[tokio::test]
-    async fn start_runs_before_permission_denial_blocks_execute() {
-        let mut ctx = denying_ctx(ToolKey::native(START_PROBE_NAME));
-        let probe = StartProbe::default();
-        let (started, executed) = (Arc::clone(&probe.started), Arc::clone(&probe.executed));
-        ctx.registry = registered(Arc::new(probe));
-
-        let done = dispatch(&ctx, START_PROBE_NAME, &serde_json::json!({})).await;
-
-        assert!(done.is_error, "denial must error");
-        assert!(
-            started.load(Ordering::SeqCst),
-            "start must run before permission enforcement"
-        );
-        assert!(
-            !executed.load(Ordering::SeqCst),
-            "execute must not run after denial"
-        );
     }
 
     const PROBE_TOOL: &str = "probe";
@@ -3620,7 +1571,7 @@ mod tests {
     ) -> Vec<CallView> {
         let (tx, _rx) = unbounded_channel::<Envelope>();
         let event_tx = EventSender::new(tx, 0);
-        let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), None);
+        let mut ctx = stub_ctx_with(Some(&event_tx), None);
         ctx.cancel = run;
         let views = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&views);
@@ -3669,7 +1620,7 @@ mod tests {
     async fn malformed_arguments_answer_with_an_error_and_never_run_the_tool() {
         let (tx, mut rx) = unbounded_channel::<Envelope>();
         let event_tx = EventSender::new(tx, 0);
-        let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), None);
+        let mut ctx = stub_ctx_with(Some(&event_tx), None);
         let executed = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&executed);
         ctx.local_tools = Arc::new(HashMap::from([(
@@ -3709,7 +1660,7 @@ mod tests {
     async fn repeated_malformed_arguments_trip_the_doom_loop() {
         let (tx, mut rx) = unbounded_channel::<Envelope>();
         let event_tx = EventSender::new(tx, 0);
-        let ctx = stub_ctx(&AgentMode::Build);
+        let ctx = stub_ctx();
         let mut recent_calls = RecentCalls::new();
         let mut history = History::new(Vec::new());
 
@@ -3765,7 +1716,7 @@ mod tests {
 
         let (tx, _rx) = unbounded_channel::<Envelope>();
         let event_tx = EventSender::new(tx, 0);
-        let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), None);
+        let mut ctx = stub_ctx_with(Some(&event_tx), None);
         ctx.local_tools = Arc::new(HashMap::from([(
             PROBE_TOOL.to_owned(),
             local_tool(ToolAudience::all(), |input, _ctx| {
@@ -3858,48 +1809,3 @@ mod telemetry_tests {
     }
 }
 
-#[cfg(test)]
-mod layer_mark_tests {
-    use std::iter;
-    use test_case::test_case;
-    use tokio::sync::mpsc::unbounded_channel;
-
-    use super::*;
-    use crate::tools::test_support::stub_ctx_with;
-    use crate::{AgentMode, EventSender};
-
-    const PLUGIN: &str = "guard";
-    const ROW_ID: &str = "t1";
-
-    /// A nested call has no row, so its mark must go up the caller's stream
-    /// and never to a row by id.
-    #[test_case(Some(ROW_ID), &[ROW_ID], &[] ; "own_row")]
-    #[test_case(None, &[], &[PLUGIN] ; "callers_stream")]
-    fn a_plugin_allowed_call_is_marked_on_the_closest_row(
-        row: Option<&str>,
-        marked_rows: &[&str],
-        streamed: &[&str],
-    ) {
-        let (event_tx, mut events) = unbounded_channel();
-        let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&EventSender::new(event_tx, 0)), row);
-        let (sink, mut live) = unbounded_channel();
-        ctx.live_sink = Some(sink);
-
-        mark_allowed_by(&ctx, Arc::from(PLUGIN));
-
-        let rows: Vec<String> = iter::from_fn(|| events.try_recv().ok())
-            .filter_map(|envelope| match envelope.event {
-                AgentEvent::AllowedByPlugin { id, plugin } if plugin == PLUGIN => Some(id),
-                _ => None,
-            })
-            .collect();
-        let sent: Vec<String> = iter::from_fn(|| live.try_recv().ok())
-            .filter_map(|ev| match ev {
-                ToolLive::AllowedBy(plugin) => Some(plugin.to_string()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(rows, marked_rows);
-        assert_eq!(sent, streamed);
-    }
-}

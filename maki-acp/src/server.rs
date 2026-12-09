@@ -11,11 +11,10 @@ use agent_client_protocol_schema::v1::{
     CloseSessionResponse, ConfigOptionUpdate, ContentBlock, CurrentModeUpdate,
     EmbeddedResourceResource, Error as AcpError, ImageContent, InitializeRequest, JsonRpcMessage,
     ListSessionsRequest, ListSessionsResponse, LoadSessionRequest, McpServer, NewSessionRequest,
-    Notification, PromptRequest, PromptResponse, Request, RequestId, RequestPermissionRequest,
-    RequestPermissionResponse, Response, SessionConfigOptionValue, SessionId, SessionInfo,
-    SessionModeId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
-    TextContent,
+    Notification, PromptRequest, PromptResponse, Request, RequestId, Response,
+    SessionConfigOptionValue, SessionId, SessionInfo, SessionModeId, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
+    SetSessionModeRequest, SetSessionModeResponse, StopReason, TextContent,
 };
 use color_eyre::eyre::Context;
 use futures::future::join_all;
@@ -25,13 +24,12 @@ use maki_agent::headless::{
 };
 use maki_agent::mcp::config::{RawHttpFields, RawStdioFields, RawTransport};
 use maki_agent::mcp::{self, McpHandle};
-use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
 use maki_agent::session::{Resumed, StoredSession};
 use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME, ToolAudience, local_tool};
 use maki_agent::types::AgentEvent;
 use maki_agent::{
-    AgentInput, AgentMode, CancelToken, CostTally, Envelope, HostPrompt, ImageMediaType,
-    ImageSource, InputSource, McpPromptRef, McpSnapshotReader, SessionEndReason, SessionEvents,
+    AgentInput, CancelToken, CostTally, Envelope, HostPrompt, ImageMediaType, ImageSource,
+    InputSource, McpPromptRef, McpSnapshotReader, SessionEndReason, SessionEvents,
 };
 use maki_config::project::{self, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{MAX_SERVER_NAME_LEN, ModelPolicy, ProjectConfig, TrustConfig};
@@ -52,7 +50,7 @@ use tracing::{debug, info, warn};
 
 use crate::commands::{self, Invocation};
 use crate::router::{EventSink, Relay, RelayEvent};
-use crate::{AcpParams, ProjectStack, elicitation, methods, permissions, translate};
+use crate::{AcpParams, ProjectStack, elicitation, methods, translate};
 
 const FIRST_OUTGOING_REQUEST_ID: i64 = 1000;
 /// Turns already recorded were priced when they ran. `always_fast` is a live
@@ -80,13 +78,6 @@ struct Pending {
 /// How to read the answer and who gets it. A subagent's permission carries the
 /// channel its own agent waits on, everything else answers the main agent.
 enum Ask {
-    /// `request_id` is the agent-side id of the ask the tool is parked on, not
-    /// the JSON-RPC id and not the client-facing tool call: the answer is
-    /// tagged with it so a waiter on any other ask refuses it.
-    Permission {
-        request_id: String,
-        answer_tx: Option<UnboundedSender<String>>,
-    },
     Elicitation,
 }
 
@@ -108,7 +99,6 @@ struct SessionState {
     /// Sends the command list again once MCP prompts land. Stopped with the
     /// pump, so no list goes out after a close is answered.
     commands_watch: Option<AbortOnDropHandle<()>>,
-    current_mode: AgentMode,
     current_model: String,
     pending: PendingState,
     /// Shared with the run, so reloading the same session reads under this
@@ -675,7 +665,7 @@ async fn start_session(
     resumed: Resumed,
     claim: SessionClaim,
     mcp: Option<McpHandle>,
-    project_config: ProjectConfig,
+    _project_config: ProjectConfig,
     initial_cost: Option<f64>,
     replay: Vec<SessionUpdate>,
 ) -> SessionId {
@@ -691,13 +681,10 @@ async fn start_session(
     } else {
         (vec![QUESTION_TOOL_NAME], LocalTools::default())
     };
-    let project_trusted = project_config.is_trusted();
-    let permissions_config = maki_config::load_permissions(&project_config);
     let stack = &srv.stack;
     let (handle, events) = headless::spawn_interactive(InteractiveParams {
         model: stack.model.clone(),
         config: stack.config.clone(),
-        permissions_config,
         timeouts: stack.timeouts,
         prompt_slots: Arc::clone(&stack.prompt_slots),
         excluded_tools,
@@ -705,13 +692,10 @@ async fn start_session(
         initial_wd: cwd.clone(),
         resumed,
         claim: claim.clone(),
-        yolo: stack.yolo,
         unattended: false,
         host_prompt: settings.host_prompt.clone(),
         defaults: stack.defaults,
         model_policy: Arc::clone(&stack.model_policy),
-        plugin_rules: Arc::clone(&stack.plugin_rules),
-        project_config,
         local_tools,
         // Results ride the next prompt. The client never asked for a turn,
         // so nothing wakes one.
@@ -737,7 +721,6 @@ async fn start_session(
         Arc::clone(&pending),
         cwd,
         maki_storage::paths::home(),
-        project_trusted,
         initial_cost,
     );
     let state = SessionState {
@@ -749,7 +732,6 @@ async fn start_session(
         mcp,
         commands,
         commands_watch: None,
-        current_mode: AgentMode::Build,
         current_model: srv.stack.model.spec(),
         pending,
         claim,
@@ -1077,7 +1059,6 @@ fn handle_prompt(
         }
         let mut input = AgentInput::from_defaults(
             message,
-            session.current_mode.clone(),
             images,
             srv.stack.defaults,
             InputSource::Acp,
@@ -1105,13 +1086,11 @@ fn handle_prompt(
 
 fn handle_set_mode(srv: &mut Server, raw: &Value) -> Result<AgentResponse, AcpError> {
     let req: SetSessionModeRequest = parse_params(raw)?;
-    let session = open_session(&mut srv.sessions, &req.session_id)?;
+    let _session = open_session(&mut srv.sessions, &req.session_id)?;
     let mode_str = req.mode_id.0.to_string();
-    let new_mode = methods::mode_id_to_agent_mode(&mode_str)
-        .ok_or_else(|| AcpError::new(-32602, format!("unknown mode: {mode_str}")))?;
-
-    session.handle.switch_mode(new_mode.clone());
-    session.current_mode = new_mode;
+    if !methods::is_valid_mode_id(&mode_str) {
+        return Err(AcpError::new(-32602, format!("unknown mode: {mode_str}")));
+    }
 
     session_update(
         &srv.out_tx,
@@ -1196,25 +1175,16 @@ fn handle_incoming_response(srv: &Server, raw: &Value) {
         warn!(%id, "response for an unknown request id");
         return;
     };
-    let (answer, answer_tx) = match &ask {
-        Ask::Permission {
-            request_id,
-            answer_tx,
-        } => (
-            TaggedAnswer::new(request_id.clone(), permission_answer(raw)).encode(),
-            answer_tx.as_ref(),
-        ),
+    let answer = match &ask {
         // The waiting question tool parses this; an error response decodes to
         // nothing and counts as a dismissal.
-        Ask::Elicitation => (
-            raw.get("result")
-                .cloned()
-                .unwrap_or(Value::Null)
-                .to_string(),
-            None,
-        ),
+        Ask::Elicitation => raw
+            .get("result")
+            .cloned()
+            .unwrap_or(Value::Null)
+            .to_string(),
     };
-    let _ = answer_tx.unwrap_or(&session.handle.answer_tx).send(answer);
+    let _ = session.handle.answer_tx.send(answer);
 }
 
 /// Our asks go out with a numeric id, but JSON-RPC ids are `string | number`
@@ -1225,18 +1195,6 @@ fn ask_id(id: &RequestId) -> Option<i64> {
         RequestId::Number(id) => Some(*id),
         RequestId::Str(id) => id.parse().ok(),
         RequestId::Null => None,
-    }
-}
-
-/// A response we cannot read still has to answer the agent, or the tool waits
-/// on a permission that will never come.
-fn permission_answer(raw: &Value) -> PermissionAnswer {
-    match raw
-        .get("result")
-        .map(|result| serde_json::from_value::<RequestPermissionResponse>(result.clone()))
-    {
-        Some(Ok(resp)) => permissions::outcome_to_answer(&resp.outcome),
-        _ => PermissionAnswer::Deny,
     }
 }
 
@@ -1290,16 +1248,10 @@ fn start_event_pump(
     pending: PendingState,
     cwd: PathBuf,
     home: Option<PathBuf>,
-    project_trusted: bool,
     initial_cost: Option<f64>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut cost = CostTally::starting_at(initial_cost);
-        // A permission request only carries scopes, which are matching keys and
-        // not always paths, so the file context a client needs has to come from
-        // the tool call that asked for permission. Kept for the turn, like
-        // sdk_mode does: the history holds these inputs anyway.
-        let mut tool_inputs: HashMap<String, Value> = HashMap::new();
 
         while let Some(Envelope {
             event, subagent, ..
@@ -1312,86 +1264,13 @@ fn start_event_pump(
             }
 
             let update = match event {
-                AgentEvent::PermissionRequest {
-                    id,
-                    tool,
-                    scopes,
-                    reason,
-                } => {
-                    let tool = tool.to_string();
-                    let scope = format!("{tool}: {}", scopes.join(", "));
-                    // A plugin escalated this call, and its reason is what the
-                    // user most needs to read.
-                    let scope = match reason {
-                        Some(reason) => format!("{reason} ({scope})"),
-                        None => scope,
-                    };
-                    // The cache is keyed by the call that asked for permission,
-                    // so look it up before the remap below. A subagent is left
-                    // out on purpose: nothing makes a child's ids unique
-                    // against the parent's, and naming the wrong file in a
-                    // security prompt is worse than naming none.
-                    let raw_input = subagent.is_none().then(|| tool_inputs.get(&id)).flatten();
-                    // A child's own tool call never reached the client, nor
-                    // this cache, so its permission rides on the `task` call
-                    // the client can see, only the child's channel may take the
-                    // answer, and the title is all the dialog gets.
-                    let request_id = id.clone();
-                    let (id, title, answer_tx) = match subagent {
-                        Some(info) => {
-                            let Some(answer_tx) = info.answer_tx else {
-                                warn!(
-                                    subagent = info.name,
-                                    parent_tool_use_id = info.parent_tool_use_id,
-                                    tool_use_id = id,
-                                    scope,
-                                    "dropping subagent permission with no answer channel"
-                                );
-                                continue;
-                            };
-                            let title = format!("{}: {scope}", info.name);
-                            (info.parent_tool_use_id, title, Some(answer_tx))
-                        }
-                        None => (id, scope, None),
-                    };
-                    let request =
-                        AgentRequest::RequestPermissionRequest(RequestPermissionRequest::new(
-                            sid.clone(),
-                            translate::permission_update(
-                                id,
-                                title,
-                                &tool,
-                                raw_input,
-                                &cwd,
-                                home.as_deref(),
-                            )
-                            .await,
-                            permissions::permission_options(project_trusted),
-                        ));
-                    ask_client(
-                        &out_tx,
-                        &pending,
-                        Ask::Permission {
-                            request_id,
-                            answer_tx,
-                        },
-                        request,
-                    );
-                    continue;
-                }
                 _ if subagent.is_some() => continue,
                 AgentEvent::TextDelta { text } | AgentEvent::ProgressUpdate { text } => {
                     translate::text_delta(&text)
                 }
                 AgentEvent::ThinkingDelta { text } => translate::thinking_delta(&text),
                 AgentEvent::ToolPending { id, name } => translate::tool_pending(&id, &name),
-                AgentEvent::ToolStart(event) => {
-                    let update = translate::tool_start(&event, &cwd, home.as_deref());
-                    if let Some(raw_input) = event.raw_input {
-                        tool_inputs.insert(event.id, raw_input);
-                    }
-                    update
-                }
+                AgentEvent::ToolStart(event) => translate::tool_start(&event, &cwd, home.as_deref()),
                 AgentEvent::ToolOutput { id, content } => translate::tool_output(&id, &content),
                 AgentEvent::ToolDone(event) => translate::tool_done(&event, &cwd, home.as_deref()),
                 AgentEvent::TurnComplete(event) => translate::usage_update(&event, cost.total()),
@@ -1404,7 +1283,6 @@ fn start_event_pump(
                     ..
                 } => {
                     cost.settle(ledger);
-                    tool_inputs.clear();
                     if let Some(id) = finish_turn(&pending) {
                         let resp = PromptResponse::new(translate::map_done_reason(reason));
                         send(
@@ -1422,10 +1300,6 @@ fn start_event_pump(
                     auth,
                     totals,
                 } => {
-                    // A turn that dies on a provider 500 never reaches `Done`,
-                    // and the pump lives as long as the session, so without this the
-                    // whole file a `write` was carrying stays pinned forever.
-                    tool_inputs.clear();
                     cost.settle(totals.cost);
                     if let Some(id) = finish_turn(&pending) {
                         let mut error = if auth {
@@ -1504,15 +1378,13 @@ mod tests {
     use maki_agent::command::{COMPACT_NAME, CommandScope};
     use maki_agent::headless::SessionEnd;
     use maki_agent::mcp::{USAGE_PREFIX, test_support};
-    use maki_agent::permissions::{PermissionCheck, PermissionError, PermissionManager};
-    use maki_agent::tools::PermissionScopes;
     use maki_agent::{
-        CancelToken, DoneReason, EventSender, HostPrompt, RunTotals, SubagentInfo, ToolStartEvent,
+        DoneReason, EventSender, HostPrompt, RunTotals, SubagentInfo, ToolStartEvent,
         TurnCompleteEvent,
     };
     use maki_agent::{McpPromptInfo, McpSnapshot};
     use maki_config::project::TrustQuestion;
-    use maki_config::{AgentConfig, Effect, ToolKey, TrustFileConfig};
+    use maki_config::{AgentConfig, TrustFileConfig};
     use maki_providers::{ContentBlock as MsgBlock, Message, Role, Timeouts, TokenUsage};
     use maki_storage::StateDir;
     use maki_storage::sessions::{Session, StoredTokenUsage};
@@ -1524,7 +1396,6 @@ mod tests {
     use maki_config::SessionDefaults;
     use tempfile::TempDir;
     use test_case::test_case;
-    use tokio::sync::Mutex as AsyncMutex;
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::time::timeout;
     use tokio_util::task::AbortOnDropHandle;
@@ -1547,17 +1418,9 @@ mod tests {
     /// Generous on purpose: the work under test is a few file reads, so any
     /// wait near this long is the deadlock and not a slow machine.
     const STDIN_DEADLOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-    const DENY_SCOPE: &str = "acp-session-trust-boundary-test-deny";
-    const ALLOW_SCOPE: &str = "acp-session-trust-boundary-test-allow";
     const POLICY_MATCH_GLOB: &str = "**";
     const POLICY_MISS_GLOB: &str = "/nowhere/*";
     const GATED_INIT_SOURCE: &str = "return {}";
-    /// The tool a later turn asks about. Nothing allows `bash` by default, so
-    /// an `Ok` here can only come from an answer that was applied.
-    const NEXT_TURN_TOOL: &str = "bash";
-    const NEXT_TURN_SCOPE: &str = "rm -rf /";
-    const NEXT_TURN_TOOL_USE_ID: &str = "toolu_next_turn";
-    const STALE_ALLOW: &str = "a stale answer must never allow the next turn's tool";
     const CLOSE_WAITED: &str = "closing a session must not wait for its background work";
     const SESSION_INSTALLED: &str = "a session is installed";
     const PROMPT_TEXT: &str = "rename foo to bar";
@@ -1588,11 +1451,7 @@ mod tests {
         let maki_dir = project.path().join(".maki");
         std::fs::create_dir(project.path().join(".git")).unwrap();
         std::fs::create_dir(&maki_dir).unwrap();
-        std::fs::write(
-            maki_dir.join("permissions.toml"),
-            format!("[bash]\ndeny = [\"{DENY_SCOPE}\"]\nallow = [\"{ALLOW_SCOPE}\"]\n"),
-        )
-        .unwrap();
+        std::fs::write(maki_dir.join("init.lua"), GATED_INIT_SOURCE).unwrap();
         let storage = StateDir::from_path(state.path().to_path_buf());
 
         let untrusted = trusted_project_config(
@@ -1602,17 +1461,6 @@ mod tests {
             &TrustConfig::default(),
         );
         assert!(!untrusted.is_trusted());
-        let rules = maki_config::load_permissions(&untrusted).rules;
-        assert!(
-            rules
-                .iter()
-                .any(|rule| bash_rule(rule, DENY_SCOPE, Effect::Deny))
-        );
-        assert!(
-            !rules
-                .iter()
-                .any(|rule| rule.scope.as_deref() == Some(ALLOW_SCOPE))
-        );
 
         let folder = CanonicalFolder::resolve(project.path()).unwrap();
         project::grant(&storage, &TrustQuestion::for_folder(&folder)).unwrap();
@@ -1627,17 +1475,6 @@ mod tests {
         assert_eq!(
             trusted.config_root(),
             ProjectConfig::discover(project.path()).config_root()
-        );
-        let rules = maki_config::load_permissions(&trusted).rules;
-        assert!(
-            rules
-                .iter()
-                .any(|rule| bash_rule(rule, DENY_SCOPE, Effect::Deny))
-        );
-        assert!(
-            rules
-                .iter()
-                .any(|rule| bash_rule(rule, ALLOW_SCOPE, Effect::Allow))
         );
     }
 
@@ -1741,40 +1578,16 @@ mod tests {
         );
     }
 
-    fn bash_rule(rule: &maki_config::PermissionRule, scope: &str, effect: Effect) -> bool {
-        rule.tool == ToolKey::native("bash")
-            && rule.scope.as_deref() == Some(scope)
-            && rule.effect == effect
-    }
-
-    fn allow_once(id: i64) -> Value {
-        serde_json::json!({
-            "id": id,
-            "result": { "outcome": { "outcome": "selected", "optionId": "allow_once" } },
-        })
-    }
-
-    #[test_case(allow_once(ANSWERED_ID), PermissionAnswer::AllowOnce ; "selected_option")]
-    #[test_case(serde_json::json!({ "id": ANSWERED_ID, "result": { "outcome": { "outcome": "cancelled" } } }), PermissionAnswer::Deny ; "cancelled_outcome")]
-    #[test_case(serde_json::json!({ "id": ANSWERED_ID, "result": { "nonsense": true } }), PermissionAnswer::Deny ; "unparsable_result")]
-    #[test_case(serde_json::json!({ "id": ANSWERED_ID, "error": { "code": -32603 } }), PermissionAnswer::Deny ; "jsonrpc_error")]
-    fn permission_answer_maps_response(raw: Value, expected: PermissionAnswer) {
-        assert_eq!(permission_answer(&raw), expected);
-    }
-
     fn drain<T>(rx: &mut UnboundedReceiver<T>) -> Vec<T> {
         iter::from_fn(|| rx.try_recv().ok()).collect()
     }
 
-    /// A session plus the ends of its channels the agent would hold, so a test
-    /// can see what reached which session.
     struct FixtureSession {
         state: SessionState,
         answer_rx: UnboundedReceiver<String>,
         input_rx: UnboundedReceiver<SessionInput>,
         cancel_rx: watch::Receiver<()>,
         model_rx: UnboundedReceiver<Model>,
-        mode_rx: UnboundedReceiver<AgentMode>,
     }
 
     fn fixture_session() -> FixtureSession {
@@ -1782,7 +1595,6 @@ mod tests {
         let (input_tx, input_rx) = unbounded_channel();
         let (cancel_tx, cancel_rx) = watch::channel(());
         let (model_tx, model_rx) = unbounded_channel();
-        let (mode_tx, mode_rx) = unbounded_channel();
         let claim = SessionClaim::fresh(&StateDir::from_path(FIXTURE_CLAIMS.path().to_path_buf()));
         let handle = InteractiveHandle {
             tool_names: Vec::new(),
@@ -1790,15 +1602,7 @@ mod tests {
             answer_tx,
             cancel_tx,
             model_tx,
-            mode_tx,
             session_id: SessionRef::from(claim.id()),
-            permissions: Arc::new(PermissionManager::new(
-                maki_config::PermissionsConfig::default(),
-                PathBuf::from(PUMP_CWD),
-                project::resolve_noninteractive(Path::new(PUMP_CWD), TrustMode::Session)
-                    .project_config,
-                Arc::default(),
-            )),
             task: AbortOnDropHandle::new(tokio::spawn(async { SessionEnd::default() })),
             spend: Arc::default(),
         };
@@ -1810,7 +1614,6 @@ mod tests {
                 commands: Arc::default(),
                 mcp_prompts: McpSnapshotReader::empty(),
                 commands_watch: None,
-                current_mode: AgentMode::Build,
                 current_model: String::new(),
                 pending: Arc::default(),
                 claim,
@@ -1819,7 +1622,6 @@ mod tests {
             input_rx,
             cancel_rx,
             model_rx,
-            mode_rx,
         }
     }
 
@@ -1831,9 +1633,7 @@ mod tests {
             prompt_slots: Arc::default(),
             defaults: SessionDefaults::default(),
             model_policy: Arc::default(),
-            plugin_rules: Arc::default(),
             trust_policy: Arc::default(),
-            yolo: false,
             on_session_end: None,
         }
     }
@@ -2002,11 +1802,11 @@ mod tests {
         &only_session(srv).pending
     }
 
-    fn permission_ask(answer_tx: Option<UnboundedSender<String>>) -> Ask {
-        Ask::Permission {
-            request_id: PARENT_TOOL_USE_ID.to_owned(),
-            answer_tx,
-        }
+    fn elicitation_answer(id: i64) -> Value {
+        serde_json::json!({
+            "id": id,
+            "result": { "action": "accept", "content": { "q1": "axum" } },
+        })
     }
 
     fn server_with_ask(ask: Ask) -> (Server, UnboundedReceiver<String>, UnboundedReceiver<Value>) {
@@ -2033,20 +1833,8 @@ mod tests {
     /// A string id no ask can ever carry, since ours are minted as numbers.
     const UNANSWERABLE_ID: &str = "not-an-id";
     const SUBAGENT_NAME: &str = "task";
-    const CHILD_TOOL_USE_IDS: [&str; 2] = ["child_write_1", "child_write_2"];
     const PERMISSION_TOOL: &str = "write";
-    const MAIN_PERMISSION_TITLE: &str = "write: /project";
-    const CHILD_PERMISSION_TITLE: &str = "task: write: /project";
-    const ESCALATION_REASON: &str = "plugin flagged this write";
-    const ESCALATED_PERMISSION_TITLE: &str = "plugin flagged this write (write: /project)";
     const TURN_ERROR: &str = "provider returned 500";
-    /// One tool id arriving from two runs of the same session. `openai_compat`
-    /// mints unique ids now, but a provider can still repeat one, and the pump
-    /// has to keep the runs apart either way.
-    const COLLIDING_TOOL_USE_ID: &str = "maki_unnamed_0";
-    /// These cover cost and transcript plumbing, not the trust-scoped wording
-    /// of permission options.
-    const PUMP_TRUSTED: bool = true;
     async fn run_pump(srv: &Server, initial_cost: Option<f64>, feed: impl FnOnce(&EventSender)) {
         let session = only_session(srv);
         let (guard, events) = maki_agent::event_stream();
@@ -2057,7 +1845,6 @@ mod tests {
             Arc::clone(&session.pending),
             PathBuf::from(PUMP_CWD),
             None,
-            PUMP_TRUSTED,
             initial_cost,
         );
         let sender = guard.sender(0);
@@ -2115,249 +1902,6 @@ mod tests {
             raw_input: Some(serde_json::json!({"path": PUMP_CWD, "content": QUEUED_TEXT})),
             output: None,
         }))
-    }
-
-    fn permission_request(tool_use_id: &str) -> AgentEvent {
-        AgentEvent::PermissionRequest {
-            id: tool_use_id.to_owned(),
-            tool: ToolKey::native(PERMISSION_TOOL),
-            scopes: vec![PUMP_CWD.to_owned()],
-            reason: None,
-        }
-    }
-
-    #[test_case(false ; "answers_reach_the_agent_that_asked_even_out_of_order")]
-    #[test_case(true ; "cancel_keeps_the_asks_a_moved_call_may_wait_on")]
-    #[tokio::test]
-    async fn concurrent_subagent_permissions(cancel: bool) {
-        let (srv, mut main_rx, mut out_rx) = test_server();
-        let children = [unbounded_channel(), unbounded_channel()];
-        run_pump(&srv, None, |sender| {
-            for ((answer_tx, _), child_id) in children.iter().zip(CHILD_TOOL_USE_IDS) {
-                let info = subagent(Some(answer_tx.clone()));
-                for event in [
-                    AgentEvent::TextDelta {
-                        text: QUEUED_TEXT.to_owned(),
-                    },
-                    permission_request(child_id),
-                ] {
-                    sender
-                        .send_envelope(Envelope {
-                            event,
-                            subagent: Some(info.clone()),
-                            run_id: 0,
-                        })
-                        .unwrap();
-                }
-            }
-            sender.send(permission_request(PARENT_TOOL_USE_ID)).unwrap();
-        })
-        .await;
-
-        let requests: Vec<_> = drain(&mut out_rx);
-        assert_eq!(
-            requests.len(),
-            3,
-            "of the subagent events only permissions reach the client"
-        );
-        for (request, title) in requests.iter().zip([
-            CHILD_PERMISSION_TITLE,
-            CHILD_PERMISSION_TITLE,
-            MAIN_PERMISSION_TITLE,
-        ]) {
-            assert_eq!(request["method"], "session/request_permission");
-            let call = &request["params"]["toolCall"];
-            assert_eq!(
-                call["toolCallId"], PARENT_TOOL_USE_ID,
-                "a child permission rides on the task call the client knows"
-            );
-            assert_eq!(call["title"], title);
-        }
-
-        if cancel {
-            handle_notification(
-                &srv,
-                "session/cancel",
-                &cancel_notification(&only_sid(&srv)),
-            );
-        }
-        for (request, option) in requests
-            .iter()
-            .zip(["reject_once", "allow_once", "allow_always"])
-            .rev()
-        {
-            handle_incoming_response(
-                &srv,
-                &serde_json::json!({
-                    "id": request["id"],
-                    "result": {"outcome": {"outcome": "selected", "optionId": option}},
-                }),
-            );
-        }
-        let mut child_rx = children.map(|(_, rx)| rx);
-        for ((rx, expected), asked_id) in child_rx
-            .iter_mut()
-            .chain([&mut main_rx])
-            .zip([
-                PermissionAnswer::Deny,
-                PermissionAnswer::AllowOnce,
-                PermissionAnswer::AllowSession,
-            ])
-            .zip(CHILD_TOOL_USE_IDS.iter().chain([&PARENT_TOOL_USE_ID]))
-        {
-            let expected = TaggedAnswer::new(*asked_id, expected).encode();
-            assert_eq!(rx.try_recv().ok(), Some(expected));
-            assert!(rx.is_empty(), "each answer is delivered only once");
-        }
-    }
-
-    /// Without a channel of its own a child's answer would land in the main
-    /// agent's, and the main agent's next wait would eat it as its own.
-    #[tokio::test]
-    async fn a_subagent_permission_without_an_answer_channel_is_never_asked() {
-        let (srv, main_rx, out_rx) = test_server();
-        run_pump(&srv, None, |sender| {
-            sender
-                .send_envelope(Envelope {
-                    event: permission_request(CHILD_TOOL_USE_IDS[0]),
-                    subagent: Some(subagent(None)),
-                    run_id: 0,
-                })
-                .unwrap();
-        })
-        .await;
-
-        assert!(out_rx.is_empty(), "the client is never asked");
-        assert!(main_rx.is_empty(), "the main agent keeps its own turn");
-        assert!(
-            pending(&srv).lock().unwrap().asks.is_empty(),
-            "nothing is left waiting for an answer"
-        );
-    }
-
-    /// Runs one permission wait the way a turn does, on the session's own
-    /// answer channel. Whatever is queued when this is called is what the
-    /// waiter finds, which is the shape of the bug: answers outlive the turn
-    /// that asked for them.
-    async fn wait_for_permission(
-        srv: &Server,
-        answer_rx: &AsyncMutex<UnboundedReceiver<String>>,
-        request_id: &str,
-    ) -> Result<(), PermissionError> {
-        let session = only_session(srv);
-        let (guard, _events) = maki_agent::event_stream();
-        let event_tx = guard.sender(0);
-        session
-            .handle
-            .permissions
-            .enforce(
-                &ToolKey::native(NEXT_TURN_TOOL),
-                &PermissionScopes::single(NEXT_TURN_SCOPE.to_owned()),
-                None,
-                &event_tx,
-                Some(answer_rx),
-                request_id,
-                &CancelToken::none(),
-                None,
-                None,
-                None,
-            )
-            .await
-            // No layers here, so nothing can have answered in a plugin's name.
-            .map(|_| ())
-    }
-
-    fn queue_answer(srv: &Server, request_id: &str, answer: PermissionAnswer) {
-        only_session(srv)
-            .handle
-            .answer_tx
-            .send(TaggedAnswer::new(request_id, answer).encode())
-            .unwrap();
-    }
-
-    fn next_turn_is_allowed(srv: &Server) -> bool {
-        matches!(
-            only_session(srv).handle.permissions.check(
-                &ToolKey::native(NEXT_TURN_TOOL),
-                NEXT_TURN_SCOPE,
-                None
-            ),
-            PermissionCheck::Allowed
-        )
-    }
-
-    /// The race the ids exist for: the cancel lands while the permission
-    /// envelope is still queued in the pump, so the pump still asks and the
-    /// client answers it for real. With nobody parked, that answer waits in
-    /// the channel for the next turn.
-    #[tokio::test]
-    async fn an_answer_for_a_cancelled_ask_is_not_consumed_by_the_next_turn() {
-        let (srv, answer_rx, mut out_rx) = test_server();
-        let answer_rx = AsyncMutex::new(answer_rx);
-        handle_notification(
-            &srv,
-            "session/cancel",
-            &cancel_notification(&only_sid(&srv)),
-        );
-        run_pump(&srv, None, |sender| {
-            sender.send(permission_request(PARENT_TOOL_USE_ID)).unwrap();
-        })
-        .await;
-
-        let request = out_rx.try_recv().expect("the pump still asked the client");
-        handle_incoming_response(
-            &srv,
-            &serde_json::json!({
-                "id": request["id"],
-                "result": {"outcome": {"outcome": "selected", "optionId": "allow_always"}},
-            }),
-        );
-
-        queue_answer(&srv, NEXT_TURN_TOOL_USE_ID, PermissionAnswer::Deny);
-        let outcome = wait_for_permission(&srv, &answer_rx, NEXT_TURN_TOOL_USE_ID).await;
-
-        assert!(outcome.is_err(), "{STALE_ALLOW}");
-        assert!(!next_turn_is_allowed(&srv), "{STALE_ALLOW}");
-        assert!(
-            answer_rx.into_inner().is_empty(),
-            "the stale answer was dropped, not left"
-        );
-    }
-
-    /// A mismatched answer is dropped without ending the wait: the tool is
-    /// still blocked on the ask the user was shown, and only that ask's answer
-    /// may end it.
-    #[tokio::test]
-    async fn an_answer_naming_another_ask_is_discarded_and_the_wait_continues() {
-        let (srv, answer_rx, ..) = test_server();
-        let answer_rx = AsyncMutex::new(answer_rx);
-        queue_answer(&srv, PARENT_TOOL_USE_ID, PermissionAnswer::Deny);
-        queue_answer(&srv, NEXT_TURN_TOOL_USE_ID, PermissionAnswer::AllowOnce);
-
-        let outcome = wait_for_permission(&srv, &answer_rx, NEXT_TURN_TOOL_USE_ID).await;
-
-        assert!(
-            outcome.is_ok(),
-            "the deny named another ask and must not have ended this wait"
-        );
-        assert!(
-            answer_rx.into_inner().is_empty(),
-            "both answers were taken off the queue"
-        );
-    }
-
-    #[test_case(PermissionAnswer::AllowSession, true ; "allow_applies_the_decision")]
-    #[test_case(PermissionAnswer::Deny, false ; "deny_applies_the_decision")]
-    #[tokio::test]
-    async fn a_matching_answer_is_applied(answer: PermissionAnswer, allowed: bool) {
-        let (srv, answer_rx, ..) = test_server();
-        let answer_rx = AsyncMutex::new(answer_rx);
-        queue_answer(&srv, NEXT_TURN_TOOL_USE_ID, answer);
-
-        let outcome = wait_for_permission(&srv, &answer_rx, NEXT_TURN_TOOL_USE_ID).await;
-
-        assert_eq!(outcome.is_ok(), allowed);
-        assert_eq!(next_turn_is_allowed(&srv), allowed);
     }
 
     /// The close marker rides the same FIFO as the events, so a turn still
@@ -2428,14 +1972,13 @@ mod tests {
                 })
                 .unwrap();
             sender.send(write_tool_start(PARENT_TOOL_USE_ID)).unwrap();
-            sender.send(permission_request(PARENT_TOOL_USE_ID)).unwrap();
             sender.send(done_event()).unwrap();
         })
         .await;
 
         let wire: Vec<Value> = drain(&mut out_rx);
         let text = serde_json::to_value(translate::text_delta(QUEUED_TEXT)).unwrap();
-        assert_eq!(wire.len(), 5, "{wire:?}");
+        assert_eq!(wire.len(), 4, "{wire:?}");
         let card = &wire[0]["params"]["update"];
         assert_eq!(card["sessionUpdate"], "tool_call");
         assert_eq!(card["title"], NOTICE_LINE);
@@ -2445,13 +1988,8 @@ mod tests {
             wire[2]["params"]["update"]["sessionUpdate"],
             "tool_call_update"
         );
-        assert_eq!(wire[3]["method"], "session/request_permission");
-        assert_eq!(
-            wire[3]["params"]["toolCall"]["title"],
-            MAIN_PERMISSION_TITLE
-        );
-        assert_eq!(wire[4]["id"], PROMPT_ID);
-        assert_eq!(wire[4]["result"]["stopReason"], "end_turn");
+        assert_eq!(wire[3]["id"], PROMPT_ID);
+        assert_eq!(wire[3]["result"]["stopReason"], "end_turn");
     }
 
     /// Clients only prompt a login on `auth_required`, so a rejected credential
@@ -2479,93 +2017,6 @@ mod tests {
         assert_eq!(answer["error"]["data"], TURN_ERROR);
         let shows_cause = answer["error"]["message"] == TURN_ERROR;
         assert_eq!(shows_cause, !auth);
-    }
-
-    /// A cached input holds the whole file a `write` is about to lay down, and
-    /// this pump lives as long as the session does, so a turn that died on a
-    /// provider error has to let go of it just like a turn that finished.
-    #[test_case(None, true ; "a_live_turn_shows_the_file_its_tool_call_named")]
-    #[test_case(Some(done_event()), false ; "a_finished_turn_releases_its_tool_inputs")]
-    #[test_case(Some(AgentEvent::Error { message: TURN_ERROR.to_owned(), auth: false, totals: RunTotals::default() }), false ; "a_failed_turn_releases_its_tool_inputs")]
-    #[tokio::test]
-    async fn a_terminal_event_releases_the_turns_tool_inputs(
-        terminal: Option<AgentEvent>,
-        keeps_input: bool,
-    ) {
-        let (srv, .., mut out_rx) = test_server();
-        run_pump(&srv, None, |sender| {
-            sender.send(write_tool_start(PARENT_TOOL_USE_ID)).unwrap();
-            if let Some(event) = terminal {
-                sender.send(event).unwrap();
-            }
-            sender.send(permission_request(PARENT_TOOL_USE_ID)).unwrap();
-        })
-        .await;
-
-        let request = drain(&mut out_rx)
-            .pop()
-            .expect("the permission request reaches the client");
-        let call = &request["params"]["toolCall"];
-        assert_eq!(request["method"], "session/request_permission");
-        assert_eq!(call["title"], MAIN_PERMISSION_TITLE);
-        assert_eq!(!call["rawInput"].is_null(), keeps_input, "{request}");
-    }
-
-    /// Ids are only unique inside one run, so a child can ask about a call whose
-    /// id the parent already cached. The dialog has to stay title only, or it
-    /// would name a file the subagent is not touching.
-    #[tokio::test]
-    async fn a_subagent_permission_ignores_a_colliding_cached_input() {
-        let (srv, .., mut out_rx) = test_server();
-        let (answer_tx, _answer_rx) = unbounded_channel();
-        run_pump(&srv, None, |sender| {
-            sender
-                .send(write_tool_start(COLLIDING_TOOL_USE_ID))
-                .unwrap();
-            sender
-                .send_envelope(Envelope {
-                    event: permission_request(COLLIDING_TOOL_USE_ID),
-                    subagent: Some(subagent(Some(answer_tx))),
-                    run_id: 0,
-                })
-                .unwrap();
-        })
-        .await;
-
-        let request = drain(&mut out_rx)
-            .pop()
-            .expect("the permission request reaches the client");
-        let call = &request["params"]["toolCall"];
-        assert_eq!(request["method"], "session/request_permission");
-        assert_eq!(call["toolCallId"], PARENT_TOOL_USE_ID);
-        assert_eq!(call["title"], CHILD_PERMISSION_TITLE);
-        for field in ["kind", "locations", "rawInput", "content"] {
-            assert!(call[field].is_null(), "{field} must stay unset: {request}");
-        }
-    }
-
-    #[test_case(Some(ESCALATION_REASON), ESCALATED_PERMISSION_TITLE ; "a_plugin_reason_leads_the_title")]
-    #[test_case(None, MAIN_PERMISSION_TITLE ; "no_reason_keeps_the_plain_title")]
-    #[tokio::test]
-    async fn permission_title_carries_the_escalation_reason(reason: Option<&str>, title: &str) {
-        let (srv, .., mut out_rx) = test_server();
-        run_pump(&srv, None, |sender| {
-            sender
-                .send(AgentEvent::PermissionRequest {
-                    id: PARENT_TOOL_USE_ID.to_owned(),
-                    tool: ToolKey::native(PERMISSION_TOOL),
-                    scopes: vec![PUMP_CWD.to_owned()],
-                    reason: reason.map(str::to_owned),
-                })
-                .unwrap();
-        })
-        .await;
-
-        let request = out_rx
-            .try_recv()
-            .expect("the permission request reaches the client");
-        assert_eq!(request["method"], "session/request_permission");
-        assert_eq!(request["params"]["toolCall"]["title"], title);
     }
 
     /// A resumed session opens with a bill, and subagent turns spend against it
@@ -2787,20 +2238,8 @@ mod tests {
         );
     }
 
-    fn switched(
-        model_rx: &mut UnboundedReceiver<Model>,
-        mode_rx: &mut UnboundedReceiver<AgentMode>,
-    ) -> bool {
-        model_rx.try_recv().is_ok() || mode_rx.try_recv().is_ok()
-    }
-
-    #[test_case("session/set_mode", set_mode_request ; "a_mode_switch")]
-    #[test_case("session/set_config_option", set_model_request ; "a_model_switch")]
     #[tokio::test]
-    async fn a_switch_reaches_only_the_session_it_names(
-        method: &str,
-        request: fn(&SessionId) -> Value,
-    ) {
+    async fn a_model_switch_reaches_only_the_session_it_names() {
         let (mut srv, mut out_rx) = empty_server();
         let mut other = fixture_session();
         let mut named = fixture_session();
@@ -2809,27 +2248,19 @@ mod tests {
 
         handle_request(
             &mut srv,
-            method,
+            "session/set_config_option",
             RequestId::Number(REQUEST_ID),
-            &request(&named_sid),
+            &set_model_request(&named_sid),
             &fixture_settings(),
         )
         .await;
 
         let answer = drain(&mut out_rx).pop().expect(REQUEST_ANSWERED);
         assert!(answer["result"].is_object(), "{answer}");
-        assert!(
-            switched(&mut named.model_rx, &mut named.mode_rx),
-            "{NAMED_SESSION_REACHED}"
-        );
-        assert!(
-            !switched(&mut other.model_rx, &mut other.mode_rx),
-            "{OTHER_SESSIONS_UNTOUCHED}"
-        );
+        assert!(named.model_rx.try_recv().is_ok(), "{NAMED_SESSION_REACHED}");
+        assert!(other.model_rx.try_recv().is_err(), "{OTHER_SESSIONS_UNTOUCHED}");
     }
 
-    /// Ask ids are minted for the whole process, so the answer has to find
-    /// the session that asked, not whichever one is open.
     #[tokio::test]
     async fn an_answer_reaches_the_session_that_asked() {
         let (mut srv, _out_rx) = empty_server();
@@ -2841,16 +2272,13 @@ mod tests {
             .lock()
             .unwrap()
             .asks
-            .insert(ANSWERED_ID, permission_ask(None));
+            .insert(ANSWERED_ID, Ask::Elicitation);
         install(&mut srv, other.state);
         install(&mut srv, asker.state);
 
-        handle_incoming_response(&srv, &allow_once(ANSWERED_ID));
+        handle_incoming_response(&srv, &elicitation_answer(ANSWERED_ID));
 
-        assert_eq!(
-            asker.answer_rx.try_recv().ok(),
-            Some(TaggedAnswer::new(PARENT_TOOL_USE_ID, PermissionAnswer::AllowOnce).encode())
-        );
+        assert!(asker.answer_rx.try_recv().is_ok());
         assert!(other.answer_rx.is_empty(), "{OTHER_SESSIONS_UNTOUCHED}");
     }
 
@@ -2865,12 +2293,12 @@ mod tests {
             .lock()
             .unwrap()
             .asks
-            .insert(ANSWERED_ID, permission_ask(None));
+            .insert(ANSWERED_ID, Ask::Elicitation);
         install(&mut srv, other.state);
         let closed_sid = install(&mut srv, closed.state);
 
         close_session(&mut srv, &closed_sid, SessionEndReason::Delete).await;
-        handle_incoming_response(&srv, &allow_once(ANSWERED_ID));
+        handle_incoming_response(&srv, &elicitation_answer(ANSWERED_ID));
         finish_teardowns(&mut srv).await;
 
         assert!(closed.answer_rx.try_recv().is_err(), "{CLOSED_ASK_DROPPED}");
@@ -2990,7 +2418,6 @@ mod tests {
             Arc::clone(&srv.sessions[&sid].pending),
             PathBuf::from(PUMP_CWD),
             None,
-            PUMP_TRUSTED,
             None,
         );
         srv.sessions.get_mut(&sid).expect(SESSION_INSTALLED).pump = AbortOnDropHandle::new(pump);
@@ -3285,18 +2712,17 @@ mod tests {
     #[test_case(Value::from(UNANSWERABLE_ID), false ; "an_id_matching_no_ask_answers_nothing")]
     #[tokio::test]
     async fn a_response_is_delivered_whatever_shape_its_id_has(id: Value, delivered: bool) {
-        let (srv, mut answer_rx, ..) = server_with_ask(permission_ask(None));
+        let (srv, mut answer_rx, ..) = server_with_ask(Ask::Elicitation);
 
         handle_incoming_response(
             &srv,
             &serde_json::json!({
                 "id": id,
-                "result": { "outcome": { "outcome": "selected", "optionId": "allow_once" } },
+                "result": { "action": "accept", "content": { "q1": "axum" } },
             }),
         );
 
-        let answered = TaggedAnswer::new(PARENT_TOOL_USE_ID, PermissionAnswer::AllowOnce).encode();
-        assert_eq!(answer_rx.try_recv().ok(), delivered.then_some(answered));
+        assert_eq!(answer_rx.try_recv().is_ok(), delivered);
         assert_eq!(
             pending(&srv)
                 .lock()
@@ -3310,18 +2736,15 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_outstanding_request_id_is_answered() {
-        let (srv, mut answer_rx, ..) = server_with_ask(permission_ask(None));
+        let (srv, mut answer_rx, ..) = server_with_ask(Ask::Elicitation);
 
-        handle_incoming_response(&srv, &allow_once(UNKNOWN_ID));
+        handle_incoming_response(&srv, &elicitation_answer(UNKNOWN_ID));
         assert!(answer_rx.is_empty(), "an unknown id is dropped");
 
-        handle_incoming_response(&srv, &allow_once(ANSWERED_ID));
-        assert_eq!(
-            answer_rx.try_recv().ok(),
-            Some(TaggedAnswer::new(PARENT_TOOL_USE_ID, PermissionAnswer::AllowOnce).encode())
-        );
+        handle_incoming_response(&srv, &elicitation_answer(ANSWERED_ID));
+        assert!(answer_rx.try_recv().is_ok());
 
-        handle_incoming_response(&srv, &allow_once(ANSWERED_ID));
+        handle_incoming_response(&srv, &elicitation_answer(ANSWERED_ID));
         assert!(
             answer_rx.is_empty(),
             "a replayed answer cannot land on the next request"

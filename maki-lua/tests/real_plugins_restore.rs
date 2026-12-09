@@ -430,7 +430,6 @@ fn exec_live(host: &PluginHost, reg: &ToolRegistry, tool: &str, input: Value) ->
     let (tx, mut rx) = unbounded_channel();
     let event_tx = maki_agent::EventSender::new(tx, 0);
     let mut ctx = maki_agent::tools::test_support::stub_ctx_with(
-        &maki_agent::AgentMode::Build,
         Some(&event_tx),
         Some(LIVE_TOOL_USE_ID),
     );
@@ -605,7 +604,7 @@ fn todo_write_toggle_action_hides_a_shown_panel() {
     let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
     host.load_source(TODO_TOOL, TODO_SRC).unwrap();
     let input = json!({ "todos": [{ "content": TODO_ITEM, "status": "in_progress" }] });
-    let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    let mut ctx = maki_agent::tools::test_support::stub_ctx();
     ctx.session_id = Some(session_ref());
     let tool = &reg.get(TODO_TOOL).unwrap().tool;
     runtime().block_on(tool.parse(&input).unwrap().execute(&ctx));
@@ -684,7 +683,7 @@ fn todo_panel_opens_in_the_tab_of_each_writing_session() {
     let tool = &reg.get(TODO_TOOL).unwrap().tool;
 
     for session in sessions {
-        let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+        let mut ctx = maki_agent::tools::test_support::stub_ctx();
         ctx.session_id = Some(SessionRef::from_id(session));
         runtime().block_on(tool.parse(&input).unwrap().execute(&ctx));
     }

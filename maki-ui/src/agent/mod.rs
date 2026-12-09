@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use maki_agent::mcp::McpSession;
-use maki_agent::permissions::PermissionManager;
 use maki_agent::session::Resumed;
 use maki_agent::{
     AgentConfig, AgentSeed, CancelMap, Envelope, HistorySnapshot, HostPrompt, McpCommand,
@@ -64,7 +63,6 @@ impl AgentDeps {
         model_slot: &Arc<ArcSwap<ModelSlot>>,
         config: AgentConfig,
         tool_output_lines: ToolOutputLines,
-        permissions: &Arc<PermissionManager>,
     ) -> AgentSeed {
         let mcp = self
             .mcp_handle
@@ -75,7 +73,6 @@ impl AgentDeps {
             Arc::clone(model_slot),
             config,
             tool_output_lines,
-            Arc::clone(permissions),
             mcp,
             self.timeouts,
             Arc::clone(&self.model_policy),
@@ -108,11 +105,10 @@ impl AgentHandles {
         resumed: Resumed,
         config: AgentConfig,
         tool_output_lines: ToolOutputLines,
-        permissions: &Arc<PermissionManager>,
         lua_handle: EventHandle,
         deps: AgentDeps,
     ) -> Self {
-        let seed = deps.seed(&resumed, model_slot, config, tool_output_lines, permissions);
+        let seed = deps.seed(&resumed, model_slot, config, tool_output_lines);
         spawn_agent_internal(unbounded_channel(), seed, resumed, lua_handle, deps, false)
     }
 
@@ -144,7 +140,7 @@ impl AgentHandles {
     /// setting never has to remember to.
     pub(crate) fn publish_chat_settings(&self, app: &App) {
         if let Some(seed) = self.mailbox.seed() {
-            seed.set_chat_settings(app.request_options(), &app.agent_mode());
+            seed.set_chat_settings(app.request_options());
         }
     }
 
@@ -196,13 +192,7 @@ impl AgentHandles {
             frame: app.state.session.frame().cloned(),
             session: None,
         };
-        let seed = self.deps.seed(
-            &resumed,
-            model_slot,
-            config,
-            tool_output_lines,
-            &app.permissions,
-        );
+        let seed = self.deps.seed(&resumed, model_slot, config, tool_output_lines);
         let new = spawn_agent_internal(
             (
                 self.agent_tx.clone(),
@@ -326,14 +316,11 @@ mod tests {
     mod background_e2e;
 
     use std::panic::panic_any;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::Instant;
 
-    use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
-    use maki_agent::{AgentEvent, AgentInput, AgentMode, AgentSeed, InputSource};
-    use maki_config::PermissionsConfig;
-    use maki_config::project::{self, TrustMode};
+    use maki_agent::{AgentEvent, AgentInput, AgentSeed, InputSource};
     use maki_lua::test_support::wait_next;
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
@@ -348,7 +335,6 @@ mod tests {
 
     use super::shared_queue::{QueueItem, QueuedInput};
     use super::*;
-    use crate::app::Mode;
     use crate::app::tests::enter_runtime;
 
     const LONG_TIMEOUT: Duration = Duration::from_secs(60);
@@ -438,12 +424,6 @@ mod tests {
         model_slot: &Arc<ArcSwap<ModelSlot>>,
         initial_history: Vec<Message>,
     ) -> AgentHandles {
-        let permissions = Arc::new(PermissionManager::new(
-            PermissionsConfig::default(),
-            PathBuf::from("/tmp"),
-            project::resolve_noninteractive(Path::new("/tmp"), TrustMode::Session).project_config,
-            Arc::default(),
-        ));
         AgentHandles::spawn(
             model_slot,
             Resumed {
@@ -452,7 +432,6 @@ mod tests {
             },
             AgentConfig::default(),
             ToolOutputLines::default(),
-            &permissions,
             EventHandle::disconnected_for_test(),
             test_deps(),
         )
@@ -549,7 +528,6 @@ mod tests {
             text: text.into(),
             input: AgentInput {
                 message: text.into(),
-                mode: AgentMode::default(),
                 images: Vec::new(),
                 preamble: Vec::new(),
                 earlier: Vec::new(),
@@ -790,26 +768,17 @@ mod tests {
         assert_eq!(observed, restored);
     }
 
-    /// A monitor can prompt before the user sends anything, so the seed has to
-    /// know whether the chat plans, and its effort, from the moment the loop
-    /// exists.
-    /// `/new` and loads respawn under a new id with no settings to inherit.
     #[test]
     fn a_respawned_seed_starts_with_the_chat_settings() {
         let _runtime = enter_runtime();
         let (mut handles, model_slot) = stub_spawn();
         let mut app = crate::app::tests::test_app();
-        app.set_mode(Mode::Plan);
         app.state.thinking = ThinkingConfig::Adaptive;
 
         respawn(&mut handles, &model_slot, &mut app);
         let id = app.state.session.id;
         let seed = AgentSeed::live(id).expect(SEED_NOT_LIVE);
         assert_eq!(seed.chat_opts(), app.request_options());
-        assert_eq!(
-            AgentSeed::background_write_block(id).as_deref(),
-            Some(BACKGROUND_PLAN_WRITE_DENIED)
-        );
     }
 
     #[tokio::test]

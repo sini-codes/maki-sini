@@ -22,7 +22,6 @@ use super::{
     NoticeDetail, PluginItemRole, ToolRole, ToolStatus, code_view::SectionFlags,
 };
 use crate::animation::spinner_str;
-use crate::components::keybindings::key;
 use crate::markdown::{hr_line, plain_lines, text_to_lines, truncate_output};
 use crate::render_worker::RenderWorker;
 use crate::selection::{DocPos, RowPos, Selection};
@@ -2077,13 +2076,6 @@ fn build_message_lines(
         lines.push(Line::from(Span::styled(
             pp.to_owned(),
             theme::current().plan_path,
-        )));
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{} to open in editor ($VISUAL / $EDITOR)",
-                key::OPEN_EDITOR.label
-            ),
-            theme::current().tool_dim,
         )));
     }
     lines

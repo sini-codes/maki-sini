@@ -12,8 +12,6 @@ use crate::components::file_picker::UNREADABLE_DIR_MSG;
 use crate::components::keybindings::key as kb;
 use crate::components::lua_float::CURSOR_STYLE_NAME;
 use crate::components::messages::{ClickOutcome, ScrollPos};
-use crate::components::permission_prompt::ProjectAnswers;
-use crate::components::plan_form::builtin_menu;
 use crate::components::rewind_picker::RewindEntry;
 use crate::components::split_layout::MIN_CHAT_ROWS;
 use crate::components::usage_modal::{ProviderQuota, UsageFetchState};
@@ -32,20 +30,17 @@ use arc_swap::ArcSwap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use maki_agent::agent::TranscriptError;
 use maki_agent::command::{CommandScope, CustomCommand};
-use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, PermissionManager};
 use maki_agent::session::NOTHING_TO_STORE;
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{
-    AgentMode, BackgroundNotice, BufferSnapshot, CallRecord, Cutter, DoneReason, EndReason,
+    BackgroundNotice, BufferSnapshot, CallRecord, Cutter, DoneReason, EndReason,
     HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg, McpPromptInfo,
     McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunTotals, SessionControl,
     SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo, TaskLabel,
     ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent, result_notice,
 };
-use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
-use maki_config::{
-    Effect, PermissionRule, PermissionsConfig, PluginsConfig, ThinkingDisplay, ToolKey, UiConfig,
-};
+use maki_config::project::{TrustQuestion, TrustState};
+use maki_config::{PluginsConfig, ThinkingDisplay, UiConfig};
 use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
     HintWriterHandle, RequestProbe, TestBinding, hint_writer_pair, keymap_reader_from,
@@ -55,7 +50,7 @@ use maki_lua::{
     Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntry, HintReader,
     InputRequest, InputRulesReader, InputSubmit, KeybindTicket, KeymapReader, LuaCommandInfo,
     LuaCommandReader, Missing, PASTE, PackCommand, PackPlan, PackPreparation, PackReport,
-    Permission, PlanActionOutcome, PluginHost, PluginPermissions, SegmentEntry, SessionEndReason,
+    Permission, PluginHost, PluginPermissions, SegmentEntry, SessionEndReason,
     Split, TextEdit, UiAction, WinCommand, WinEvent,
 };
 use maki_providers::provider::ProviderStatus;
@@ -104,7 +99,6 @@ const PACKUPDATE: &str = "/packupdate";
 const PACK_NAME: &str = "demo";
 const PACKDEL_USAGE: &str = "/packdel: name a package, or pass ++all";
 const PACK_FAILURES: &str = "first; second";
-const PACK_REVIEW_PROMPT: &str = "Apply these package changes?";
 pub(crate) const RESEARCH_NAME: &str = "research";
 const SUB_TOOL_ID: &str = "sub_t1";
 const TOOL_OUTPUT_LINE: &str = "hello from the subagent";
@@ -134,26 +128,9 @@ const THINKING_SHOWN: &str = "thinking_shown";
 const FIXED_ADAPTIVE_PROVIDER: &str = "xai";
 const MODEL_CHANGED_EVENT: &str = "ModelChanged";
 const INPUT_CHANGED_EVENT: &str = "InputChanged";
-const PLAN_READY_EVENT: &str = "PlanReady";
 const MODE_CHANGED_EVENT: &str = "ModeChanged";
 const NORMAL_MODE_TEXT: &str = "ab\\";
 const PASTED: &str = "pasted ";
-const PLAN_DRAFT_PATH: &str = "/tmp/plan.md";
-const PLAN_FILE_NAME: &str = "plan.md";
-const PLAN_V1: &str = "# Plan\n\n- step one";
-const PLAN_V2: &str = "# Plan\n\n- step two";
-const TURN_FAILED: &str = "the provider went away";
-/// The draft of the session a tab switch loads, which is not the one the
-/// abandoned pick was made against.
-const OTHER_PLAN_DRAFT_NAME: &str = "other-plan.md";
-const OTHER_PLAN_TEXT: &str = "the loaded session's own plan";
-const PLUGIN_ROW_LABEL: &str = "Commit and implement";
-const PLUGIN_ROW_ID: &str = "commit_and_implement";
-const PLUGIN_ROW_OWNER: &str = "planner";
-const PLAN_MENU_GENERATION: u64 = 7;
-/// Far enough from now that a deadline built from it is plainly in the future
-/// or plainly in the past, without any test having to wait for a clock.
-const WAIT_AHEAD: Duration = Duration::from_secs(60);
 const WALK_TIMEOUT: Duration = Duration::from_secs(5);
 const CURSOR_ON_INPUT: &str = "the focused input box reports its caret for the cursor";
 const OVERLAY_TAKES_THE_CURSOR: &str = "an overlay unfocuses the input box, so no cell is a cursor";
@@ -163,7 +140,6 @@ const TEST_MODEL_SPEC: &str = "test-model";
 const TEST_CWD: &str = "/tmp/test";
 const DOCUMENT_TEXT: &str = "moved in from another maki";
 const UNKNOWN_THINKING: &str = "lukewarm";
-const PERMISSIONS_CWD: &str = "/tmp";
 /// The rewind fixture holds a few dozen bytes of chat, far below this, so it
 /// doubles as the window the gauge is allowed to land in.
 const SMALL_HISTORY: u32 = 1_000;
@@ -174,8 +150,6 @@ const MULTIBYTE_ERROR_CHAR: &str = "é";
 const TRUST: &str = "/trust";
 const GATED_INIT_SOURCE: &str = "-- shipped by the project";
 const PREVIOUS_ANSWER: &str = "Previous answer to select";
-const FIRST_ASK: &str = "ask-a";
-const SECOND_ASK: &str = "ask-b";
 const OTHER_SESSION_ID: &str = "11111111-1111-1111-1111-111111111111";
 const EDIT_PLUGIN: &str = "completion";
 const CD_TARGET_DIR: &str = "other";
@@ -199,20 +173,7 @@ fn build_app_with_lua(
     lua_commands: LuaCommandReader,
 ) -> App {
     let tab = OpenSession::fresh(TEST_MODEL_SPEC, TEST_CWD, &dir);
-    build_app_with_session(dir, writer, lua_commands, tab, test_permissions(false))
-}
-
-fn test_permissions(yolo: bool) -> Arc<PermissionManager> {
-    Arc::new(PermissionManager::new(
-        PermissionsConfig {
-            yolo,
-            ..Default::default()
-        },
-        PathBuf::from(PERMISSIONS_CWD),
-        project::resolve_noninteractive(Path::new(PERMISSIONS_CWD), TrustMode::Session)
-            .project_config,
-        Arc::default(),
-    ))
+    build_app_with_session(dir, writer, lua_commands, tab)
 }
 
 fn build_app_with_session(
@@ -220,7 +181,6 @@ fn build_app_with_session(
     writer: Arc<StorageWriter>,
     lua_commands: LuaCommandReader,
     tab: OpenSession,
-    permissions: Arc<PermissionManager>,
 ) -> App {
     // Mirrors the event loop, where the session's own spec decides and the
     // startup model catches one that will not resolve.
@@ -240,7 +200,6 @@ fn build_app_with_session(
         writer,
         UiConfig::default(),
         100,
-        permissions,
         Arc::from([]),
         maki_lua::EventHandle::disconnected_for_test(),
     )
@@ -258,19 +217,13 @@ pub(crate) fn enter_runtime() -> EnterGuard<'static> {
 }
 
 pub(crate) fn test_app() -> App {
-    spawned_app(
-        tmp_tab(AppSession::new(TEST_MODEL_SPEC, TEST_CWD)),
-        test_permissions(false),
-    )
+    spawned_app(tmp_tab(AppSession::new(TEST_MODEL_SPEC, TEST_CWD)))
 }
 
-/// A tab the way `Ctrl-N` and a resume build one. `App::new` takes the session
-/// plus a fork of the prototype manager, and everything the permissions do has
-/// to come back out of that meta.
-fn spawned_app(tab: OpenSession, permissions: Arc<PermissionManager>) -> App {
+fn spawned_app(tab: OpenSession) -> App {
     let dir = tmp_state();
     let writer = Arc::new(test_writer(dir.clone()));
-    let mut app = build_app_with_session(dir, writer, LuaCommandReader::empty(), tab, permissions);
+    let mut app = build_app_with_session(dir, writer, LuaCommandReader::empty(), tab);
     let (shared_queue, _rx, _notify_rx) = shared_queue::queue();
     app.queue.set_shared(shared_queue);
     app
@@ -782,39 +735,6 @@ fn reset_session_clears_exit_request_source() {
     assert_eq!(app.exit_request, ExitRequest::None);
 }
 
-#[test]
-fn toggle_mode_state_machine() {
-    let tab = |app: &mut App| app.update(Msg::Key(key(KeyCode::Tab)));
-
-    let mut app = test_app();
-    assert_eq!(app.state.mode, Mode::Build);
-
-    tab(&mut app);
-    assert_eq!(app.state.mode, Mode::Plan);
-    let first_path = app.state.plan.path().unwrap().to_path_buf();
-    assert!(first_path.to_str().unwrap().contains("plans"));
-
-    tab(&mut app);
-    assert_eq!(app.state.mode, Mode::Build);
-    assert!(!app.state.plan.is_ready());
-
-    tab(&mut app);
-    assert_eq!(app.state.mode, Mode::Plan);
-    assert_eq!(app.state.plan.path().unwrap(), first_path);
-
-    app.state.plan.offer(PLAN_V1);
-    tab(&mut app);
-    assert_eq!(app.state.mode, Mode::Build);
-    assert!(app.state.plan.is_ready());
-    assert_eq!(app.state.plan.path().unwrap(), first_path);
-
-    app.state.mode = Mode::Build;
-    app.status = Status::Streaming;
-    app.run_id = 1;
-    tab(&mut app);
-    assert_eq!(app.state.mode, Mode::Plan);
-    assert_eq!(app.state.plan.path().unwrap(), first_path);
-}
 
 #[test]
 fn altgr_chars_not_swallowed_by_ctrl_handler() {
@@ -1038,14 +958,6 @@ fn streaming_app_without_queue() -> App {
     app
 }
 
-fn session_rule() -> PermissionRule {
-    PermissionRule {
-        tool: ToolKey::parse("bash").unwrap(),
-        scope: None,
-        effect: Effect::Allow,
-    }
-}
-
 fn queued_msg(text: &str) -> QueuedMessage {
     QueuedMessage {
         text: text.into(),
@@ -1172,12 +1084,11 @@ fn session_reset_names_the_session_that_ended() {
 }
 
 #[test]
-fn reset_session_clears_plan() {
+fn reset_session_clears_state() {
     let mut app = test_app();
     app.state.token_usage.input = 500;
     app.chats[0].context_size = 1000;
     app.state.mode = Mode::Build;
-    app.state.plan = restored_plan("plan.md");
     app.queue_and_notify(queued_msg("q"));
     app.queue.set_focus_at(0);
     app.help_modal.toggle();
@@ -1189,7 +1100,6 @@ fn reset_session_clears_plan() {
     assert_eq!(app.state.token_usage.input, 0);
     assert_eq!(app.chats[0].context_size, 0);
     assert_eq!(app.state.mode, Mode::Build);
-    assert_eq!(app.state.plan, PlanState::None);
     assert!(app.queue.is_empty());
     assert!(app.recoverable_queue.is_empty());
     assert_eq!(app.chats.len(), 1);
@@ -1201,23 +1111,15 @@ fn reset_session_clears_plan() {
     assert!(!app.btw_modal.is_open());
 }
 
-/// A new session inheriting the plan path, the draft or the queue of the one it
-/// started from would take over work it never did, and the checkpoint here is
-/// what puts all of that in the old session's meta. The whole meta is asserted,
-/// so a field that starts riding along cannot slip by.
 #[test]
 fn blank_session_carries_the_settings_that_outlive_a_turn() {
     let mut app = test_app();
     app.state.thinking = ThinkingConfig::Effort(Effort::High);
     app.state.fast = true;
     app.state.workflow = true;
-    app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan("plan.md");
     app.state.context_size = MEASURED_CONTEXT;
     app.input_box.set_input("half a thought");
     app.queue_and_notify(queued_msg("q"));
-    app.permissions.load_session_rules(vec![session_rule()]);
-    app.permissions.set_session_yolo(Some(true));
     app.checkpoint();
 
     let session = app.blank_session().session;
@@ -1225,13 +1127,12 @@ fn blank_session_carries_the_settings_that_outlive_a_turn() {
     assert_eq!(
         session.meta,
         SessionMeta {
-            mode: Some(StoredMode::Plan),
+            mode: Some(StoredMode::Build),
             thinking: Some(StoredThinking::Effort {
                 level: Effort::High
             }),
             fast: true,
             workflow: true,
-            yolo: Some(true),
             ..Default::default()
         }
     );
@@ -1240,16 +1141,12 @@ fn blank_session_carries_the_settings_that_outlive_a_turn() {
     assert_eq!(session.cwd, app.state.session.cwd);
 }
 
-/// `maki.session.new` lays its document over this same blank session, so a
-/// plugin's "new session" starts where `Ctrl-N` would. A blank one keeps the
-/// tab's yolo like `Ctrl-N` does, and a conversation never brings it along.
-#[test_case(Vec::new(), Some(true) ; "blank_keeps_yolo")]
-#[test_case(vec![Message::user(DOCUMENT_TEXT.into())], None ; "conversation_drops_yolo")]
-fn a_plugin_made_session_starts_from_the_focused_tab(messages: Vec<Message>, yolo: Option<bool>) {
+#[test_case(Vec::new() ; "blank")]
+#[test_case(vec![Message::user(DOCUMENT_TEXT.into())] ; "conversation")]
+fn a_plugin_made_session_starts_from_the_focused_tab(messages: Vec<Message>) {
     let mut app = test_app();
     app.state.fast = true;
     app.state.workflow = true;
-    app.permissions.set_session_yolo(Some(true));
     let transcript = Transcript {
         messages,
         ..Default::default()
@@ -1261,7 +1158,6 @@ fn a_plugin_made_session_starts_from_the_focused_tab(messages: Vec<Message>, yol
     assert_eq!(session.model, app.state.model.spec());
     assert!(session.meta.fast);
     assert!(session.meta.workflow);
-    assert_eq!(session.meta.yolo, yolo);
 }
 
 /// Without `prompt` or `focus`, `maki.session.new` only stores, and a bad
@@ -1335,19 +1231,14 @@ fn a_tab_exports_its_unsaved_messages_and_live_settings(agent_started: bool) {
         app.state.session_mut().push_message(unsaved[0].clone());
     }
     app.state.fast = true;
-    app.state.mode = Mode::Plan;
 
     let export = app.export();
 
     assert_eq!(*export.messages, unsaved);
     assert!(export.header.fast);
-    assert_eq!(export.header.mode, Some(StoredMode::Plan));
+    assert_eq!(export.header.mode, Some(StoredMode::Build));
 }
 
-/// A setting written into the meta but never read back still opens the tab
-/// wrong, so only the round trip through a whole `App` proves `Ctrl-N` works.
-/// Yolo rides in the permission manager rather than in `SessionState`, which
-/// is how it stayed unchecked while the rest was covered.
 #[test]
 fn a_spawned_tab_opens_on_the_settings_it_was_started_with() {
     let mut app = test_app();
@@ -1355,689 +1246,13 @@ fn a_spawned_tab_opens_on_the_settings_it_was_started_with() {
     app.state.thinking = ThinkingConfig::Effort(Effort::High);
     app.state.fast = true;
     app.state.workflow = true;
-    app.state.mode = Mode::Plan;
-    app.permissions.toggle_yolo();
 
-    let spawned = spawned_app(app.blank_session(), test_permissions(false));
+    let spawned = spawned_app(app.blank_session());
 
     assert_eq!(spawned.state.thinking, app.state.thinking);
     assert_eq!(spawned.state.fast, app.state.fast);
     assert_eq!(spawned.state.workflow, app.state.workflow);
     assert_eq!(spawned.state.mode, app.state.mode);
-    assert!(
-        spawned.permissions.is_yolo(),
-        "the toggle is the user's, so it opens the next tab too"
-    );
-    assert!(
-        spawned.state.plan.path().is_some(),
-        "a plan-mode tab owes itself a plan file"
-    );
-}
-
-/// `--yolo` seeds the prototype every tab forks from, and `/yolo` off only ever
-/// reaches the fork the tab holds. A new tab that trusts its fork reopens
-/// auto-approving everything, so the meta `blank_session` just wrote is the one
-/// place that answer survives.
-#[test]
-fn a_spawned_tab_honours_the_yolo_turned_off_under_the_flag() {
-    let prototype = test_permissions(true);
-    let app = spawned_app(
-        tmp_tab(AppSession::new(TEST_MODEL_SPEC, TEST_CWD)),
-        Arc::new(prototype.fork()),
-    );
-    assert!(app.permissions.is_yolo(), "--yolo seeds the first tab");
-
-    app.permissions.toggle_yolo();
-    let session = app.blank_session();
-    assert_eq!(session.session.meta.yolo, Some(false));
-
-    let spawned = spawned_app(session, Arc::new(prototype.fork()));
-
-    assert!(
-        !spawned.permissions.is_yolo(),
-        "forking the prototype must not bring the flag back"
-    );
-}
-
-#[test]
-fn reset_session_assigns_new_plan_path_in_plan_mode() {
-    let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Drafting(PathBuf::from("old-plan.md"));
-    app.reset_session();
-    assert_eq!(app.state.mode, Mode::Plan);
-    assert!(app.state.plan.path().is_some());
-    assert_ne!(app.state.plan.path(), Some(Path::new("old-plan.md")));
-}
-
-#[test]
-fn reset_session_clears_drafting_plan_in_build_mode() {
-    let mut app = test_app();
-    app.state.mode = Mode::Build;
-    app.state.plan = PlanState::Drafting(PathBuf::from("leftover.md"));
-    app.reset_session();
-    assert_eq!(app.state.mode, Mode::Build);
-    assert_eq!(app.state.plan, PlanState::None);
-}
-
-/// The model often writes the plan and keeps polishing it, so the end of one
-/// turn shows nothing while more work may be queued. Once the agent is done
-/// the plan is shown. A turn that leaves it alone shows nothing, so answering
-/// a question does not pop a closed form back, and a changed plan is shown
-/// again.
-#[test]
-fn a_plan_is_shown_once_per_revision_when_the_agent_is_done() {
-    let mut app = test_app();
-    let probe = probe_events(&mut app);
-    let _dir = draft_plan(&mut app, PLAN_V1);
-    let path = app.state.plan.path().unwrap().display().to_string();
-    app.status = Status::Streaming;
-    app.run_id = 1;
-
-    end_turn(&mut app);
-    assert!(!app.plan_form.is_visible(), "more work may be queued");
-
-    app.on_queue_drained();
-    assert!(app.plan_form.is_visible());
-    assert_eq!(plan_ready_paths(&probe), [path.as_str()]);
-    app.update(Msg::Key(key(KeyCode::Esc)));
-
-    drain_turn(&mut app);
-    assert!(!app.plan_form.is_visible());
-    assert!(plan_ready_paths(&probe).is_empty());
-
-    rewrite_plan(&app, PLAN_V2);
-    drain_turn(&mut app);
-    assert!(app.plan_form.is_visible());
-    assert_eq!(plan_ready_paths(&probe), [path.as_str()]);
-    assert_eq!(plan_cards(&app), [PLAN_V1, PLAN_V2]);
-}
-
-/// After an error the user has that to deal with first, and build mode has
-/// no plan to review.
-#[test_case(|app: &mut App| app.state.mode = Mode::Build ; "in_build_mode")]
-#[test_case(|app: &mut App| app.status = Status::error(TURN_FAILED.into()) ; "after_an_error")]
-fn no_plan_is_offered(setup: fn(&mut App)) {
-    let mut app = test_app();
-    let probe = probe_events(&mut app);
-    let _dir = draft_plan(&mut app, PLAN_V1);
-    setup(&mut app);
-
-    app.on_queue_drained();
-
-    assert!(!app.plan_form.is_visible());
-    assert!(!app.state.plan.is_ready());
-    assert!(plan_ready_paths(&probe).is_empty());
-}
-
-/// With nothing layering the plan form there is nothing to ask, so a stock
-/// install opens it in the same frame the plan lands.
-#[test_case(false ; "no_host_at_all")]
-#[test_case(true ; "a_host_with_no_layer")]
-fn an_unlayered_plan_form_opens_without_asking(hosted: bool) {
-    let mut app = test_app();
-    let _probe = hosted.then(|| {
-        let (handle, probe) = probed_event_handle();
-        app.lua_event_handle = handle;
-        probe
-    });
-    let _dir = draft_plan(&mut app, PLAN_V1);
-    app.offer_plan_revision();
-
-    assert!(app.plan_form.is_visible());
-    assert!(app.plan_answers.form.is_none(), "nothing to wait for");
-}
-
-/// With a layer on the slot the form waits for the chain instead of flashing
-/// open in front of whatever the plugin is about to draw. That goes for a
-/// form still up for an older revision too.
-#[test]
-fn a_layered_plan_form_waits_for_the_slots() {
-    let mut app = test_app();
-    let (handle, _probe) = maki_lua::test_support::probed_event_handle_layering_plan_form();
-    app.lua_event_handle = handle;
-    let _dir = draft_plan(&mut app, PLAN_V1);
-    app.plan_form.on_plan_ready();
-
-    app.offer_plan_revision();
-
-    assert!(!app.plan_form.is_visible(), "the chains answer first");
-    assert!(app.plan_answers.form.is_some());
-}
-
-fn plugin_row(id: &str) -> maki_lua::PlanFormRow {
-    maki_lua::PlanFormRow {
-        id: id.to_owned(),
-        label: PLUGIN_ROW_LABEL.to_owned(),
-        desc: String::new(),
-        action: None,
-        plugin: Some(Arc::from(PLUGIN_ROW_OWNER)),
-    }
-}
-
-fn plan_menu(rows: Vec<maki_lua::PlanFormRow>) -> maki_lua::PlanMenu {
-    maki_lua::PlanMenu {
-        generation: PLAN_MENU_GENERATION,
-        rows,
-    }
-}
-
-/// Arms the form's answer slot with a wait that has not run out yet.
-fn awaiting_plan_form(app: &mut App) -> oneshot::Sender<Option<maki_lua::PlanMenu>> {
-    let (tx, rx) = oneshot::channel();
-    app.plan_answers.form = Some((Instant::now() + WAIT_AHEAD, rx));
-    tx
-}
-
-/// The chain's answer: a list of rows opens the form with it, and `None` is
-/// a layer having taken the surface over.
-#[test_case(Some(vec![]), true ; "an_empty_menu_falls_back_to_the_builtin")]
-#[test_case(Some(vec![PLUGIN_ROW_ID]), true ; "a_layer_shaped_the_menu")]
-#[test_case(None, false ; "a_layer_took_the_surface")]
-fn the_plan_form_slot_answer_drives_the_form(answer: Option<Vec<&str>>, visible: bool) {
-    let mut app = test_app();
-    let tx = awaiting_plan_form(&mut app);
-
-    let menu = answer.map(|ids| plan_menu(ids.into_iter().map(plugin_row).collect()));
-    tx.send(menu).unwrap();
-    assert_eq!(app.tick_plan_form(), Dirty::from(visible));
-
-    assert_eq!(app.plan_form.is_visible(), visible);
-    assert!(
-        app.plan_answers.form.is_none(),
-        "the answer is consumed once"
-    );
-}
-
-/// A layer that took the surface over for this draft must not leave the last
-/// draft's rows behind, or the plan-toggle key shows a menu whose handlers
-/// answer for a plan that is no longer on screen.
-#[test]
-fn a_layer_taking_the_surface_drops_the_previous_menu() {
-    let mut app = test_app();
-    app.plan_form
-        .open_with(plan_menu(vec![plugin_row(PLUGIN_ROW_ID)]));
-    let tx = awaiting_plan_form(&mut app);
-
-    tx.send(None).unwrap();
-    assert_eq!(app.tick_plan_form(), Dirty::YES);
-
-    assert_eq!(app.plan_form.menu(), &builtin_menu());
-}
-
-/// A host that dropped the reply cannot be drawing the plan either, so the
-/// built-in form is what is left.
-#[test]
-fn a_dropped_plan_form_answer_opens_the_builtin() {
-    let mut app = test_app();
-    let tx = awaiting_plan_form(&mut app);
-    drop(tx);
-
-    assert_eq!(app.tick_plan_form(), Dirty::YES);
-    assert!(app.plan_form.is_visible());
-    assert!(app.plan_answers.form.is_none());
-}
-
-/// An unanswered chain leaves the form closed while there is still time on
-/// the clock, and the plan-toggle key reopens the built-in in the meantime.
-#[test]
-fn a_silent_plan_form_slot_leaves_the_form_closed() {
-    let mut app = test_app();
-    let _tx = awaiting_plan_form(&mut app);
-
-    assert_eq!(app.tick_plan_form(), Dirty::NO);
-
-    assert!(!app.plan_form.is_visible());
-    assert!(app.plan_answers.form.is_some(), "still waiting");
-}
-
-/// The host bounds the chains, but not the queue in front of them, where a
-/// `/reload` or a long tool call can leave the draft with no surface at all.
-#[test]
-fn a_plan_form_answer_that_never_comes_falls_back_to_the_builtin() {
-    let mut app = test_app();
-    let (_tx, rx) = oneshot::channel::<Option<maki_lua::PlanMenu>>();
-    app.plan_answers.form = Some((Instant::now() - WAIT_AHEAD, rx));
-
-    assert_eq!(app.tick_plan_form(), Dirty::YES);
-
-    assert!(app.plan_form.is_visible());
-    assert_eq!(app.plan_form.menu(), &builtin_menu());
-    assert_eq!(app.status_bar.flash_text(), Some(FLASH_PLAN_FORM_SLOW));
-}
-
-/// Arms the pick slot with a wait that has not run out yet, as a live pick
-/// of a plugin row that kept {then}.
-fn awaiting_plan_action(
-    app: &mut App,
-    then: Option<maki_lua::PlanRowAction>,
-) -> oneshot::Sender<PlanActionOutcome> {
-    let (tx, rx) = oneshot::channel();
-    let pick = app.plan_answers.abandon();
-    app.plan_answers.action = Some(PlanAction {
-        pick,
-        then,
-        deadline: Instant::now() + WAIT_AHEAD,
-        answer: rx,
-    });
-    tx
-}
-
-/// Handler-then-action: the built-in outcome the row kept runs once the
-/// handler answers, and the actions it produces are picked up by the event
-/// loop instead of being lost with the tick that made them.
-#[test]
-fn a_plugin_row_handler_that_agrees_runs_the_builtin_action() {
-    let mut app = test_app();
-    let _dir = draft_plan(&mut app, PLAN_V1);
-    app.state.plan.offer(PLAN_V1);
-    let tx = awaiting_plan_action(&mut app, Some(maki_lua::PlanRowAction::Implement));
-
-    tx.send(PlanActionOutcome::Proceed).unwrap();
-    assert_eq!(app.tick(), Dirty::YES);
-
-    assert_eq!(app.state.mode, Mode::Build, "implementing is build mode");
-    assert!(
-        !app.pending_actions.is_empty(),
-        "the implement prompt has to reach the event loop"
-    );
-}
-
-/// A handler that says no keeps the built-in outcome from running, which is
-/// what lets a plugin gate a built-in row on a check of its own. A veto says
-/// nothing to the user.
-#[test]
-fn a_plugin_row_handler_that_declines_drops_the_builtin_action() {
-    let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
-    let tx = awaiting_plan_action(&mut app, Some(maki_lua::PlanRowAction::Implement));
-
-    tx.send(PlanActionOutcome::Vetoed).unwrap();
-    assert_eq!(app.tick(), Dirty::YES);
-
-    assert_eq!(app.state.mode, Mode::Plan);
-    assert!(app.pending_actions.is_empty());
-    assert_eq!(
-        app.status_bar.flash_text(),
-        None,
-        "a veto is not a failure to report"
-    );
-}
-
-/// A handler that failed is not one that declined: the user pressed a key,
-/// the menu vanished, and neither outcome happened.
-#[test]
-fn a_plugin_row_handler_that_failed_is_flashed() {
-    let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
-    let tx = awaiting_plan_action(&mut app, Some(maki_lua::PlanRowAction::Implement));
-
-    tx.send(PlanActionOutcome::Failed).unwrap();
-    assert_eq!(app.tick(), Dirty::YES);
-
-    assert_eq!(app.state.mode, Mode::Plan);
-    assert_eq!(
-        app.status_bar.flash_text(),
-        Some(FLASH_PLAN_ACTION_FAILED),
-        "a failed pick must not look like a veto"
-    );
-}
-
-/// The user pressed a key and the menu vanished, so a pick the host never
-/// took has to say so.
-#[test]
-fn a_pick_the_host_never_took_is_flashed() {
-    let mut app = test_app();
-    let tx = awaiting_plan_action(&mut app, None);
-    drop(tx);
-
-    assert_eq!(app.tick(), Dirty::YES);
-
-    assert!(app.plan_answers.action.is_none());
-    assert_eq!(
-        app.status_bar.flash_text(),
-        Some(FLASH_PLAN_ACTION_LOST),
-        "a dropped pick must not be silent"
-    );
-}
-
-/// A handler parked past the window the UI gives it reads like one that
-/// never reached the host, since the form is gone either way.
-#[test]
-fn a_parked_plan_row_handler_gives_up_and_flashes() {
-    let mut app = test_app();
-    let (_tx, rx) = oneshot::channel();
-    let pick = app.plan_answers.abandon();
-    app.plan_answers.action = Some(PlanAction {
-        pick,
-        then: Some(maki_lua::PlanRowAction::Implement),
-        deadline: Instant::now() - WAIT_AHEAD,
-        answer: rx,
-    });
-
-    assert_eq!(app.tick(), Dirty::YES);
-
-    assert!(app.plan_answers.action.is_none());
-    assert!(
-        app.pending_actions.is_empty(),
-        "the outcome the row kept does not run in the handler's place"
-    );
-    assert_eq!(
-        app.status_bar.flash_text(),
-        Some(FLASH_PLAN_ACTION_LOST),
-        "a pick that ran out of time must not be silent"
-    );
-}
-
-/// A pick of a plugin row that kept the implement outcome, stamped with
-/// {pick} so a test can re-arm the same one the user made.
-fn plan_pick_action(pick: u64, answer: oneshot::Receiver<PlanActionOutcome>) -> PlanAction {
-    PlanAction {
-        pick,
-        then: Some(maki_lua::PlanRowAction::Implement),
-        deadline: Instant::now() + WAIT_AHEAD,
-        answer,
-    }
-}
-
-/// The handler answers long after the key press, and the user may have picked
-/// something else by then. Without this, a built-in row picked while a
-/// handler is parked implements the plan once immediately and once more when
-/// the handler comes back.
-#[test]
-fn a_stale_pick_answer_cannot_fire_a_second_implement() {
-    let mut app = test_app();
-    let _dir = draft_plan(&mut app, PLAN_V1);
-    app.state.plan.offer(PLAN_V1);
-    let (tx, rx) = oneshot::channel();
-    let (_parked_tx, parked) = oneshot::channel();
-    let pick = app.plan_answers.abandon();
-    app.plan_answers.action = Some(plan_pick_action(pick, parked));
-
-    // The user reopens the form and picks a built-in row while the handler is
-    // still parked.
-    app.plan_form.open_with(builtin_menu());
-    let immediate = app.handle_plan_form_action(PlanFormAction::Implement);
-    assert!(!immediate.is_empty(), "the built-in row runs straight away");
-
-    // Re-armed the way a path that only cleared the form would leave it: the
-    // pick the answer carries is the half that retires it.
-    app.plan_answers.action = Some(plan_pick_action(pick, rx));
-    tx.send(PlanActionOutcome::Proceed).unwrap();
-    let _ = app.tick();
-
-    assert!(
-        app.pending_actions.is_empty(),
-        "the stale answer must not implement the plan a second time"
-    );
-    assert!(
-        app.plan_answers.action.is_none(),
-        "and is consumed for good"
-    );
-}
-
-/// A row handler that starts its own run has taken the session over, so the
-/// Implement its row kept must not start a second run when the handler says
-/// yes. A menu the chain is still building is for the plan the run leaves
-/// alone, so it still shows once the run ends.
-#[test]
-fn a_new_run_drops_the_picked_row_outcome_but_not_the_menu() {
-    let mut app = test_app();
-    let _dir = draft_plan(&mut app, PLAN_V1);
-    app.state.plan.offer(PLAN_V1);
-    let outcome_tx = awaiting_plan_action(&mut app, Some(maki_lua::PlanRowAction::Implement));
-    let menu_tx = awaiting_plan_form(&mut app);
-
-    let SubmitOutcome::Started(_) = app.submit_prompt(queued_msg("go")) else {
-        panic!("a raw prompt must start a run");
-    };
-    let _ = outcome_tx.send(PlanActionOutcome::Proceed);
-    let _ = menu_tx.send(Some(plan_menu(vec![])));
-    let _ = app.tick();
-    app.status = Status::Idle;
-
-    assert_eq!(app.state.mode, Mode::Plan, "implemented a second time");
-    assert!(app.plan_form_active());
-    assert_eq!(app.status_bar.flash_text(), None);
-}
-
-/// A `/new` while a handler is parked: the draft the row was picked from is
-/// gone and the session it would implement in is not the one the user picked
-/// in, so the answer submits nothing.
-#[test]
-fn a_pick_answered_after_a_session_reset_submits_nothing() {
-    let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
-    let (tx, rx) = oneshot::channel();
-    let (_parked_tx, parked) = oneshot::channel();
-    let pick = app.plan_answers.abandon();
-    app.plan_answers.action = Some(plan_pick_action(pick, parked));
-    let before = app.state.session.id;
-
-    app.reset_session();
-    assert_ne!(app.state.session.id, before, "a reset is a new session");
-    assert!(
-        app.plan_answers.action.is_none(),
-        "the reset retires the pick in flight"
-    );
-
-    // Re-armed the way a reset path that only cleared the form would leave
-    // it: the pick the answer carries is the other half of the invariant.
-    app.plan_answers.action = Some(plan_pick_action(pick, rx));
-    tx.send(PlanActionOutcome::Proceed).unwrap();
-    let _ = app.tick();
-
-    assert!(
-        app.pending_actions.is_empty(),
-        "an unrequested implement must not reach the event loop"
-    );
-    assert_eq!(
-        app.state.mode,
-        Mode::Plan,
-        "and the fresh session stays in plan mode"
-    );
-}
-
-/// The same hole through a tab switch, which swaps the session in place. The
-/// menu answer goes with the pick: re-opening the abandoned draft's menu on
-/// the loaded session would hand it rows whose handlers answer for a plan it
-/// never had.
-#[test]
-fn a_pick_answered_after_another_session_loaded_submits_nothing() {
-    let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
-    let (tx, rx) = oneshot::channel();
-    let (_parked_tx, parked) = oneshot::channel();
-    let pick = app.plan_answers.abandon();
-    app.plan_answers.action = Some(plan_pick_action(pick, parked));
-    let _menu_tx = awaiting_plan_form(&mut app);
-
-    // The session the user switched to is planning too, with a draft of its
-    // own, so an implement that leaked into it would be plain to see.
-    let tmp = TempDir::new().unwrap();
-    let other_draft = tmp.path().join(OTHER_PLAN_DRAFT_NAME);
-    fs::write(&other_draft, OTHER_PLAN_TEXT).unwrap();
-    let mut loaded = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
-    loaded.push_message(Message::user("hello".into()));
-    loaded.meta.mode = Some(StoredMode::Plan);
-    loaded.meta.plan_path = Some(other_draft.display().to_string());
-    loaded.meta.plan_written = true;
-    let model = app.state.model.clone();
-    app.apply_loaded_session(OpenSession::claimed(loaded, &app.storage), &model);
-    assert!(
-        app.plan_answers.form.is_none(),
-        "the abandoned draft's menu answer does not follow the user"
-    );
-
-    app.plan_answers.action = Some(plan_pick_action(pick, rx));
-    tx.send(PlanActionOutcome::Proceed).unwrap();
-    let _ = app.tick();
-
-    assert!(
-        app.pending_actions.is_empty(),
-        "nothing is submitted against the session that was loaded"
-    );
-    assert_eq!(
-        app.state.mode,
-        Mode::Plan,
-        "the loaded session keeps planning"
-    );
-    assert_eq!(
-        app.state.plan,
-        restored_plan(other_draft),
-        "and keeps the draft it was loaded with"
-    );
-}
-
-/// The host gives both `ui.plan_form*` chains one budget, and this wait sits
-/// strictly outside it. A layer that answers on the last second it was
-/// allowed still gets its menu drawn, instead of a discarded menu and a
-/// "slow host" flash for a host that did nothing wrong.
-#[test]
-fn the_plan_form_fallback_outlasts_the_host_budget() {
-    let mut app = test_app();
-    let (_tx, rx) = oneshot::channel::<Option<maki_lua::PlanMenu>>();
-    // Armed one whole host budget ago, so the chains have just run out of
-    // their own time and the answer is still on its way.
-    let armed = Instant::now() - PLAN_FORM_SLOT_DEADLINE;
-    app.plan_answers.form = Some((armed + PLAN_FORM_ANSWER_WAIT, rx));
-
-    assert_eq!(app.tick_plan_form(), Dirty::NO);
-
-    assert!(app.plan_answers.form.is_some(), "still waiting on the host");
-    assert!(!app.plan_form.is_visible());
-    assert_eq!(
-        app.status_bar.flash_text(),
-        None,
-        "a host inside its budget is not a slow host"
-    );
-}
-
-/// The same for a picked row: the host gives the handler its own budget, and
-/// this wait sits strictly outside it. A handler that answers on the last
-/// second it was allowed still gets the outcome its row kept, instead of a
-/// lost-pick flash for a handler that behaved.
-#[test]
-fn the_plan_action_fallback_outlasts_the_handler_budget() {
-    let mut app = test_app();
-    let (_tx, rx) = oneshot::channel();
-    let pick = app.plan_answers.abandon();
-    // Armed one whole handler budget ago, so the handler has just run out of
-    // its own time and the answer is still on its way.
-    let armed = Instant::now() - PLAN_ROW_HANDLER_DEADLINE;
-    app.plan_answers.action = Some(PlanAction {
-        pick,
-        then: Some(maki_lua::PlanRowAction::Implement),
-        deadline: armed + PLAN_ACTION_ANSWER_WAIT,
-        answer: rx,
-    });
-
-    assert_eq!(app.tick_plan_action(), Dirty::NO);
-
-    assert!(
-        app.plan_answers.action.is_some(),
-        "still waiting on the handler"
-    );
-    assert_eq!(
-        app.status_bar.flash_text(),
-        None,
-        "a handler inside its budget has not lost the pick"
-    );
-}
-
-/// A draft landing while a pick is in flight retires it, handler and built-in
-/// outcome both, because the menu the row came from answered for the draft
-/// before this one. Every other way a pick is lost says so, and this one was
-/// the user's own key press.
-#[test]
-fn a_new_draft_flashes_the_pick_it_retires() {
-    let mut app = test_app();
-    let _dir = draft_plan(&mut app, PLAN_V1);
-    let (tx, rx) = oneshot::channel();
-    let (_parked_tx, parked) = oneshot::channel();
-    let pick = app.plan_answers.abandon();
-    app.plan_answers.action = Some(plan_pick_action(pick, parked));
-
-    app.offer_plan_revision();
-
-    assert!(
-        app.plan_answers.action.is_none(),
-        "the new draft retires the pick"
-    );
-    assert_eq!(
-        app.status_bar.flash_text(),
-        Some(FLASH_PLAN_ACTION_LOST),
-        "the outcome the row promised cannot go quietly"
-    );
-
-    // The handler was still running and answers anyway, carrying the pick the
-    // draft retired.
-    app.plan_answers.action = Some(plan_pick_action(pick, rx));
-    tx.send(PlanActionOutcome::Proceed).unwrap();
-    let _ = app.tick();
-
-    assert!(
-        app.pending_actions.is_empty(),
-        "the answer of a retired pick implements nothing"
-    );
-    assert_eq!(app.state.mode, Mode::Plan, "and the session keeps planning");
-}
-
-/// The mode a row handler sets is the one the next prompt runs in.
-#[test]
-fn set_mode_build_then_prompt_reaches_build_mode() {
-    let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
-
-    app.set_mode(Mode::Build);
-
-    let actions = app.handle_submit(Submission {
-        text: "Implement the plan".to_owned(),
-        images: vec![],
-    });
-    let Some(Action::SendMessage(input)) = actions.into_iter().next() else {
-        panic!("submitting must start a turn");
-    };
-    assert_eq!(input.mode, AgentMode::Build);
-}
-
-/// The other half: a plan-mode session that only gets prompted rewrites the
-/// plan, which is the bug the mode call closes.
-#[test]
-fn prompting_without_set_mode_stays_in_plan_mode() {
-    let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
-
-    let actions = app.handle_submit(Submission {
-        text: "Implement the plan".to_owned(),
-        images: vec![],
-    });
-    let Some(Action::SendMessage(input)) = actions.into_iter().next() else {
-        panic!("submitting must start a turn");
-    };
-    assert!(matches!(input.mode, AgentMode::Plan(_)));
-}
-
-#[test]
-fn load_session_clears_plan() {
-    let (_tmp, _dir, _writer, mut app) = tempdir_app();
-    app.state
-        .session_mut()
-        .push_message(Message::user("test".into()));
-    let claim = app.state.claim.clone();
-    app.state.session_mut().save(&claim, &app.storage).unwrap();
-    let session = AppSession::load(app.state.session.id, &app.storage).unwrap();
-    app.state.mode = Mode::Build;
-    app.state.plan = restored_plan("old-plan.md");
-    app.apply_loaded_session(OpenSession { session, claim }, &test_model());
-    assert_eq!(app.state.mode, Mode::Build);
-    assert_eq!(app.state.plan.path(), None);
 }
 
 #[test]
@@ -3696,31 +2911,18 @@ const IME_TEXT: &str = "a漢b";
 /// process-global.
 const IME_UNMATCHED_THEME_TEXT: &str = "漢b";
 const IME_FLOAT_PREFIX: &str = "a漢";
-const IME_CARET_STYLE_REVERSED: Style = Style::new().add_modifier(Modifier::REVERSED);
 const IME_PICKER_SYMBOL: &str = "b";
-const IME_PROMPT_TEXT: &str = "xyz";
-const IME_PROMPT_SYMBOL: &str = "z";
 const IME_FLOAT_SYMBOL: &str = "f";
 const IME_POPUP_TEXT: &str = "popup";
 const IME_LOGIN_QUERY: &str = "custom";
-const IME_PROMPT_ID: &str = "perm-ime";
-const IME_TOOL: &str = "bash";
 const IME_MODAL_TEXT: &str = "q";
 const IME_NARROW_WIDTH: u16 = 40;
-const IME_NARROW_PROMPT_WIDTH: u16 = 60;
-const IME_SPACED_WORD: &str = "word ";
-const IME_WIDE_CHAR: &str = "漢";
-const IME_REASON_WORDS: usize = 40;
 const IME_SPACE: &str = " ";
-const IME_DENY_KEY: char = 'n';
 const IME_WRAP_BOUNDARY_WIDTH: u16 = 60;
 const IME_BOUNDARY_HEAD: &str = "xxxxx";
 const IME_BOUNDARY_TAIL: char = 'y';
 const IME_BOUNDARY_TAIL_LEN: usize = 30;
 const IME_PICKER_NEVER_SHOWED: &str = "the file picker never became visible";
-const IME_SCOPE: &str = "execute";
-const IME_SCOPE_WORD: &str = "wrapping ";
-const IME_WRAPPED_SCOPE_WORDS: usize = 30;
 const IME_FIELD_DRAWN: &str = "an open text field has to report where it painted its caret";
 const IME_CELL_IS_CARET: &str = "the reported cell has to hold the caret the field painted";
 const IME_FIELD_OVERFLOWS: &str = "a field wider than its row reports no caret";
@@ -3817,34 +3019,6 @@ fn open_login_text_field(app: &mut App) -> Style {
     picker_cursor()
 }
 
-fn open_deny_prompt(app: &mut App, scope: &str) {
-    app.permission_prompt.push(
-        IME_PROMPT_ID.into(),
-        ToolKey::native(IME_TOOL),
-        vec![scope.into()],
-        None,
-        ProjectAnswers::Saved,
-        None,
-    );
-    press(app, KeyCode::Char(IME_DENY_KEY));
-}
-
-fn open_deny_field_with(app: &mut App, scope: &str, text: &str) -> Style {
-    open_deny_prompt(app, scope);
-    type_text(app, text);
-    press(app, KeyCode::Left);
-    IME_CARET_STYLE_REVERSED
-}
-
-fn open_deny_field(app: &mut App) -> Style {
-    open_deny_field_with(app, IME_SCOPE, IME_TEXT)
-}
-
-fn open_deny_field_under_a_wrapped_scope(app: &mut App) -> Style {
-    let scope = IME_SCOPE_WORD.repeat(IME_WRAPPED_SCOPE_WORDS);
-    open_deny_field_with(app, &scope, IME_TEXT)
-}
-
 fn paints_style(cell: &Cell, style: Style) -> bool {
     style.fg.is_none_or(|fg| cell.fg == fg)
         && style.bg.is_none_or(|bg| cell.bg == bg)
@@ -3861,8 +3035,6 @@ fn paints_style(cell: &Cell, style: Style) -> bool {
 #[test_case(open_mcp_field as fn(&mut App) -> Style ; "mcp_picker")]
 #[test_case(open_login_list_field as fn(&mut App) -> Style ; "login_list_step")]
 #[test_case(open_login_text_field as fn(&mut App) -> Style ; "login_text_step")]
-#[test_case(open_deny_field as fn(&mut App) -> Style ; "permission_deny_field")]
-#[test_case(open_deny_field_under_a_wrapped_scope as fn(&mut App) -> Style ; "permission_deny_field_under_a_wrapped_line")]
 fn an_overlay_text_field_parks_the_cursor_on_its_caret(open: fn(&mut App) -> Style) {
     let mut app = test_app();
     let caret_style = open(&mut app);
@@ -3943,52 +3115,6 @@ fn a_login_field_pushed_out_of_its_modal_reports_no_caret() {
     );
 }
 
-#[test]
-fn an_empty_deny_field_parks_the_cursor_on_the_head_of_its_guidance_in_a_narrow_terminal() {
-    let mut app = test_app();
-    open_deny_field_with(&mut app, IME_SCOPE, "");
-
-    let (cursor, buffer) = draw_sized(&mut app, IME_NARROW_PROMPT_WIDTH, TEST_AREA.height);
-    let cell = buffer
-        .cell(cursor.expect(IME_FIELD_DRAWN))
-        .expect(IME_FIELD_DRAWN);
-    assert_eq!(
-        cell.symbol(),
-        &DEFAULT_DENY_GUIDANCE[..1],
-        "{IME_CELL_IS_CARET}"
-    );
-    assert!(
-        paints_style(cell, IME_CARET_STYLE_REVERSED),
-        "{IME_CELL_IS_CARET}"
-    );
-}
-
-/// The caret is placeable while it is on the field's first row, wherever the
-/// rest of the reason wraps to.
-#[test_case(IME_SPACED_WORD, true => Some("w".to_string()) ; "spaced_reason_with_the_caret_on_the_first_row")]
-#[test_case(IME_SPACED_WORD, false => None ; "spaced_reason_with_the_caret_at_the_wrapped_end")]
-#[test_case(IME_WIDE_CHAR, true => None ; "space_free_reason_wider_than_the_row")]
-fn a_long_deny_reason_parks_the_cursor_only_on_its_first_row(
-    word: &str,
-    home: bool,
-) -> Option<String> {
-    let mut app = test_app();
-    open_deny_prompt(&mut app, IME_SCOPE);
-    type_text(&mut app, &word.repeat(IME_REASON_WORDS));
-    if home {
-        press(&mut app, KeyCode::Home);
-    }
-
-    let (cursor, buffer) = draw_to_buffer(&mut app);
-    cursor.map(|pos| {
-        buffer
-            .cell(pos)
-            .expect(IME_FIELD_DRAWN)
-            .symbol()
-            .to_string()
-    })
-}
-
 /// ratatui drops a space that falls on a soft wrap, so there is no cell to
 /// park on.
 #[test]
@@ -4054,10 +3180,6 @@ fn with_two_pickers_open_the_cursor_parks_on_the_first_ones_field() {
     assert_eq!(both, search_alone, "{IME_KEYS_OWNER}");
 }
 
-fn open_typed_deny_prompt(app: &mut App) {
-    open_deny_field_with(app, IME_SCOPE, IME_PROMPT_TEXT);
-}
-
 fn open_unfocused_popup(app: &mut App) {
     let config = FloatConfig {
         width: Dimension::Abs(IME_FLOAT_WIDTH),
@@ -4093,7 +3215,6 @@ fn open_pack_review(app: &mut App) {
 #[test_case(open_cursor_float as fn(&mut App), IME_FLOAT_SYMBOL ; "focused_float")]
 #[test_case(|app: &mut App| { open_list_picker_field(app); open_unfocused_popup(app); }, IME_PICKER_SYMBOL ; "unfocused_popup_leaves_the_picker")]
 #[test_case(|app: &mut App| { open_list_picker_field(app); open_cursor_float(app); }, IME_FLOAT_SYMBOL ; "focused_float_beats_a_picker")]
-#[test_case(|app: &mut App| { open_list_picker_field(app); open_typed_deny_prompt(app); }, IME_PROMPT_SYMBOL ; "deny_field_beats_a_picker")]
 #[test_case(|app: &mut App| { open_search_field(app); focus_queue(app); }, IME_PICKER_SYMBOL ; "search_beats_the_queue")]
 fn the_cursor_parks_on_the_field_the_keys_reach(setup: fn(&mut App), expected: &str) {
     let mut app = test_app();
@@ -4110,9 +3231,7 @@ fn the_cursor_parks_on_the_field_the_keys_reach(setup: fn(&mut App), expected: &
 /// picker it keeps the keys from. The file picker counts here until its first
 /// walk shows it.
 #[test_case(KeyboardOwner::Alert ; "alert")]
-#[test_case(KeyboardOwner::Permission ; "permission_without_the_deny_field")]
 #[test_case(KeyboardOwner::PackReview ; "pack_review")]
-#[test_case(KeyboardOwner::PlanForm ; "plan_form")]
 #[test_case(KeyboardOwner::Help ; "help")]
 #[test_case(KeyboardOwner::Usage ; "usage")]
 #[test_case(KeyboardOwner::Btw ; "btw")]
@@ -4317,14 +3436,7 @@ fn an_input_edit_meets_a_prompt_opened_since_the_last_frame() {
     app.input_box.set_input("hello");
     draw_to_buffer(&mut app);
 
-    app.permission_prompt.push(
-        "perm-1".into(),
-        maki_config::ToolKey::native("bash"),
-        vec!["execute".into()],
-        None,
-        ProjectAnswers::Saved,
-        None,
-    );
+    open_pack_review(&mut app);
 
     let planned = planned_edit(&app, 0, 5, "bye");
     let err = apply_edit(&mut app, planned).unwrap_err();
@@ -4945,11 +4057,6 @@ fn a_tab_stays_blank_until_the_user_touches_it() {
     assert!(app.state.session.meta.input_draft.is_none());
     assert!(app.is_blank());
 
-    app.update(Msg::Key(key(KeyCode::Tab)));
-    app.checkpoint();
-    assert_eq!(app.state.session.meta.mode, Some(StoredMode::Plan));
-    assert!(!app.is_blank());
-
     let mut queued = app_with_queued_message();
     queued.checkpoint();
     let session = &queued.state.session;
@@ -5077,7 +4184,6 @@ fn checkpoint_keeps_pending_background(held: bool, expected: &[&str]) {
 #[test_case(|app| app.recoverable_queue = vec![RECOVERED_PROMPT.into()], false, false ; "recovery_text_holds_the_wake")]
 #[test_case(|app| app.exit_request = ExitRequest::Error, false, false ; "failed_exit_holds_the_wake")]
 #[test_case(|app| app.chats[MAIN_CHAT].auth_parked = true, false, false ; "prompt_holds_the_wake")]
-#[test_case(open_plan_form, false, false ; "plan_form_holds_the_wake")]
 #[test_case(open_pack_review, false, false ; "pack_review_holds_the_wake")]
 fn a_pending_wake_is_work_only_while_it_may_run(
     hold: fn(&mut App),
@@ -5124,104 +4230,6 @@ fn apply_loaded_session_defers_queued_messages_until_respawn() {
 
     assert!(app.queue.is_empty());
     assert_eq!(app.state.session.meta.queued_messages, ["deferred"]);
-}
-
-#[test]
-fn yolo_toggle() {
-    let mut app = test_app();
-    assert!(!app.permissions.is_yolo());
-    app.execute_command(cmd("/yolo"), 0);
-    assert!(app.permissions.is_yolo());
-    assert_eq!(app.status_bar.flash_text().unwrap(), YOLO_ON_MSG);
-    app.execute_command(cmd("/yolo"), 0);
-    assert!(!app.permissions.is_yolo());
-    assert_eq!(app.status_bar.flash_text().unwrap(), YOLO_OFF_MSG);
-}
-
-/// The toggle is session state like mode and thinking, so a checkpoint has to
-/// mirror it or a resume silently downgrades the session's permissions.
-#[test]
-fn checkpoint_mirrors_the_yolo_toggle_into_meta() {
-    let mut app = test_app();
-    app.checkpoint();
-    assert_eq!(app.state.session.meta.yolo, None);
-
-    app.execute_command(cmd("/yolo"), 0);
-    app.checkpoint();
-    assert_eq!(app.state.session.meta.yolo, Some(true));
-
-    app.execute_command(cmd("/yolo"), 0);
-    app.checkpoint();
-    assert_eq!(app.state.session.meta.yolo, Some(false));
-}
-
-fn session_with_yolo(stored: Option<bool>) -> AppSession {
-    let mut session = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
-    session.meta.yolo = stored;
-    session.push_message(Message::user(RESUMED_PROMPT.into()));
-    session
-}
-
-/// The restored permissions, then what the next checkpoint writes back. Both
-/// matter: `--yolo` and `always_yolo` are properties of the invocation, so a
-/// resume under the flag must neither mark an untouched session nor erase the
-/// intent a marked one already carries.
-#[test_case(false, None        => (false, None)        ; "no_flag_and_nothing_stored_stays_off")]
-#[test_case(true,  None        => (true,  None)        ; "the_flag_applies_without_marking_the_session")]
-#[test_case(false, Some(true)  => (true,  Some(true))  ; "stored_on_comes_back_without_the_flag")]
-#[test_case(true,  Some(true)  => (true,  Some(true))  ; "the_flag_does_not_wipe_stored_on")]
-#[test_case(true,  Some(false) => (false, Some(false)) ; "stored_off_overrides_the_flag")]
-fn resume_applies_stored_yolo(seed: bool, stored: Option<bool>) -> (bool, Option<bool>) {
-    let mut app = spawned_app(tmp_tab(session_with_yolo(stored)), test_permissions(seed));
-
-    app.restore_resumed_session();
-    app.checkpoint();
-    (app.permissions.is_yolo(), app.state.session.meta.yolo)
-}
-
-/// `focus_session` sends the same key press down this path instead of a fresh
-/// runtime whenever the focused tab is blank and idle, so it has to reach the
-/// same permissions as `resume_applies_stored_yolo`.
-#[test_case(false, None        => (false, None)        ; "no_flag_and_nothing_stored_stays_off")]
-#[test_case(true,  None        => (true,  None)        ; "the_flag_applies_without_marking_the_session")]
-#[test_case(false, Some(true)  => (true,  Some(true))  ; "stored_on_comes_back_without_the_flag")]
-#[test_case(true,  Some(true)  => (true,  Some(true))  ; "the_flag_does_not_wipe_stored_on")]
-#[test_case(true,  Some(false) => (false, Some(false)) ; "stored_off_overrides_the_flag")]
-fn loading_a_session_applies_stored_yolo(seed: bool, stored: Option<bool>) -> (bool, Option<bool>) {
-    let mut app = spawned_app(
-        tmp_tab(AppSession::new(TEST_MODEL_SPEC, TEST_CWD)),
-        test_permissions(seed),
-    );
-    let model = app.state.model.clone();
-
-    app.apply_loaded_session(
-        OpenSession::claimed(session_with_yolo(stored), &app.storage),
-        &model,
-    );
-    app.checkpoint();
-    (app.permissions.is_yolo(), app.state.session.meta.yolo)
-}
-
-/// A tab keeps one permission manager for its whole life, so without an
-/// explicit reset `/new` would carry the rules the user allowed last time into
-/// a session nobody granted them for. The yolo toggle is not one of those. The
-/// user set it, like the mode, so it rides along and only the grants go.
-#[test_case(false => (true,  Some(true))  ; "a_fresh_session_keeps_the_toggle_on")]
-#[test_case(true  => (false, Some(false)) ; "a_fresh_session_keeps_the_toggle_off")]
-fn resetting_the_session_drops_what_the_last_one_was_granted(seed: bool) -> (bool, Option<bool>) {
-    let mut app = spawned_app(
-        tmp_tab(session_with_yolo(Some(!seed))),
-        test_permissions(seed),
-    );
-    app.permissions.load_session_rules(vec![session_rule()]);
-    assert_eq!(app.permissions.is_yolo(), !seed);
-
-    app.reset_session();
-    app.checkpoint();
-
-    assert!(app.permissions.session_rules_snapshot().is_empty());
-    assert!(app.state.session.meta.session_rules.is_empty());
-    (app.permissions.is_yolo(), app.state.session.meta.yolo)
 }
 
 #[test]
@@ -5547,7 +4555,6 @@ fn run_cmdline_refuses_session_commands_without_their_permission(
     assert_eq!(app.run_cmdline(cmdline, 1, &only(held)).err(), refusal);
 }
 
-#[test_case("/yolo" ; "yolo")]
 #[test_case("/trust" ; "trust")]
 #[test_case(PACKUPDATE ; "packupdate")]
 #[test_case("/packdel" ; "packdel")]
@@ -5558,7 +4565,6 @@ fn run_cmdline_leaves_user_only_commands_to_the_user(cmdline: &str) {
         app.run_cmdline(cmdline, 1, &trusted()).err(),
         Some(format!("{cmdline}{USER_ONLY_SUFFIX}"))
     );
-    assert!(!app.permissions.is_yolo());
     assert_eq!(app.exit_request, ExitRequest::None);
 }
 
@@ -5843,45 +4849,6 @@ fn app_with_subagent_tx(id: &str) -> (App, UnboundedReceiver<String>, UnboundedR
     (app, sub_rx, main_rx)
 }
 
-fn allow_once(ask_id: &str) -> String {
-    TaggedAnswer::new(ask_id, PermissionAnswer::AllowOnce).encode()
-}
-
-/// Subagents run in parallel and each parks its own tool call on its own ask.
-/// Every answer has to reach the subagent that asked, tagged with its own ask,
-/// or that tool call waits forever.
-#[test]
-fn concurrent_subagent_permission_requests_are_each_answered() {
-    let (first_tx, mut first_rx) = unbounded_channel();
-    let (second_tx, mut second_rx) = unbounded_channel();
-    let mut app = test_app();
-    app.status = Status::Streaming;
-    app.run_id = 1;
-    for (parent, ask, tx) in [
-        ("sub-a", FIRST_ASK, first_tx),
-        ("sub-b", SECOND_ASK, second_tx),
-    ] {
-        app.update(Msg::Agent(Box::new(Envelope {
-            event: AgentEvent::PermissionRequest {
-                id: ask.into(),
-                tool: ToolKey::native("bash"),
-                scopes: vec!["ls".into()],
-                reason: None,
-            },
-            subagent: Some(subagent_info_with_tx(parent, RESEARCH_NAME, Some(tx))),
-            run_id: 1,
-        })));
-    }
-
-    app.update(Msg::Key(key(KeyCode::Char('y'))));
-    assert_eq!(first_rx.try_recv().unwrap(), allow_once(FIRST_ASK));
-    assert!(second_rx.is_empty(), "the queued ask is still unanswered");
-
-    app.update(Msg::Key(key(KeyCode::Char('y'))));
-    assert_eq!(second_rx.try_recv().unwrap(), allow_once(SECOND_ASK));
-    assert!(!app.permission_prompt.is_open());
-}
-
 #[test]
 fn auth_required_in_subagent_shows_in_both_chats() {
     let (mut app, _sub_rx, _main_rx) = app_with_subagent_tx("sub1");
@@ -6085,11 +5052,6 @@ fn mcp_toggle_dispatches_action() {
 }
 
 #[test_case(
-    |app: &mut App| { app.state.mode = Mode::Plan; app.plan_form.on_plan_ready(); },
-    ""
-    ; "consumed_by_plan_form"
-)]
-#[test_case(
     open_rewind,
     ""
     ; "routed_to_open_picker"
@@ -6109,25 +5071,6 @@ fn paste_routing(setup: fn(&mut App), expected_input: &str) {
     setup(&mut app);
     app.update(Msg::Paste("pasted".into()));
     assert_eq!(app.input_box.buffer.value(), expected_input);
-}
-
-#[test_case(PlanState::None,                                   true  ; "no_plan")]
-#[test_case(PlanState::Drafting(PathBuf::from("/tmp/plan.md")), false ; "plan_drafting")]
-#[test_case(restored_plan("/tmp/plan.md"),                      false ; "plan_ready")]
-fn open_editor(plan: PlanState, expect_flash: bool) {
-    let mut app = test_app();
-    let plan_path = plan.path().map(Path::to_path_buf);
-    app.state.plan = plan;
-    let actions = app.update(Msg::Key(kb::OPEN_EDITOR.to_key_event()));
-    if expect_flash {
-        assert!(actions.is_empty());
-        assert_eq!(app.status_bar.flash_text().unwrap(), FLASH_NO_PLAN);
-        assert!(!app.plan_form.is_visible());
-    } else {
-        let expected = plan_path.unwrap();
-        assert!(matches!(&actions[..], [Action::OpenEditor(p)] if p == &expected));
-        assert!(!app.plan_form.is_visible());
-    }
 }
 
 #[test]
@@ -6614,315 +5557,6 @@ fn flush_restored_queue_drops_recovery_snapshot() {
     assert!(app.state.session.meta.queued_messages.is_empty());
 }
 
-// --- Plan form integration tests ---
-
-fn implement_msg(app: &App, parallel: bool) -> String {
-    let path = app.state.plan.path().unwrap().display();
-    if parallel {
-        format!("{IMPLEMENT_MSG_PREFIX} at `{path}`. {IMPLEMENT_PARALLEL_HINT}")
-    } else {
-        format!("{IMPLEMENT_MSG_PREFIX} at `{path}`.")
-    }
-}
-
-/// Puts {app} in plan mode on a plan file holding {content}, which lives as
-/// long as the returned dir.
-fn draft_plan(app: &mut App, content: &str) -> TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(PLAN_FILE_NAME);
-    fs::write(&path, content).unwrap();
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Drafting(path);
-    dir
-}
-
-fn rewrite_plan(app: &App, content: &str) {
-    fs::write(app.state.plan.path().unwrap(), content).unwrap();
-}
-
-/// What a resumed session brings back: ready, but never shown in this
-/// transcript.
-fn restored_plan(path: impl Into<PathBuf>) -> PlanState {
-    PlanState::Ready {
-        path: path.into(),
-        revision: None,
-    }
-}
-
-/// The main turn ends and nothing is queued behind it.
-fn drain_turn(app: &mut App) {
-    app.status = Status::Streaming;
-    app.run_id = 1;
-    end_turn(app);
-    app.on_queue_drained();
-}
-
-/// A plan offered at the end of its turn, with the form open on it.
-fn plan_app() -> (TempDir, App) {
-    let mut app = test_app();
-    let dir = draft_plan(&mut app, PLAN_V1);
-    drain_turn(&mut app);
-    (dir, app)
-}
-
-/// The paths of the `PlanReady` events fired since the last call.
-fn plan_ready_paths(probe: &RequestProbe) -> Vec<String> {
-    iter::from_fn(|| probe.try_recv_autocmd())
-        .filter(|(event, _)| event == PLAN_READY_EVENT)
-        .filter_map(|(_, data)| data["path"].as_str().map(str::to_owned))
-        .collect()
-}
-
-/// The plan bodies the main transcript shows, oldest first.
-fn plan_cards(app: &App) -> Vec<&str> {
-    let chat = &app.chats[MAIN_CHAT];
-    (0..chat.message_count())
-        .filter_map(|index| chat.message_at(index))
-        .filter(|message| message.plan_path.is_some())
-        .map(|message| message.text.as_str())
-        .collect()
-}
-#[test_case(1, Mode::Build, true,  true  ; "clear_and_implement")]
-#[test_case(2, Mode::Build, false, true  ; "implement_keeps_context")]
-fn plan_form_menu_options(
-    downs: usize,
-    expected_mode: Mode,
-    has_new_session: bool,
-    has_send_message: bool,
-) {
-    let (_dir, mut app) = plan_app();
-    assert!(app.plan_form.is_visible());
-    let expected_msg = implement_msg(&app, PlanForm::new().parallel());
-
-    for _ in 0..downs {
-        app.update(Msg::Key(key(KeyCode::Down)));
-    }
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(!app.plan_form.is_visible());
-    assert_eq!(app.state.mode, expected_mode);
-    assert_eq!(app.state.plan, PlanState::None);
-    assert_eq!(
-        actions
-            .iter()
-            .any(|a| matches!(a, Action::RestartAgent(h) if h.is_empty())),
-        has_new_session
-    );
-    assert_eq!(
-        actions
-            .iter()
-            .any(|a| matches!(a, Action::SendMessage(i) if i.message == expected_msg)),
-        has_send_message
-    );
-}
-
-#[test]
-fn plan_form_implement_toggled_parallel() {
-    let (_dir, mut app) = plan_app();
-    let expected_msg = implement_msg(&app, !PlanForm::new().parallel());
-    app.update(Msg::Key(key(KeyCode::Char(' '))));
-    app.update(Msg::Key(key(KeyCode::Down)));
-    app.update(Msg::Key(key(KeyCode::Down)));
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(
-        actions
-            .iter()
-            .any(|a| matches!(a, Action::SendMessage(i) if i.message == expected_msg))
-    );
-}
-
-#[test]
-fn plan_form_open_editor() {
-    let (_dir, mut app) = plan_app();
-
-    let actions = app.update(Msg::Key(kb::OPEN_EDITOR.to_key_event()));
-    assert!(app.plan_form.is_visible());
-    assert!(
-        matches!(&actions[..], [Action::OpenEditor(p)] if app.state.plan.path() == Some(p.as_path()))
-    );
-}
-
-#[test]
-fn ctrl_t_toggles_plan_form_in_plan_mode() {
-    let (_dir, mut app) = plan_app();
-    assert!(app.plan_form.is_visible());
-
-    app.update(Msg::Key(kb::PLAN_TOGGLE.to_key_event()));
-    assert!(!app.plan_form.is_visible());
-
-    app.update(Msg::Key(kb::PLAN_TOGGLE.to_key_event()));
-    assert!(app.plan_form.is_visible());
-}
-
-/// Esc in the middle of a turn leaves a plan nobody has seen. `<C-t>` shows
-/// it without paying for another model turn, and says so when there is no
-/// plan file.
-#[test_case(true  ; "a_plan_left_by_a_cancelled_turn")]
-#[test_case(false ; "no_plan_file")]
-fn ctrl_t_offers_the_plan_on_disk(written: bool) {
-    let mut app = test_app();
-    let _dir = draft_plan(&mut app, PLAN_V1);
-    if !written {
-        fs::remove_file(app.state.plan.path().unwrap()).unwrap();
-    }
-
-    app.update(Msg::Key(kb::PLAN_TOGGLE.to_key_event()));
-
-    assert_eq!(app.plan_form.is_visible(), written);
-    assert_eq!(app.state.plan.is_ready(), written);
-    assert_eq!(
-        app.status_bar.flash_text(),
-        (!written).then_some(FLASH_NO_PLAN)
-    );
-}
-
-/// The plan may still change while a turn runs, so the form steps aside and
-/// the toggle does nothing until the turn ends.
-#[test]
-fn the_plan_form_waits_out_a_running_turn() {
-    let (_dir, mut app) = plan_app();
-    app.status = Status::Streaming;
-    assert!(!app.plan_form_active());
-
-    app.update(Msg::Key(kb::PLAN_TOGGLE.to_key_event()));
-    app.status = Status::Idle;
-
-    assert!(app.plan_form_active());
-}
-
-/// With the context kept, the plan the user just read sits right above, so
-/// it is printed again only if it changed. A cleared session starts empty and
-/// gets its own copy.
-#[test_case(2, None,          &[PLAN_V1]          ; "implement_keeps_the_offered_copy")]
-#[test_case(2, Some(PLAN_V2), &[PLAN_V1, PLAN_V2] ; "an_edited_plan_is_shown_again")]
-#[test_case(1, None,          &[PLAN_V1]          ; "a_cleared_session_gets_its_own_copy")]
-fn implementing_shows_the_plan_it_builds(downs: usize, edit: Option<&str>, cards: &[&str]) {
-    let (_dir, mut app) = plan_app();
-    if let Some(content) = edit {
-        rewrite_plan(&app, content);
-    }
-
-    for _ in 0..downs {
-        app.update(Msg::Key(key(KeyCode::Down)));
-    }
-    app.update(Msg::Key(key(KeyCode::Enter)));
-
-    assert_eq!(app.state.mode, Mode::Build);
-    assert_eq!(plan_cards(&app), cards);
-}
-
-/// Picking a plugin row closes the form, but the user still saw the plan. So
-/// a kept Implement does not print it again, and a turn that leaves it alone
-/// does not show it again.
-#[test_case(maki_lua::PlanRowAction::Implement ; "implement")]
-#[test_case(maki_lua::PlanRowAction::Refine    ; "refine")]
-fn a_plugin_row_pick_keeps_the_offered_revision(then: maki_lua::PlanRowAction) {
-    let (_dir, mut app) = plan_app();
-    let probe = probe_events(&mut app);
-    app.handle_plan_form_action(PlanFormAction::Plugin {
-        row: 0,
-        generation: PLAN_MENU_GENERATION,
-        then: Some(then),
-    });
-    let (tx, rx) = oneshot::channel();
-    app.plan_answers
-        .action
-        .as_mut()
-        .expect("the pick waits on its handler")
-        .answer = rx;
-    tx.send(PlanActionOutcome::Proceed).unwrap();
-    let _ = app.tick();
-
-    drain_turn(&mut app);
-
-    assert_eq!(plan_cards(&app), [PLAN_V1]);
-    assert!(plan_ready_paths(&probe).is_empty());
-    assert!(!app.plan_form.is_visible());
-}
-
-/// A plan deleted after it was shown must change nothing, above all not clear
-/// the session that wrote it.
-#[test_case(1 ; "clear_and_implement")]
-#[test_case(2 ; "implement")]
-fn implementing_a_vanished_plan_changes_nothing(downs: usize) {
-    let (_dir, mut app) = plan_app();
-    let session = app.state.session.id;
-    fs::remove_file(app.state.plan.path().unwrap()).unwrap();
-
-    for _ in 0..downs {
-        app.update(Msg::Key(key(KeyCode::Down)));
-    }
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-
-    assert!(actions.is_empty());
-    assert_eq!(app.status_bar.flash_text(), Some(FLASH_NO_PLAN));
-    assert_eq!(app.state.mode, Mode::Plan);
-    assert!(app.state.plan.is_ready());
-    assert_eq!(app.state.session.id, session);
-}
-
-const TAB_TOOK_THE_OWNER_BELOW: &str =
-    "Tab passes through the plan form to whatever answers it below the form";
-const TAB_LEFT_THE_MODE_ALONE: &str = "a Tab the focused window took does not toggle the plan mode";
-const PALETTE_QUERY: &str = "/n";
-const TAB_REACHED_THE_PALETTE: &str =
-    "Tab belongs to the owner below the plan form, not to the command palette under it";
-
-/// The plan form is non-modal and lets only Tab through, to the owner under
-/// it. When that is the chat, its palette for a `/` command hidden behind the
-/// form stays out of it.
-#[test]
-fn tab_passes_through_the_plan_form_to_the_chat() {
-    let mut app = test_app();
-    type_text(&mut app, PALETTE_QUERY);
-    assert!(palette_open(&mut app));
-    open_plan_form(&mut app);
-
-    press(&mut app, KeyCode::Tab);
-
-    assert_eq!(app.state.mode, Mode::Build, "{TAB_TOOK_THE_OWNER_BELOW}");
-    assert_eq!(
-        app.input_box.buffer.value(),
-        PALETTE_QUERY,
-        "{TAB_REACHED_THE_PALETTE}"
-    );
-}
-
-/// A Tab that skipped to the chat would complete `/n` in the input. The mode
-/// stays Plan either way, so the test asserts the input.
-#[test_case(open_help as fn(&mut App) ; "help_modal")]
-#[test_case(open_usage                ; "usage_modal")]
-#[test_case(open_btw                  ; "btw_modal")]
-#[test_case(open_search               ; "search_modal")]
-#[test_case(focus_queue               ; "queue_focus")]
-#[test_case(open_model_picker         ; "model_picker")]
-fn tab_through_the_plan_form_never_reaches_the_palette_behind_an_owner(below: fn(&mut App)) {
-    let mut app = test_app();
-    type_text(&mut app, PALETTE_QUERY);
-    assert!(palette_open(&mut app));
-    below(&mut app);
-    open_plan_form(&mut app);
-
-    press(&mut app, KeyCode::Tab);
-
-    assert_eq!(
-        app.input_box.buffer.value(),
-        PALETTE_QUERY,
-        "{TAB_REACHED_THE_PALETTE}"
-    );
-}
-
-#[test]
-fn tab_passes_through_the_plan_form_to_a_focused_window() {
-    let mut app = test_app();
-    let (mut events, _cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
-    open_plan_form(&mut app);
-
-    press(&mut app, KeyCode::Tab);
-
-    assert!(took_a_key(&mut events), "{TAB_TOOK_THE_OWNER_BELOW}");
-    assert_eq!(app.state.mode, Mode::Plan, "{TAB_LEFT_THE_MODE_ALONE}");
-}
-
 fn probe_events(app: &mut App) -> RequestProbe {
     let (handle, probe) = probed_event_handle();
     app.lua_event_handle = handle;
@@ -7167,32 +5801,6 @@ fn answer_channel(app: &mut App) -> UnboundedReceiver<String> {
     answer_rx
 }
 
-fn ask_permission(app: &mut App) {
-    app.update(agent_msg(AgentEvent::PermissionRequest {
-        id: FIRST_ASK.into(),
-        tool: ToolKey::native("bash"),
-        scopes: vec!["ls".into()],
-        reason: None,
-    }));
-}
-
-const ASK_REASON: &str = "plugin wants a human to look";
-
-#[test]
-fn permission_request_reason_reaches_the_prompt() {
-    let mut app = test_app();
-    let _answers = answer_channel(&mut app);
-    app.update(agent_msg(AgentEvent::PermissionRequest {
-        id: FIRST_ASK.into(),
-        tool: ToolKey::native("bash"),
-        scopes: vec!["ls".into()],
-        reason: Some(ASK_REASON.into()),
-    }));
-
-    assert!(app.permission_prompt.is_asking(FIRST_ASK));
-    assert!(rendered(&mut app).contains(ASK_REASON));
-}
-
 pub(crate) fn open_question_float(app: &mut App) {
     let config = maki_lua::FloatConfig {
         needs_input: true,
@@ -7202,59 +5810,6 @@ pub(crate) fn open_question_float(app: &mut App) {
     let (_cmd_tx, cmd_rx) = unbounded_channel::<maki_lua::WinCommand>();
     let buf = Arc::new(maki_agent::SharedBuf::new());
     app.float_mgr.open(buf, config, true, event_tx, cmd_rx);
-}
-
-fn open_plan_form(app: &mut App) {
-    app.state.mode = Mode::Plan;
-    app.plan_form.on_plan_ready();
-}
-
-/// The `y` was typed before the agent asked, so it must not approve the
-/// call. That holds whether the handler finishes or the prompt taking the
-/// keyboard lets the keys go first. A plan form that already waited on the
-/// user makes the keyboard look the same before and after the prompt opens
-/// in front of it, and the `y` still was not typed at that prompt.
-#[test_case(|_| {}, true         ; "when_the_handler_is_done")]
-#[test_case(|_| {}, false        ; "when_the_prompt_takes_the_keyboard")]
-#[test_case(open_plan_form, true ; "over_another_prompt")]
-fn held_keys_never_answer_a_prompt_that_opened_while_they_waited(
-    setup: fn(&mut App),
-    handler_done: bool,
-) {
-    let mut app = test_app();
-    let probe = install_override(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-    setup(&mut app);
-    let answer_rx = answer_channel(&mut app);
-
-    let tab = press_bound(&mut app, &probe, KeyCode::Tab);
-    type_keys(&mut app, "y");
-    ask_permission(&mut app);
-    if handler_done {
-        app.keybind_done(tab.id());
-    } else {
-        let _ = app.tick();
-    }
-
-    assert!(app.permission_prompt.is_open());
-    assert!(answer_rx.is_empty(), "the held y answered the prompt");
-    assert_eq!(app.status_bar.flash_text(), Some(HELD_KEYS_DROPPED));
-}
-
-/// The plan form closed and opened again while the keys waited leaves the
-/// same prompts up, yet it is not the form they were typed at.
-#[test]
-fn held_keys_never_reach_a_plan_form_opened_again() {
-    let (_dir, mut app) = plan_app();
-    let probe = install_override(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-
-    let tab = press_bound(&mut app, &probe, KeyCode::Tab);
-    app.update(Msg::Key(key(KeyCode::Esc)));
-    app.run_builtin(BuiltinAction::PlanToggle);
-    app.run_builtin(BuiltinAction::PlanToggle);
-    app.keybind_done(tab.id());
-
-    assert!(app.plan_form.is_visible(), "the held Esc closed the form");
-    assert_eq!(app.status_bar.flash_text(), Some(HELD_KEYS_DROPPED));
 }
 
 /// Held keys tell a prompt opened again from the one they were typed at by
@@ -7875,170 +6430,6 @@ fn a_primary_paste_waits_behind_held_keys(paste_bound: bool) {
     }
 }
 
-fn open_permission_prompt(app: &mut App) {
-    ask_tool_permission(app, "bash");
-}
-
-pub(crate) fn ask_tool_permission(app: &mut App, tool: &str) {
-    app.permission_prompt.push(
-        "perm-1".into(),
-        ToolKey::native(tool),
-        vec!["execute".into()],
-        None,
-        ProjectAnswers::Saved,
-        None,
-    );
-}
-
-#[test_case(true ; "focused")]
-#[test_case(false ; "unfocused")]
-fn permission_waits_for_a_focused_window(focused: bool) {
-    let mut app = test_app();
-    let (mut events, _cmd_tx) =
-        open_window(&mut app, &Arc::new(SharedBuf::new()), focused, WINDOW_Z);
-    open_permission_prompt(&mut app);
-
-    if focused {
-        assert_eq!(app.keyboard_owner(), KeyboardOwner::FocusedFloat);
-        press(&mut app, KeyCode::Char('y'));
-        assert!(took_a_key(&mut events));
-        assert!(app.permission_prompt.is_open());
-        app.float_mgr.close_all();
-    }
-
-    assert_eq!(app.keyboard_owner(), KeyboardOwner::Permission);
-    press(&mut app, KeyCode::Char('y'));
-    assert!(!app.permission_prompt.is_open());
-}
-
-/// A float whose plugin stopped reading keys must not leave the tool call
-/// hanging: `<C-c>` still denies the prompt under it, while other keys and
-/// `<C-c>` with no prompt open still go to the float.
-#[test]
-fn ctrl_c_denies_the_permission_prompt_under_a_focused_float() {
-    let mut app = test_app();
-    let mut answer_rx = answer_channel(&mut app);
-    let (mut events, _cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
-
-    app.update(Msg::Key(kb::QUIT.to_key_event()));
-    assert!(took_a_key(&mut events));
-
-    open_permission_prompt(&mut app);
-    assert_eq!(app.keyboard_owner(), KeyboardOwner::FocusedFloat);
-    press(&mut app, KeyCode::Char('y'));
-    assert!(took_a_key(&mut events));
-    assert!(app.permission_prompt.is_open());
-
-    app.update(Msg::Key(kb::QUIT.to_key_event()));
-    assert!(!took_a_key(&mut events));
-    assert!(!app.permission_prompt.is_open());
-    assert!(answer_rx.try_recv().is_ok());
-    assert_eq!(app.keyboard_owner(), KeyboardOwner::FocusedFloat);
-}
-
-#[test]
-fn permission_answers_before_the_plan_form_once_the_float_closes() {
-    let mut app = test_app();
-    let mut answer_rx = answer_channel(&mut app);
-    open_plan_form(&mut app);
-    let (mut events, _cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
-    open_permission_prompt(&mut app);
-
-    assert_eq!(app.keyboard_owner(), KeyboardOwner::FocusedFloat);
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(took_a_key(&mut events));
-    assert!(actions.is_empty());
-    assert!(app.plan_form.is_visible());
-    assert!(app.permission_prompt.is_open());
-
-    app.float_mgr.close_all();
-
-    assert_eq!(app.keyboard_owner(), KeyboardOwner::Permission);
-    let actions = app.update(Msg::Key(key(KeyCode::Char('y'))));
-    assert!(!app.permission_prompt.is_open());
-    assert!(answer_rx.try_recv().is_ok());
-    assert!(actions.is_empty());
-    assert!(app.plan_form.is_visible());
-    assert_eq!(app.state.mode, Mode::Plan);
-}
-
-/// A focused side split sits beside the prompt rather than over it, and a
-/// `below` split, like the question form, is taken out of the layout while the
-/// prompt is up (see `permission_prompt_takes_bottom_precedence_over_below_split`),
-/// so either way the prompt still answers `y`.
-#[test]
-fn a_focused_split_does_not_take_keys_from_the_permission_prompt() {
-    for split in [Split::Below, Split::Left] {
-        let mut app = test_app();
-        let mut answer_rx = answer_channel(&mut app);
-        open_split_window(&mut app, split);
-        open_permission_prompt(&mut app);
-
-        assert!(app.holds_keyboard(KeyboardOwner::FocusedSplit), "{split:?}");
-        assert_eq!(app.keyboard_owner(), KeyboardOwner::Permission, "{split:?}");
-        press(&mut app, KeyCode::Char('y'));
-        assert!(!app.permission_prompt.is_open(), "{split:?}");
-        assert!(answer_rx.try_recv().is_ok(), "{split:?}");
-        assert_eq!(
-            app.keyboard_owner(),
-            KeyboardOwner::FocusedSplit,
-            "{split:?}"
-        );
-    }
-}
-
-/// `win:hide()` keeps the focus, but a float nobody can see must not eat the
-/// `y` meant for the prompt that is the only thing on screen.
-#[test]
-fn a_hidden_focused_float_gives_the_keys_back_to_the_permission_prompt() {
-    let mut app = test_app();
-    let mut answer_rx = answer_channel(&mut app);
-    let (mut events, cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
-    open_permission_prompt(&mut app);
-    assert_eq!(app.keyboard_owner(), KeyboardOwner::FocusedFloat);
-
-    cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
-    let _ = app.float_mgr.drain_commands();
-    assert_eq!(app.keyboard_owner(), KeyboardOwner::Permission);
-    let _ = draw_to_buffer(&mut app);
-    assert_eq!(app.keyboard_owner(), KeyboardOwner::Permission);
-
-    press(&mut app, KeyCode::Char('y'));
-    assert!(!took_a_key(&mut events));
-    assert!(!app.permission_prompt.is_open());
-    assert!(answer_rx.try_recv().is_ok());
-}
-
-/// A visible float sized to nothing paints nothing, so once a frame has gone
-/// by it is not on screen and the prompt keeps the keys.
-#[test]
-fn a_focused_float_sized_to_nothing_leaves_the_keys_to_the_permission_prompt() {
-    let mut app = test_app();
-    let mut answer_rx = answer_channel(&mut app);
-    let (event_tx, mut events) = unbounded_channel::<WinEvent>();
-    let (_cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
-    let config = FloatConfig {
-        width: Dimension::Abs(0),
-        height: Dimension::Abs(0),
-        zindex: WINDOW_Z,
-        ..FloatConfig::default()
-    };
-    app.float_mgr
-        .open(Arc::new(SharedBuf::new()), config, true, event_tx, cmd_rx);
-    let _ = draw_to_buffer(&mut app);
-    open_permission_prompt(&mut app);
-
-    assert_eq!(app.keyboard_owner(), KeyboardOwner::Permission);
-    press(&mut app, KeyCode::Char('y'));
-    assert!(!took_a_key(&mut events));
-    assert!(!app.permission_prompt.is_open());
-    assert!(answer_rx.try_recv().is_ok());
-}
-
-pub(crate) fn answer_permission(app: &mut App) {
-    app.permission_prompt.handle_key(key(KeyCode::Char('y')));
-}
-
 fn open_alert(app: &mut App) {
     app.open_alert("alert".into());
 }
@@ -8058,12 +6449,10 @@ fn app_with_a_paste_binding() -> (App, RequestProbe) {
 
 /// The holder of the keyboard drops a paste it has no field for: it goes
 /// neither into the chat input under it nor to a global `<Paste>` binding.
-#[test_case(open_permission_prompt as fn(&mut App) ; "permission_prompt_without_the_deny_field")]
-#[test_case(open_alert                             ; "alert_modal")]
+#[test_case(open_alert as fn(&mut App)             ; "alert_modal")]
 #[test_case(open_help                              ; "help_modal")]
 #[test_case(focus_queue                            ; "queue_focus")]
 #[test_case(open_pack_review                       ; "pack_review")]
-#[test_case(open_plan_form                         ; "plan_form")]
 #[test_case(open_usage                             ; "usage_modal")]
 #[test_case(open_btw                               ; "btw_modal")]
 fn an_owner_without_a_field_drops_a_paste(open: fn(&mut App)) {
@@ -8107,7 +6496,6 @@ fn open_mcp(app: &mut App) {
 #[test_case(open_mcp                            ; "mcp_picker")]
 #[test_case(open_login_provider_list            ; "login_list_step")]
 #[test_case(open_login_name_step                ; "login_text_step")]
-#[test_case(|app: &mut App| open_deny_prompt(app, IME_SCOPE) ; "permission_deny_field")]
 fn a_paste_lands_in_the_field_the_keys_reach(open: fn(&mut App)) {
     let (mut app, probe) = app_with_a_paste_binding();
     open(&mut app);
@@ -8369,7 +6757,6 @@ fn an_enter_held_while_a_handler_changed_the_input_sends_nothing(
 
     assert_eq!(app.input_box.buffer.value(), left);
     assert_eq!(app.status_bar.flash_text(), flash);
-    assert!(!app.permissions.is_yolo());
 }
 
 /// The first send uses the version it read, which its own edit just made
@@ -8427,7 +6814,7 @@ fn current_submit(app: &App, caller: PluginReach) -> InputSubmit {
 
 /// The agent is busy, so a message that got out would sit in the queue next
 /// to the one already there. A user-only command is left to the user.
-#[test_case(|_| {}, "/yolo", &format!("/yolo{USER_ONLY_SUFFIX}") ; "a_user_only_command")]
+#[test_case(|_| {}, "/trust", &format!("/trust{USER_ONLY_SUFFIX}") ; "a_user_only_command")]
 #[test_case(|app| app.help_modal.toggle(), "hello", SUBMIT_NOT_LIVE_ERR ; "a_modal_is_open")]
 #[test_case(|app| app.queue.set_focus_at(0), "hello", SUBMIT_NOT_LIVE_ERR ; "the_queue_has_the_keyboard")]
 #[test_case(|_| {}, "  ", NOTHING_TO_SEND_ERR ; "blank")]
@@ -8441,7 +6828,6 @@ fn a_submit_is_refused_where_enter_would_not_send(setup: fn(&mut App), text: &st
     assert_eq!(app.submit_input(req, TEST_AREA).err().as_deref(), Some(err));
     assert_eq!(app.input_box.buffer.value(), text);
     assert_eq!(app.queue.len(), 1);
-    assert!(!app.permissions.is_yolo());
 }
 
 #[test]
@@ -8508,7 +6894,7 @@ fn holding(permissions: &[Permission]) -> PluginReach {
 }
 
 const WRITER: &str = "vim";
-const YOLO: &str = "/yolo";
+const TRUST_CMD: &str = "/trust";
 const COMPACT: &str = "/compact";
 
 fn named(reach: PluginReach) -> PluginReach {
@@ -8565,9 +6951,9 @@ fn press_enter(app: &mut App) -> Result<(), String> {
 /// `/exit` needs, and a plain message what a prompt needs. Enter
 /// reads the text trimmed like the palette does, so a space around a
 /// command leaves it a command.
-#[test_case(YOLO,       only(Permission::Input)                         => Err(written(WRITER, WRITTEN_COMMAND, &user_only(YOLO))) ; "a_user_only_command")]
-#[test_case("/yolo ",   only(Permission::Input)                         => Err(written(WRITER, WRITTEN_COMMAND, &user_only(YOLO))) ; "a_command_with_a_trailing_space")]
-#[test_case(" /yolo",   only(Permission::Input)                         => Err(written(WRITER, WRITTEN_COMMAND, &user_only(YOLO))) ; "a_command_with_a_leading_space")]
+#[test_case(TRUST_CMD,  only(Permission::Input)                         => Err(written(WRITER, WRITTEN_COMMAND, &user_only(TRUST_CMD))) ; "a_user_only_command")]
+#[test_case("/trust ",  only(Permission::Input)                         => Err(written(WRITER, WRITTEN_COMMAND, &user_only(TRUST_CMD))) ; "a_command_with_a_trailing_space")]
+#[test_case(" /trust",  only(Permission::Input)                         => Err(written(WRITER, WRITTEN_COMMAND, &user_only(TRUST_CMD))) ; "a_command_with_a_leading_space")]
 #[test_case("/compact", only(Permission::Input)                         => Err(written(WRITER, WRITTEN_COMMAND, &Missing::Permission(Permission::Agent).refusal("/compact"))) ; "a_command_that_needs_more")]
 #[test_case("/usage",   only(Permission::Input)                         => Ok(()) ; "an_open_command")]
 #[test_case(SHELL_LINE, only(Permission::Input)                         => Err(written(WRITER, WRITTEN_SHELL_LINE, &run_refused())) ; "a_shell_line_without_run")]
@@ -8626,7 +7012,7 @@ fn complete_command(app: &mut App) {
 #[test_case(SHELL_LINE,        undo_and_redo,    WRITTEN_SHELL_LINE ; "undo_and_redo")]
 #[test_case(SHELL_LINE,        clear_and_undo,   WRITTEN_SHELL_LINE ; "an_undo_past_a_clear")]
 #[test_case(SHELL_LINE,        edit_with_run,    WRITTEN_SHELL_LINE ; "a_second_plugin_with_run")]
-#[test_case("/yol",            complete_command, WRITTEN_COMMAND    ; "a_completed_command")]
+#[test_case("/tru",            complete_command, WRITTEN_COMMAND    ; "a_completed_command")]
 fn a_line_a_plugin_wrote_stays_its(text: &str, then: fn(&mut App), what: &str) {
     let mut app = test_app();
     let conceal = Mark {
@@ -8652,7 +7038,7 @@ fn a_line_a_plugin_wrote_stays_its(text: &str, then: fn(&mut App), what: &str) {
     let reason = match what {
         WRITTEN_SHELL_LINE => run_refused(),
         WRITTEN_MESSAGE => message_refused(),
-        _ => user_only(YOLO),
+        _ => user_only(TRUST_CMD),
     };
     assert_eq!(refusal, written(WRITER, what, &reason));
 }
@@ -8681,13 +7067,13 @@ fn a_refusal_names_each_writer_once() {
 #[test]
 fn a_command_a_plugin_wrote_runs_once_the_user_retypes_it() {
     let mut app = test_app();
-    write_as(&mut app, YOLO, named(only(Permission::Input)));
+    write_as(&mut app, TRUST_CMD, named(only(Permission::Input)));
     assert!(press_enter(&mut app).is_err());
 
-    backspaces(&mut app, YOLO.len());
-    type_keys(&mut app, YOLO);
+    backspaces(&mut app, TRUST_CMD.len());
+    type_keys(&mut app, TRUST_CMD);
     press_enter(&mut app).unwrap();
-    assert!(app.permissions.is_yolo());
+    assert_eq!(app.status_bar.flash_text(), Some(NOTHING_TO_TRUST_MSG));
 }
 
 /// A login retry sends none of the text, so the input stays as it was and
@@ -8707,9 +7093,9 @@ fn a_login_retry_leaves_the_input_alone() {
 /// `Esc` closes the palette, and Enter then sends the text as a message.
 /// A recall would open the palette on a `/` text as the user's, so one a
 /// plugin wrote stays out of history.
-#[test_case(PARTIAL_YOLO, true  => false ; "a_command_prefix_a_plugin_wrote")]
-#[test_case(PARTIAL_YOLO, false => true  ; "a_command_prefix_the_user_typed")]
-#[test_case(PLAIN_LINE,   true  => true  ; "a_message_a_plugin_wrote")]
+#[test_case(PARTIAL_TRUST, true  => false ; "a_command_prefix_a_plugin_wrote")]
+#[test_case(PARTIAL_TRUST, false => true  ; "a_command_prefix_the_user_typed")]
+#[test_case(PLAIN_LINE,    true  => true  ; "a_message_a_plugin_wrote")]
 fn enter_after_esc_keeps_in_history(text: &str, by_plugin: bool) -> bool {
     let (_tmp, _dir, _writer, mut app) = tempdir_app();
     if by_plugin {
@@ -8720,7 +7106,6 @@ fn enter_after_esc_keeps_in_history(text: &str, by_plugin: bool) -> bool {
     app.update(Msg::Key(key(KeyCode::Esc)));
 
     press_enter(&mut app).unwrap();
-    assert!(!app.permissions.is_yolo());
     !app.input_box.history().is_empty()
 }
 
@@ -8730,9 +7115,9 @@ fn enter_after_esc_keeps_in_history(text: &str, by_plugin: bool) -> bool {
 fn a_blank_text_a_plugin_left_is_no_ones() {
     let mut app = test_app();
     write_as(&mut app, " ", named(only(Permission::Input)));
-    type_keys(&mut app, YOLO);
+    type_keys(&mut app, TRUST_CMD);
     press_enter(&mut app).unwrap();
-    assert!(app.permissions.is_yolo());
+    assert_eq!(app.status_bar.flash_text(), Some(NOTHING_TO_TRUST_MSG));
 }
 
 /// Switching chats changes no text, so it needs no `input`. The draft that
@@ -8900,7 +7285,7 @@ fn a_draft_a_plugin_wrote_goes_to_disk(writer: PluginReach) -> Option<StoredWrit
 /// A draft read back from disk comes back as written by a plugin with no
 /// name that holds what the disk kept.
 #[test_case(StoredWriters::Agent,   COMPACT_LINE => Ok(())                                                                          ; "a_turn_writer_runs_a_command_that_starts_turns")]
-#[test_case(StoredWriters::Agent,   YOLO         => Err(written(UNKNOWN_WRITER, WRITTEN_COMMAND, &user_only(YOLO)))                ; "a_turn_writer_leaves_user_only_commands")]
+#[test_case(StoredWriters::Agent,   TRUST_CMD    => Err(written(UNKNOWN_WRITER, WRITTEN_COMMAND, &user_only(TRUST_CMD)))           ; "a_turn_writer_leaves_user_only_commands")]
 #[test_case(StoredWriters::Unknown, COMPACT_LINE => Err(written(UNKNOWN_WRITER, WRITTEN_COMMAND, &Missing::Permission(Permission::Agent).refusal(COMPACT))) ; "an_unknown_writer_holds_nothing")]
 #[test_case(StoredWriters::Unknown, SHELL_LINE   => Err(written(UNKNOWN_WRITER, WRITTEN_SHELL_LINE, &run_refused()))              ; "an_unknown_writer_runs_no_shell_line")]
 #[test_case(StoredWriters::Unknown, PLAIN_LINE   => Err(written(UNKNOWN_WRITER, WRITTEN_MESSAGE, &message_refused()))             ; "an_unknown_writer_sends_no_message")]
@@ -8915,7 +7300,7 @@ fn enter_on_a_restored_draft(writers: StoredWriters, text: &str) -> Result<(), S
     press_enter(&mut app)
 }
 
-const PARTIAL_YOLO: &str = "/yol";
+const PARTIAL_TRUST: &str = "/tru";
 const COMPACT_LINE: &str = "/compact keep the tests";
 const MCP_PROMPT: &str = "srv:review";
 const MCP_PROMPT_TURN: &str = "/srv:review x";
@@ -8948,16 +7333,14 @@ fn with_mcp_prompt(app: &mut App) {
 #[test_case(MCP_PROMPT_TURN => Ok(())                                                              ; "an_mcp_prompt")]
 #[test_case(COMPACT_LINE    => Ok(())                                                              ; "compact")]
 #[test_case(EXIT_WORD       => Ok(())                                                              ; "exit")]
-#[test_case(YOLO            => Err(written(UNKNOWN_WRITER, WRITTEN_COMMAND, &user_only(YOLO)))     ; "a_user_only_command")]
-#[test_case(PARTIAL_YOLO    => Err(written(UNKNOWN_WRITER, WRITTEN_COMMAND, &user_only(YOLO)))     ; "a_prefix_of_a_user_only_command")]
-#[test_case(SHELL_LINE      => Err(written(UNKNOWN_WRITER, WRITTEN_SHELL_LINE, &run_refused()))   ; "a_shell_line")]
+#[test_case(TRUST_CMD       => Err(written(UNKNOWN_WRITER, WRITTEN_COMMAND, &user_only(TRUST_CMD))) ; "a_user_only_command")]
+#[test_case(PARTIAL_TRUST   => Err(written(UNKNOWN_WRITER, WRITTEN_COMMAND, &user_only(TRUST_CMD))) ; "a_prefix_of_a_user_only_command")]
+#[test_case(SHELL_LINE      => Err(written(UNKNOWN_WRITER, WRITTEN_SHELL_LINE, &run_refused()))     ; "a_shell_line")]
 fn enter_on_a_rewound_turn(text: &str) -> Result<(), String> {
     let mut app = build_rewind_app();
     with_mcp_prompt(&mut app);
     app.rewind_to(rewind_to_prompt(&format!("\n\n{text}")));
-    let entered = press_enter(&mut app);
-    assert!(!app.permissions.is_yolo());
-    entered
+    press_enter(&mut app)
 }
 
 #[test]
@@ -9446,7 +7829,6 @@ fn tab_composed_in_init_lua_accepts_a_completion_or_falls_back(
     type_keys(&mut app, "$re");
     let _ = app.tick();
     let _popup = serve_until_popup(&mut ui);
-    let mode = app.state.mode;
     app.update(Msg::Key(key(KeyCode::Tab)));
     let asked = serve_handler(&mut app, &mut ui).0;
 
@@ -9464,7 +7846,6 @@ fn tab_composed_in_init_lua_accepts_a_completion_or_falls_back(
             assert_eq!(app.input_box.buffer.value(), "$re");
         }
     }
-    assert_ne!(app.state.mode, mode, "the built-in Tab toggled the mode");
 }
 
 /// A vim plugin's `u`. In normal mode the key itself would never edit, so
@@ -9611,29 +7992,6 @@ fn builtin_runs_when_no_override() {
     app.update(Msg::Key(kb::HELP.to_key_event()));
 
     assert!(app.help_modal.is_open());
-}
-
-#[test]
-fn plan_toggle_beats_override_when_open_and_after_dismiss() {
-    let (_dir, mut app) = plan_app();
-    let probe = install_override(&mut app, kb::PLAN_TOGGLE.code, kb::PLAN_TOGGLE.modifiers);
-    assert!(app.plan_form.is_visible());
-
-    app.update(Msg::Key(kb::PLAN_TOGGLE.to_key_event()));
-    assert!(
-        !app.plan_form.is_visible(),
-        "open plan form must consume Ctrl+T before the override"
-    );
-
-    app.update(Msg::Key(kb::PLAN_TOGGLE.to_key_event()));
-    assert!(
-        app.plan_form.is_visible(),
-        "Ctrl+T must reopen the dismissed plan form despite the override"
-    );
-    assert!(
-        probe.try_recv_keybind().is_none(),
-        "{OVERRIDE_NOT_DISPATCHED}"
-    );
 }
 
 #[test]
@@ -9825,18 +8183,17 @@ fn the_command_palette_outranks_the_keys_a_popup_claimed() {
 #[test]
 fn a_popup_that_closed_gives_its_keys_back() {
     let mut app = test_app();
-    let mode = app.state.mode;
-    let (_events, cmd_tx) = open_claiming_popup(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    let (_events, cmd_tx) = open_claiming_popup(&mut app, kb::HELP.code, kb::HELP.modifiers);
 
-    app.update(Msg::Key(key(KeyCode::Tab)));
-    assert_eq!(app.state.mode, mode, "the popup had the key");
+    app.update(Msg::Key(kb::HELP.to_key_event()));
+    assert!(!app.help_modal.is_open(), "the popup had the key");
 
     drop(cmd_tx);
     let _ = app.float_mgr.tick();
-    app.update(Msg::Key(key(KeyCode::Tab)));
+    app.update(Msg::Key(kb::HELP.to_key_event()));
 
-    assert_ne!(
-        app.state.mode, mode,
+    assert!(
+        app.help_modal.is_open(),
         "the built-in binding has the key back"
     );
 }
@@ -9951,15 +8308,6 @@ fn the_keys_a_plugin_cannot_bind_are_the_keys_the_host_answers_itself() {
 }
 
 #[test]
-fn reset_session_closes_plan_form() {
-    let (_dir, mut app) = plan_app();
-    assert!(app.plan_form.is_visible());
-
-    app.reset_session();
-    assert!(!app.plan_form.is_visible());
-}
-
-#[test]
 fn ctrl_c_closes_overlay_instead_of_quitting() {
     let mut app = test_app();
     app.help_modal.toggle();
@@ -10038,37 +8386,6 @@ fn completed_package_preparation_reports_all_failures_without_exit() {
     assert!(actions.is_empty());
     assert_eq!(app.exit_request, ExitRequest::None);
     assert_eq!(app.status_bar.flash_text(), Some(PACK_FAILURES));
-}
-
-/// Preparation runs off the event loop, so an agent can raise a permission
-/// prompt while the review is already up. The prompt has a tool waiting on it
-/// and owns the bottom panel, so it answers first even though it opened last.
-#[test]
-fn a_pending_permission_prompt_answers_before_the_package_review() {
-    let mut app = test_app();
-    app.handle_pack_preparation(PackPreparation::Review {
-        prompt: PACK_REVIEW_PROMPT.into(),
-        plan: PackPlan::default(),
-    });
-    app.permission_prompt.push(
-        "id".into(),
-        maki_config::ToolKey::native("bash"),
-        vec!["execute".into()],
-        None,
-        ProjectAnswers::Saved,
-        None,
-    );
-
-    app.update(Msg::Key(KeyEvent::from(KeyCode::Char('y'))));
-
-    assert!(!app.permission_prompt.is_open());
-    assert!(app.pack_review.is_open(), "the review waits its turn");
-    assert_eq!(app.exit_request, ExitRequest::None);
-
-    app.update(Msg::Key(KeyEvent::from(KeyCode::Char('y'))));
-
-    assert!(!app.pack_review.is_open());
-    assert!(matches!(app.exit_request, ExitRequest::Pack(_)));
 }
 
 #[test]
@@ -10905,25 +9222,6 @@ fn agent_error_creates_synthetic_tool_done_with_message() {
     );
 }
 
-#[test]
-fn ctrl_c_denies_permission_prompt() {
-    let mut app = test_app();
-    app.permission_prompt.push(
-        "id".into(),
-        maki_config::ToolKey::native("bash"),
-        vec!["execute".into()],
-        None,
-        ProjectAnswers::Saved,
-        None,
-    );
-    assert!(app.permission_prompt.is_open());
-
-    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
-    assert_eq!(app.exit_request, ExitRequest::None);
-    assert!(!app.permission_prompt.is_open());
-    assert!(actions.is_empty());
-}
-
 const TEST_AREA: Rect = Rect {
     x: 0,
     y: 0,
@@ -11128,36 +9426,6 @@ fn closing_split_restores_layout() {
 
     let after = app.layout_geometry(TEST_AREA);
     assert_eq!(after, before, "closing the split restores the layout");
-}
-
-#[test]
-fn permission_prompt_takes_bottom_precedence_over_below_split() {
-    let mut app = test_app();
-    open_split_window(&mut app, maki_lua::Split::Below);
-    open_split_window(&mut app, maki_lua::Split::Left);
-    open_split_window(&mut app, maki_lua::Split::Above);
-    app.permission_prompt.push(
-        "perm-1".into(),
-        maki_config::ToolKey::native("bash"),
-        vec!["ls".into()],
-        None,
-        ProjectAnswers::Saved,
-        None,
-    );
-
-    let (_msg, _bottom, _status, _input, splits) = app.layout_geometry(TEST_AREA);
-    assert!(
-        splits.rect(maki_lua::Split::Below).is_none(),
-        "below split must yield the bottom area to an open permission prompt",
-    );
-    assert!(
-        splits.rect(maki_lua::Split::Left).is_some(),
-        "the prompt must leave a left split untouched",
-    );
-    assert!(
-        splits.rect(maki_lua::Split::Above).is_some(),
-        "the prompt must leave an above split untouched",
-    );
 }
 
 fn app_with_active_subagent() -> App {
@@ -11545,11 +9813,8 @@ fn turn_response_stops_after_bounded_large_input() {
 
 #[test_case(Notification::TurnComplete { response: Some("answer".into()) }, "answer", false ; "turn_response")]
 #[test_case(Notification::TurnComplete { response: None }, "Agent turn complete", false ; "turn_fallback")]
-#[test_case(Notification::Attention(Attention::Permission { tool: Some("bash".into()) }), "Permission requested: bash", true ; "permission_tool")]
-#[test_case(Notification::Attention(Attention::Permission { tool: None }), "Permission requested", true ; "permission_fallback")]
 #[test_case(Notification::Attention(Attention::Authentication), "Authentication required", true ; "authentication")]
 #[test_case(Notification::Attention(Attention::Question), "Question requested", true ; "question")]
-#[test_case(Notification::Attention(Attention::PlanReady), "Plan ready", true ; "plan")]
 #[test_case(Notification::Attention(Attention::PackReview), "Package changes to review", true ; "pack_review")]
 #[test_case(Notification::error_completion(), "Agent stopped with an error", false ; "error_completion")]
 fn notification_message_and_urgency(
@@ -11562,82 +9827,12 @@ fn notification_message_and_urgency(
 }
 
 #[test]
-fn attention_prioritizes_permission_and_normalizes_tool() {
-    let mut app = test_app();
-    app.chats[MAIN_CHAT].auth_parked = true;
-    app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan("plan.md");
-    app.plan_form.on_plan_ready();
-    app.permission_prompt.push(
-        "id".into(),
-        maki_config::ToolKey::native("bash"),
-        vec!["execute".into()],
-        None,
-        ProjectAnswers::Saved,
-        None,
-    );
-    assert_eq!(
-        app.attention(),
-        Some(Attention::Permission {
-            tool: Some("bash".into())
-        })
-    );
-
-    app.permission_prompt.close();
-    app.permission_prompt.push(
-        "id".into(),
-        maki_config::ToolKey::Wildcard,
-        vec![],
-        None,
-        ProjectAnswers::Saved,
-        None,
-    );
-    assert_eq!(app.attention(), Some(Attention::Permission { tool: None }));
-}
-
-#[test]
-fn attention_classifies_auth_and_ready_plan() {
+fn attention_classifies_auth() {
     let mut app = test_app();
     app.chats[MAIN_CHAT].auth_parked = true;
     assert_eq!(app.attention(), Some(Attention::Authentication));
-
     app.chats[MAIN_CHAT].auth_parked = false;
-    app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan("plan.md");
-    app.plan_form.on_plan_ready();
-    app.status = Status::Streaming;
     assert_eq!(app.attention(), None);
-    app.status = Status::Idle;
-    assert_eq!(app.attention(), Some(Attention::PlanReady));
-
-    app.plan_form.hide();
-    assert_eq!(app.attention(), None);
-    app.plan_form.on_plan_ready();
-    app.state.mode = Mode::Build;
-    assert_eq!(app.attention(), None);
-}
-
-#[test]
-fn plan_form_on_a_subtask_leaves_keys_alone_but_still_wants_attention() {
-    let mut app = test_app();
-    app.status = Status::Streaming;
-    app.run_id = 1;
-    app.update(subagent_msg(
-        AgentEvent::TextDelta { text: "sub".into() },
-        TASK_ID,
-        Some("research"),
-    ));
-    app.status = Status::Idle;
-    app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan("plan.md");
-    app.plan_form.on_plan_ready();
-    app.run_builtin(BuiltinAction::NextChat);
-    assert_eq!(app.active_chat, 1);
-
-    let parallel = app.plan_form.parallel();
-    app.update(Msg::Key(key(KeyCode::Char(' '))));
-    assert_eq!(app.plan_form.parallel(), parallel);
-    assert_eq!(app.attention(), Some(Attention::PlanReady));
 }
 
 fn tool_use_msg(id: &str) -> Message {
@@ -13060,58 +11255,6 @@ fn an_adopted_subagents_events_outlive_its_run() {
     assert_eq!(app.chats[1].in_progress_count(), 2);
 }
 
-/// The sender lives on the chat, not the turn, so a moved subagent asking
-/// after the turn ended still gets its answer, and the main agent none.
-#[test]
-fn a_moved_subagent_asking_after_its_turn_ended_gets_its_answer() {
-    let (mut app, mut sub_rx, main_rx) = app_with_subagent_tx(TASK_ID);
-    receive_receipt(&mut app);
-    end_turn(&mut app);
-
-    moved_subagent_event(
-        &mut app,
-        TASK_ID,
-        AgentEvent::PermissionRequest {
-            id: FIRST_ASK.into(),
-            tool: ToolKey::native("bash"),
-            scopes: vec!["ls".into()],
-            reason: None,
-        },
-    );
-    assert!(app.permission_prompt.is_open());
-    app.update(Msg::Key(key(KeyCode::Char('y'))));
-
-    assert_eq!(sub_rx.try_recv().unwrap(), allow_once(FIRST_ASK));
-    assert!(main_rx.is_empty());
-}
-
-/// Cancelling the turn and the rewind picker both clear every queued ask, so
-/// neither may be reachable while a moved subagent, which outlives both, waits
-/// on one: the prompt takes the keys first, Esc included.
-#[test]
-fn esc_cannot_cancel_the_turn_over_a_moved_subagents_ask() {
-    let (mut app, mut sub_rx, _main_rx) = app_with_subagent_tx(TASK_ID);
-    receive_receipt(&mut app);
-    moved_subagent_event(
-        &mut app,
-        TASK_ID,
-        AgentEvent::PermissionRequest {
-            id: FIRST_ASK.into(),
-            tool: ToolKey::native("bash"),
-            scopes: vec!["ls".into()],
-            reason: None,
-        },
-    );
-
-    app.last_esc = Some(Instant::now());
-    let actions = app.update(Msg::Key(key(KeyCode::Esc)));
-
-    assert!(actions.is_empty());
-    assert_eq!(app.status, Status::Streaming);
-    app.update(Msg::Key(key(KeyCode::Char('y'))));
-    assert_eq!(sub_rx.try_recv().unwrap(), allow_once(FIRST_ASK));
-}
-
 fn nested_first_event(app: &mut App) {
     moved_subagent_event(app, NESTED_ID, AgentEvent::TextDelta { text: "x".into() });
 }
@@ -13741,9 +11884,7 @@ fn open_file_picker(app: &mut App) {
 fn open_owner(app: &mut App, owner: KeyboardOwner) {
     match owner {
         KeyboardOwner::Alert => open_alert(app),
-        KeyboardOwner::Permission => open_permission_prompt(app),
         KeyboardOwner::PackReview => open_pack_review(app),
-        KeyboardOwner::PlanForm => open_plan_form(app),
         KeyboardOwner::Help => open_help(app),
         KeyboardOwner::Usage => open_usage(app),
         KeyboardOwner::Btw => open_btw(app),
@@ -13763,9 +11904,7 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
 
 #[test_case(KeyboardOwner::Alert ; "alert")]
 #[test_case(KeyboardOwner::FocusedFloat ; "focused_float")]
-#[test_case(KeyboardOwner::Permission ; "permission")]
 #[test_case(KeyboardOwner::PackReview ; "pack_review")]
-#[test_case(KeyboardOwner::PlanForm ; "plan_form")]
 #[test_case(KeyboardOwner::Help ; "help")]
 #[test_case(KeyboardOwner::Usage ; "usage")]
 #[test_case(KeyboardOwner::Btw ; "btw")]
@@ -13793,7 +11932,7 @@ fn each_owner_alone_holds_the_keyboard(owner: KeyboardOwner) {
         app.any_overlay_open(),
         !matches!(
             owner,
-            KeyboardOwner::PlanForm | KeyboardOwner::Queue | KeyboardOwner::Chat
+            KeyboardOwner::Queue | KeyboardOwner::Chat
         ),
         "{OWNER_OVERLAY_MISMATCH}: {owner:?}"
     );
@@ -13804,10 +11943,8 @@ fn each_owner_alone_holds_the_keyboard(owner: KeyboardOwner) {
 }
 
 #[test_case(KeyboardOwner::Alert, KeyboardOwner::FocusedFloat ; "alert_over_focused_float")]
-#[test_case(KeyboardOwner::FocusedFloat, KeyboardOwner::Permission ; "focused_float_over_permission")]
-#[test_case(KeyboardOwner::Permission, KeyboardOwner::PackReview ; "permission_over_pack_review")]
-#[test_case(KeyboardOwner::PackReview, KeyboardOwner::PlanForm ; "pack_review_over_plan_form")]
-#[test_case(KeyboardOwner::PlanForm, KeyboardOwner::Help ; "plan_form_over_help")]
+#[test_case(KeyboardOwner::FocusedFloat, KeyboardOwner::PackReview ; "focused_float_over_pack_review")]
+#[test_case(KeyboardOwner::PackReview, KeyboardOwner::Help ; "pack_review_over_help")]
 #[test_case(KeyboardOwner::Help, KeyboardOwner::Usage ; "help_over_usage")]
 #[test_case(KeyboardOwner::Usage, KeyboardOwner::Btw ; "usage_over_btw")]
 #[test_case(KeyboardOwner::Btw, KeyboardOwner::FocusedSplit ; "btw_over_focused_split")]
@@ -13861,9 +11998,7 @@ const OWNER_LEAKED_A_KEY: &str = "a key the holder of the keyboard answers must 
 /// so a leak would look the same.
 #[test_case(KeyboardOwner::Alert ; "alert")]
 #[test_case(KeyboardOwner::FocusedFloat ; "focused_float")]
-#[test_case(KeyboardOwner::Permission ; "permission")]
 #[test_case(KeyboardOwner::PackReview ; "pack_review")]
-#[test_case(KeyboardOwner::PlanForm ; "plan_form")]
 #[test_case(KeyboardOwner::Usage ; "usage")]
 #[test_case(KeyboardOwner::Btw ; "btw")]
 #[test_case(KeyboardOwner::FocusedSplit ; "focused_split")]

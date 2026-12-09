@@ -9,32 +9,23 @@ use std::sync::mpsc::sync_channel;
 use std::thread;
 
 use common::{
-    Chat, Parked, WAIT, call_ctx, done_text, exec, next_event, next_task_event, poll_until,
-    request_move,
+    Chat, Parked, WAIT, call_ctx, done_text, exec, next_task_event, poll_until, request_move,
 };
-use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::ToolRegistry;
-use maki_agent::{AgentEvent, CancelToken, PermissionsConfig, SessionMailbox, ToolDoneEvent};
-use maki_config::ProjectConfig;
+use maki_agent::{AgentEvent, CancelToken, SessionMailbox, ToolDoneEvent};
 use maki_lua::{MoveOutcome, Permission, PluginHost, PluginPermissions, UiAction};
-use maki_providers::ContentBlock;
 use maki_storage::id::MakiId;
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use test_case::test_case;
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::sync::mpsc::unbounded_channel;
 
 const PLUGIN: &str = "background_task_test";
-const GUARDED_PLUGIN: &str = "guarded_tool_test";
 const MOVER_PLUGIN: &str = "self_mover_test";
 const TASK_TOOL: &str = "task";
 const MOVER_TOOL: &str = "self_mover";
 const DEADLINE_MOVER_TOOL: &str = "deadline_mover";
 const CALL_ID: &str = "toolu_background_task";
 const SECOND_CALL_ID: &str = "toolu_background_task_second";
-const GUARDED_CALL_ID: &str = "toolu_guarded";
-const GUARDED_TOOL: &str = "guarded";
 const NAME: &str = "find the answer";
 const PROMPT: &str = "Find the answer";
 const RESULT: &str = "background answer";
@@ -64,7 +55,6 @@ const NESTED_STOPPED: &str = "Stopped. What it did so far arrives later as the r
 const MOVED_AS_ASKED: &str = "Started in the background as asked";
 const AGENT_DENIED: &str = "permission denied: 'agent' not granted";
 const TIMED_OUT: &str = "timed out after";
-const UNATTENDED: &str = "no one can answer a permission prompt";
 const SUBAGENT_SELF_MOVE: &str =
     "background: a subagent's tool call only moves when the user moves it";
 const SUBAGENT_TASK_ID: &str = "toolu_subagent";
@@ -72,21 +62,6 @@ const NESTED_CALL: &str = "background is ignored for a call inside batch or anot
      call the tool directly to run it in the background";
 const NO_LIVE_CHAT: &str = "no live chat";
 const BACKGROUND_OFF: &str = "background tasks are turned off here (--background-timeout 0)";
-
-/// A tool only a subagent sees, whose every call needs the user's answer.
-const GUARDED_SRC: &str = r#"
-maki.api.register_tool({
-  name = "guarded",
-  description = "needs a yes from the user",
-  schema = { type = "object", properties = { target = { type = "string" } } },
-  audiences = { "research_sub" },
-  permission = "run",
-  permission_scopes = "target",
-  handler = function()
-    return "ran"
-  end,
-})
-"#;
 
 const MOVER_SRC: &str = r#"
 maki.api.register_tool({
@@ -179,20 +154,6 @@ impl Host {
             }
         }
         found.into_iter().flatten().collect()
-    }
-
-    /// Waits for the moved subagent to ask the user, failing if it ends first.
-    fn wait_permission_request(&mut self) {
-        loop {
-            let envelope = next_task_event(&mut self.ui);
-            match (envelope.event, envelope.subagent) {
-                (AgentEvent::PermissionRequest { .. }, _) => return,
-                (AgentEvent::ToolDone(done), None) if done.id == CALL_ID => {
-                    panic!("the task ended without asking: {}", done.output.as_text())
-                }
-                _ => {}
-            }
-        }
     }
 }
 
@@ -305,60 +266,6 @@ fn a_background_task_waiting_for_a_slot_returns_its_receipt_at_once() {
     parked.release.send(()).unwrap();
     for done in host.task_dones(&[CALL_ID, SECOND_CALL_ID]) {
         assert_eq!(done_text(&done), (RESULT.to_owned(), false));
-    }
-}
-
-/// A ctx session has its own answer channel, so its prompt reaches the user.
-/// One opened inside another subagent is denied instead, because the answer
-/// would go to the outer one. The subagent dispatches through the global
-/// registry, so the tools live there.
-#[test_case(false ; "top_level_session_asks_the_user")]
-#[test_case(true ; "nested_session_is_denied_as_unattended")]
-fn a_subagent_asks_for_permission_only_where_the_answer_comes_back(nested: bool) {
-    let reg = Arc::clone(ToolRegistry::global_arc());
-    let mut host = Host::task(Arc::clone(&reg));
-    host.host.load_source(GUARDED_PLUGIN, GUARDED_SRC).unwrap();
-    let chat = Chat::live();
-    let project = TempDir::new().unwrap();
-    let (_run, run_token) = CancelToken::new();
-    let (mut ctx, mut events) = call_ctx(&reg, chat.id, &run_token, CALL_ID);
-    // The rest of `Parked` drops here, and without a release sender no turn
-    // waits.
-    ctx.provider = Parked::with_first_turn(
-        RESULT,
-        Some(ContentBlock::tool_use(
-            GUARDED_CALL_ID,
-            GUARDED_TOOL,
-            json!({ "target": "x" }),
-        )),
-    )
-    .provider;
-    ctx.permissions = Arc::new(PermissionManager::new(
-        PermissionsConfig::default(),
-        project.path().to_owned(),
-        ProjectConfig::discover(project.path()),
-        Arc::default(),
-    ));
-    let (_answer_tx, answer_rx) = unbounded_channel::<String>();
-    ctx.user_response_rx = Some(Arc::new(tokio::sync::Mutex::new(answer_rx)));
-    if nested {
-        ctx.task_id = Some(Arc::from(SUBAGENT_TASK_ID));
-    }
-
-    let result = exec(&reg, TASK_TOOL, task_input(), &ctx);
-
-    if nested {
-        let guarded = next_event(&mut events, |event| match event {
-            AgentEvent::ToolDone(done) if done.id == GUARDED_CALL_ID => Some(done),
-            _ => None,
-        });
-        let (reply, failed) = done_text(&guarded);
-        assert!(failed && reply.contains(UNATTENDED), "{reply}");
-    } else {
-        assert!(result.backgrounded);
-        host.wait_permission_request();
-        host.host.event_handle().cancel_plugin_session(CALL_ID);
-        host.task_done();
     }
 }
 

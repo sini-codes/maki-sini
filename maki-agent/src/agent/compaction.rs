@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::env;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,164 +8,30 @@ use maki_providers::{
     ContentBlock, ContextGauge, IMAGE_PLACEHOLDER, Message, Model, RequestOptions, Role,
     StreamResponse,
 };
-use serde_json::{Value, json};
+use maki_storage::id::SessionRef;
 use tracing::{info, warn};
 
 use super::frame::{RunContextBuilder, fit_frame};
 use super::history::{History, remove_orphaned_tool_results, stamp_new, strip_thinking};
-use super::hook::{AgentHooks, AgentSlot};
 use super::streaming::{StreamError, StreamRequest, min_output, stream_with_retry};
+use crate::cancel::CancelToken;
 use crate::mcp::McpSession;
 use crate::prompt::COMPACTION_USER;
-use crate::tools::hook::Verdict;
-use crate::tools::truncate_bytes;
-use crate::{
-    AgentError, AgentEvent, DoneReason, EventSender, RunLedger, SteerKind, TurnCompleteEvent,
-};
+use crate::{AgentError, AgentEvent, DoneReason, EventSender, RunLedger, TurnCompleteEvent};
 
 const CONTINUE_AFTER_COMPACT: &str = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed. If the summary contains a todo list, restore it with todo_write and keep it updated. If you learned important project context during this session, consider saving it to memory before it's lost.";
 const TOOL_RESULT_PLACEHOLDER: &str = "[tool result]";
-/// How much of the newest tool output survives a compaction verbatim. This
-/// used to be a count, which kept three huge results and threw away thirty
-/// cheap ones, so one giant MCP dump could sit in the protected tail and blow
-/// the window on every retry.
 const RECENT_TOOL_RESULT_BUDGET: usize = 64 * 1024;
-/// A summary runs to a few thousand tokens. Giving compaction the full turn
-/// budget would reserve tens of thousands it cannot use, on the one request
-/// already sent under the most context pressure a session ever sees.
 const SUMMARY_OUTPUT_BUDGET: u32 = 16_384;
-/// Ceiling on everything [`reserved`] holds back, as a share of the window.
-///
-/// The floor under a reservation is a fixed token count and the buffer can be
-/// written as one, so on a small window either can reach the whole context. A
-/// reservation that large leaves no usable window at all: every turn reads as
-/// an overflow, and compaction cannot get under a threshold of zero, so a
-/// llama.cpp server started with `n_ctx 4096` summarized itself before every
-/// single turn.
 const MAX_RESERVED_PERCENT: u32 = 50;
-/// A layer only needs a taste of each result to judge it. Shipping a 40 KB
-/// build log to Lua for every result of a long session would cost more than
-/// the layer saves. `bytes` still tells the full size.
-const PREPARE_TEXT_MAX: usize = 4 * 1024;
-/// Overflow pruning and the empty summary retry share this budget.
 const MAX_SUMMARY_ATTEMPTS: u32 = 3;
-
-pub(super) const FIELD_SKIP: &str = "skip";
-const FIELD_REASON: &str = "reason";
-const FIELD_INSTRUCTIONS: &str = "instructions";
-pub(super) const FIELD_CONTINUE: &str = "continue";
-pub(super) const FIELD_DEFER: &str = "defer";
-const FIELD_COLLAPSE: &str = "collapse";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CompactReason {
     Auto,
-    /// The provider already refused the prompt as too long. Compaction is the
-    /// only way out, so a layer cannot skip this one.
     Overflow,
     Manual,
-    /// A plugin asked through `maki.session.request_compact`. Hooks get it as
-    /// its own reason so a layer honoring user intent can tell it from a
-    /// typed `/compact`.
     Requested,
-}
-
-impl CompactReason {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Overflow => "overflow",
-            Self::Manual => "manual",
-            Self::Requested => "requested",
-        }
-    }
-}
-
-/// Both strings go on top of the configured ones and never replace them, so a
-/// plugin cannot quietly drop what the user put in config.
-#[derive(Default)]
-pub(super) struct CompactSteer {
-    /// Already holds the `/compact` request's own words, with the layer's
-    /// after them.
-    pub instructions: Option<String>,
-    pub continue_text: Option<String>,
-}
-
-fn join_lines<'a>(parts: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
-    let joined = parts
-        .into_iter()
-        .filter_map(normalize)
-        .collect::<Vec<_>>()
-        .join("\n");
-    (!joined.is_empty()).then_some(joined)
-}
-
-/// `agent.stop` and `agent.compact.before` both resume the run with it.
-pub(super) fn continue_text(value: &Value) -> Option<&str> {
-    normalize(value.get(FIELD_CONTINUE).and_then(Value::as_str))
-}
-
-/// What a layer settled on for a compaction.
-pub(super) enum CompactionPlan {
-    /// The compaction is skipped. The gauge stays where it was, so an
-    /// automatic one simply asks again before the next turn.
-    Skipped,
-    /// The layer bought the transcript one turn: the nudge is the model's
-    /// next message and the ask after that turn is granted. One defer per
-    /// compaction, automatic only, so a layer cannot starve the gauge.
-    Deferred(String),
-    Proceed(CompactSteer),
-}
-
-pub(super) async fn steer_compaction(
-    hooks: &AgentHooks<'_>,
-    config: &AgentConfig,
-    reason: CompactReason,
-    request: Option<&str>,
-    can_defer: bool,
-) -> CompactionPlan {
-    let verdict = hooks
-        .fire(AgentSlot::CompactBefore, || {
-            json!({
-                FIELD_REASON: reason.as_str(),
-                "context_size": hooks.context_size,
-                "usable": usable(hooks.model, config),
-                "request_instructions": request,
-            })
-        })
-        .await;
-    let (skip, added, continue_with, defer) = match &verdict {
-        Verdict::Replaced(value) => (
-            value
-                .get(FIELD_SKIP)
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            value.get(FIELD_INSTRUCTIONS).and_then(Value::as_str),
-            continue_text(value),
-            normalize(value.get(FIELD_DEFER).and_then(Value::as_str)),
-        ),
-        Verdict::Denied(why) => {
-            info!(reason = %why, "agent.compact.before asked to skip");
-            (true, None, None, None)
-        }
-        Verdict::Unchanged | Verdict::Ask { .. } => (false, None, None, None),
-    };
-    // A defer is one turn, so it works the same in a task child as in main.
-    if can_defer && let Some(nudge) = defer {
-        info!("agent.compact.before deferred the compaction");
-        return CompactionPlan::Deferred(nudge.to_owned());
-    }
-    if skip && reason != CompactReason::Overflow {
-        info!(
-            reason = reason.as_str(),
-            "agent.compact.before skipped the compaction"
-        );
-        return CompactionPlan::Skipped;
-    }
-    CompactionPlan::Proceed(CompactSteer {
-        instructions: join_lines([request, added]),
-        continue_text: continue_with.map(str::to_owned),
-    })
 }
 
 fn percent_of(tokens: u32, percent: u32) -> u32 {
@@ -220,9 +85,12 @@ pub(super) struct Compacted {
 pub(super) async fn compact_history(
     provider: &dyn maki_providers::provider::Provider,
     model: &Model,
+    session_model: &Model,
     history: &mut History,
     event_tx: &EventSender,
-    hooks: &AgentHooks<'_>,
+    cancel: &CancelToken,
+    session_id: Option<&SessionRef>,
+    context_size: u32,
     config: &AgentConfig,
     instructions: Option<&str>,
     carry_len: usize,
@@ -236,7 +104,7 @@ pub(super) async fn compact_history(
     remove_orphaned_tool_results(&mut compaction_history);
     strip_images(&mut compaction_history);
     strip_thinking(&mut compaction_history);
-    prepare_collapse(hooks, &mut compaction_history, RECENT_TOOL_RESULT_BUDGET).await;
+    collapse_tool_results(&mut compaction_history, RECENT_TOOL_RESULT_BUDGET);
     compaction_history.push(Message::user(summary_prompt(config, instructions)));
 
     let empty_tools = serde_json::json!([]);
@@ -254,23 +122,16 @@ pub(super) async fn compact_history(
                 tools: &empty_tools,
                 opts: RequestOptions::default(),
                 output_budget: SUMMARY_OUTPUT_BUDGET,
-                session_id: hooks.session_id,
+                session_id,
                 retry,
             },
-            // A stripped, collapsed rewrite of the transcript, far smaller than
-            // it. Sizing this request as the session would trim the
-            // summariser's budget by the weight of the messages it is deleting,
-            // and its measurement describes a prompt the session never had.
             None,
             event_tx,
-            hooks.cancel,
+            cancel,
         )
         .await
         {
             Ok(response) => {
-                // The summary request never asks for fast mode, so it costs the
-                // standard rate. It is banked before the text is checked,
-                // because an unusable summary was still paid for.
                 ledger.add(
                     response.usage,
                     model.billed_cost(&response.usage, false),
@@ -278,7 +139,14 @@ pub(super) async fn compact_history(
                 );
                 let stop_reason = response.stop_reason;
                 match finish_compact(
-                    response, history, summarized, event_tx, model, hooks, config,
+                    response,
+                    history,
+                    summarized,
+                    event_tx,
+                    model,
+                    session_model,
+                    context_size,
+                    config,
                 ) {
                     // Just once. This is the biggest request a session sends,
                     // and a model that comes back empty twice, say because its
@@ -361,21 +229,22 @@ fn rebuild_history(
     (new_history, summary_len)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_compact(
     response: StreamResponse,
     history: &mut History,
     summarized: usize,
     event_tx: &EventSender,
     model: &Model,
-    hooks: &AgentHooks<'_>,
+    session_model: &Model,
+    prev_context_size: u32,
     config: &AgentConfig,
 ) -> Result<(String, usize), AgentError> {
     let summary = response.message.first_text_content().map(str::to_owned);
-    // An unusable summary leaves the session as it was, so it keeps its size.
     let context_size = if summary.is_some() {
         response.usage.output.min(u32::MAX as u64) as u32
     } else {
-        hooks.context_size
+        prev_context_size
     };
     let _ = event_tx.send(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
         message: response.message.clone(),
@@ -385,7 +254,7 @@ fn finish_compact(
         cost: model.billed_cost(&response.usage, false),
         subsidised_list_cost: model.subsidised_list_cost(&response.usage, false),
         context_size: Some(context_size),
-        context_window: hooks.model.context_window,
+        context_window: session_model.context_window,
     })));
 
     // Swapping the history for a summary the model never wrote would throw the
@@ -424,23 +293,23 @@ fn finish_compact(
 pub async fn compact(
     provider: &dyn maki_providers::provider::Provider,
     model: &Model,
+    session_model: &Model,
     history: &mut History,
     gauge: &mut ContextGauge,
     context: &RunContextBuilder,
     workflow: bool,
     mcp: Option<&McpSession>,
     event_tx: &EventSender,
-    hooks: &AgentHooks<'_>,
+    cancel: &CancelToken,
+    session_id: Option<&SessionRef>,
     config: &AgentConfig,
     instructions: Option<&str>,
     retry: RetryPolicy,
-    reason: CompactReason,
+    _reason: CompactReason,
     ledger: &RunLedger,
 ) -> Result<DoneReason, AgentError> {
     let size_before = gauge.size();
     let spent_before = ledger.totals();
-    // Only a summary that landed is a turn, so an ending that changed nothing
-    // reports none.
     let end = |ending: DoneReason,
                summarized: bool,
                context_size: u32|
@@ -451,28 +320,19 @@ pub async fn compact(
             cost: totals.cost,
             list_cost: totals.list_cost,
             context_size,
-            context_window: hooks.model.context_window,
+            context_window: session_model.context_window,
             num_turns: u32::from(summarized),
             reason: ending,
         })?;
         Ok(ending)
     };
-    let plan = if history.is_empty() {
-        CompactionPlan::Skipped
-    } else {
-        steer_compaction(hooks, config, reason, instructions, false).await
-    };
-    if hooks.cancel.is_cancelled() {
+    if cancel.is_cancelled() {
         return end(DoneReason::Cancelled, false, size_before);
     }
-    // `Compact` and not `EndTurn`, so a goal loop reading this sees
-    // housekeeping and does not treat it as a turn boundary.
-    let CompactionPlan::Proceed(steer) = plan else {
+    if history.is_empty() {
         return end(DoneReason::Compact, false, size_before);
-    };
-    // Asked for before the transcript goes, while a cancel can still end
-    // this with nothing changed.
-    let Ok(next) = hooks.cancel.race(context(hooks.model, workflow)).await else {
+    }
+    let Ok(next) = cancel.race(context(session_model, workflow)).await else {
         return end(DoneReason::Cancelled, false, size_before);
     };
     let Compacted {
@@ -480,11 +340,14 @@ pub async fn compact(
     } = match compact_history(
         provider,
         model,
+        session_model,
         history,
         event_tx,
-        hooks,
+        cancel,
+        session_id,
+        size_before,
         config,
-        steer.instructions.as_deref(),
+        instructions,
         0,
         retry,
         ledger,
@@ -492,34 +355,21 @@ pub async fn compact(
     .await
     {
         Ok(compacted) => compacted,
-        // `finish_compact` is the only writer in here, so a cancel leaves the
-        // transcript and the gauge untouched and the session carries on.
         Err(AgentError::Cancelled) => return end(DoneReason::Cancelled, false, size_before),
         Err(e) => return Err(e),
     };
-    if let Some(text) = steer.continue_text {
-        event_tx.send(AgentEvent::Steered {
-            kind: SteerKind::CompactContinued,
-            text: text.clone(),
-        })?;
-        history.push(Message::synthetic(text));
-    }
-    fit_frame(history, next, mcp, hooks.model);
+    fit_frame(history, next, mcp, session_model);
     if let Some((system, tools)) = history.request_prefix() {
         gauge.reset(history.as_slice(), system, tools);
     }
 
-    // The summariser read a subset of the session's prompt, so its own count is
-    // a floor on the size before, and the only number a gauge that has not seen
-    // a turn yet can offer. The ledger can open with spend carried from moved
-    // work, which read none of it.
     let summarized_input = ledger.totals().since(&spent_before).usage.total_input();
     let context_size_before = size_before.max(summarized_input.min(u32::MAX as u64) as u32);
     let context_size_after = gauge.size();
     event_tx.send(AgentEvent::CompactionDone {
         context_size_before,
         context_size_after,
-        context_window: hooks.model.context_window,
+        context_window: session_model.context_window,
         summary,
         duration_ms: duration.as_millis() as u64,
     })?;
@@ -640,74 +490,6 @@ fn collapse_tool_results(messages: &mut [Message], budget: usize) -> bool {
     apply_collapse(messages, &positions, &collapse)
 }
 
-/// The host's own pick rides along in `collapse`, so a layer that only wants
-/// to spare one result edits that list and hands it back, instead of redoing
-/// the budget math. Indices start at 1 because a Lua list does.
-fn prepare_value(
-    messages: &[Message],
-    positions: &[(usize, usize)],
-    collapse: &[bool],
-    budget: usize,
-) -> Value {
-    let calls: HashMap<&str, (&str, &Value)> = messages
-        .iter()
-        .flat_map(Message::tool_uses)
-        .map(|(id, name, input)| (id, (name, input)))
-        .collect();
-    let results: Vec<Value> = positions
-        .iter()
-        .enumerate()
-        .map(|(i, &pos)| {
-            let (tool_use_id, text, is_error) = tool_result(messages, pos);
-            let (tool, input) = calls
-                .get(tool_use_id)
-                .map_or((None, None), |(name, input)| (Some(*name), Some(*input)));
-            json!({
-                "index": i + 1,
-                "tool": tool,
-                "input": input,
-                "bytes": text.len(),
-                "text": truncate_bytes(text, PREPARE_TEXT_MAX),
-                "is_error": is_error,
-            })
-        })
-        .collect();
-    let picked: Vec<usize> = collapse
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| **c)
-        .map(|(i, _)| i + 1)
-        .collect();
-    json!({ "results": results, "budget": budget, FIELD_COLLAPSE: picked })
-}
-
-/// The layer only picks. The host still makes the edit, so no layer can
-/// orphan a tool call or lose the user's message along the way.
-async fn prepare_collapse(hooks: &AgentHooks<'_>, messages: &mut [Message], budget: usize) {
-    let positions = tool_result_positions(messages);
-    if positions.is_empty() {
-        return;
-    }
-    let mut collapse = default_collapse(messages, &positions, budget);
-    let verdict = hooks
-        .fire(AgentSlot::CompactPrepare, || {
-            prepare_value(messages, &positions, &collapse, budget)
-        })
-        .await;
-    if let Verdict::Replaced(value) = verdict
-        && let Some(picked) = value.get(FIELD_COLLAPSE).and_then(Value::as_array)
-    {
-        collapse.fill(false);
-        let indices = picked.iter().filter_map(Value::as_u64);
-        for i in indices.filter_map(|index| (index as usize).checked_sub(1)) {
-            if let Some(slot) = collapse.get_mut(i) {
-                *slot = true;
-            }
-        }
-    }
-    apply_collapse(messages, &positions, &collapse);
-}
-
 fn truncate_oldest_round(messages: &mut Vec<Message>) {
     if messages.len() <= 1 {
         return;
@@ -761,9 +543,8 @@ mod tests {
 
     use super::*;
     use crate::agent::frame::RunContext;
-    use crate::agent::hook::testing::script;
     use crate::cancel::CancelToken;
-    use crate::tools::{RequestTools, ToolRegistry};
+    use crate::tools::RequestTools;
     use crate::{AgentConfig, RunTotals};
     use maki_config::CompactionBuffer;
 
@@ -919,22 +700,6 @@ mod tests {
         }
     }
 
-    fn test_hooks<'a>(
-        registry: &'a ToolRegistry,
-        session_id: Option<&'a SessionRef>,
-        model: &'a Model,
-        cancel: &'a CancelToken,
-    ) -> AgentHooks<'a> {
-        AgentHooks {
-            registry,
-            session_id,
-            task_id: None,
-            model,
-            cancel,
-            context_size: 0,
-        }
-    }
-
     async fn summarize(
         provider: &MockProvider,
         history: &mut History,
@@ -944,10 +709,10 @@ mod tests {
         cancel: &CancelToken,
     ) -> Result<DoneReason, AgentError> {
         let (raw_tx, _rx) = unbounded_channel();
-        let registry = ToolRegistry::new();
         let model = default_model();
         compact(
             provider,
+            &model,
             &model,
             history,
             gauge,
@@ -955,7 +720,8 @@ mod tests {
             false,
             None,
             &EventSender::new(raw_tx, 0),
-            &test_hooks(&registry, None, &model, cancel),
+            cancel,
+            None,
             config,
             instructions,
             RetryPolicy::default(),
@@ -972,15 +738,17 @@ mod tests {
         session_id: Option<&SessionRef>,
     ) {
         let (raw_tx, _rx) = unbounded_channel();
-        let registry = ToolRegistry::new();
         let model = default_model();
         let cancel = CancelToken::none();
         compact_history(
             provider,
             &model,
+            &model,
             history,
             &EventSender::new(raw_tx, 0),
-            &test_hooks(&registry, session_id, &model, &cancel),
+            &cancel,
+            session_id,
+            0,
             &AgentConfig::default(),
             None,
             carry_len,
@@ -1086,22 +854,21 @@ mod tests {
         let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
         let mut gauge = ContextGauge::restored(SUMMARISED_PROMPT);
         let (raw_tx, mut rx) = unbounded_channel();
-        let registry = ToolRegistry::new();
         let model = default_model();
         let cancel = CancelToken::none();
-        let mut hooks = test_hooks(&registry, None, &model, &cancel);
-        hooks.context_size = gauge.size();
 
         let result = compact(
             &provider,
             &small_context_model(SUMMARY_CONTEXT_WINDOW),
+            &model,
             &mut history,
             &mut gauge,
             &bare_context(),
             false,
             None,
             &EventSender::new(raw_tx, 0),
-            &hooks,
+            &cancel,
+            None,
             &AgentConfig::default(),
             None,
             RetryPolicy::default(),
@@ -1175,12 +942,12 @@ mod tests {
             Message::user("second".into()),
         ]);
         let (raw_tx, mut rx) = unbounded_channel();
-        let registry = ToolRegistry::new();
         let model = default_model();
         let cancel = CancelToken::none();
 
         let result = compact(
             &provider,
+            &model,
             &model,
             &mut history,
             &mut ContextGauge::default(),
@@ -1188,7 +955,8 @@ mod tests {
             false,
             None,
             &EventSender::new(raw_tx, 0),
-            &test_hooks(&registry, None, &model, &cancel),
+            &cancel,
+            None,
             &AgentConfig::default(),
             None,
             RetryPolicy::default(),
@@ -1282,10 +1050,10 @@ mod tests {
         context: &RunContextBuilder,
     ) -> (Result<DoneReason, AgentError>, Vec<AgentEvent>) {
         let (raw_tx, mut rx) = unbounded_channel();
-        let registry = ToolRegistry::new();
         let model = default_model();
         let result = compact(
             provider,
+            &model,
             &model,
             history,
             &mut ContextGauge::default(),
@@ -1293,7 +1061,8 @@ mod tests {
             false,
             None,
             &EventSender::new(raw_tx, 0),
-            &test_hooks(&registry, None, &model, cancel),
+            cancel,
+            None,
             &AgentConfig::default(),
             None,
             RetryPolicy::default(),
@@ -1461,242 +1230,6 @@ mod tests {
             &history.as_slice().last().unwrap().content[0],
             ContentBlock::Text { text } if text == POST
         ));
-    }
-
-    const LAYER_EXTRA: &str = "Name every file you touched";
-    const SUMMARY: &str = "We fixed the flaky test in run.rs";
-
-    fn before_answers(value: Value) -> impl Fn(AgentSlot, &Value) -> Verdict + Send + Sync {
-        move |slot, _| match slot {
-            AgentSlot::CompactBefore => Verdict::Replaced(value.clone()),
-            _ => Verdict::Unchanged,
-        }
-    }
-
-    /// Runs a compaction with a gauge at [`SUMMARISED_PROMPT`] and hands
-    /// back every event it sent.
-    async fn summarize_steered(
-        provider: &MockProvider,
-        history: &mut History,
-        instructions: Option<&str>,
-        reason: CompactReason,
-        answer: impl Fn(AgentSlot, &Value) -> Verdict + Send + Sync + 'static,
-    ) -> (Result<DoneReason, AgentError>, Vec<AgentEvent>) {
-        let (raw_tx, mut rx) = unbounded_channel();
-        let registry = ToolRegistry::new();
-        script(&registry, answer);
-        let model = default_model();
-        let cancel = CancelToken::none();
-        let result = compact(
-            provider,
-            &small_context_model(SUMMARY_CONTEXT_WINDOW),
-            history,
-            &mut ContextGauge::restored(SUMMARISED_PROMPT),
-            &bare_context(),
-            false,
-            None,
-            &EventSender::new(raw_tx, 0),
-            &test_hooks(&registry, None, &model, &cancel),
-            &AgentConfig::default(),
-            instructions,
-            RetryPolicy::default(),
-            reason,
-            &RunLedger::default(),
-        )
-        .await;
-        (
-            result,
-            iter::from_fn(|| rx.try_recv().ok())
-                .map(|e| e.event)
-                .collect(),
-        )
-    }
-
-    /// The mock holds no responses, so any request would panic.
-    #[tokio::test]
-    async fn manual_compact_skipped_by_layer_ends_without_a_request() {
-        let provider = MockProvider::new(Vec::new());
-        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
-
-        let (result, events) = summarize_steered(
-            &provider,
-            &mut history,
-            None,
-            CompactReason::Manual,
-            before_answers(json!({ FIELD_SKIP: true })),
-        )
-        .await;
-
-        assert_eq!(result.unwrap(), DoneReason::Compact);
-        assert_eq!(history.len(), 1);
-        assert_eq!(history.as_slice()[0].user_text(), Some(KEPT_TEXT));
-        assert!(!events.iter().any(|e| matches!(
-            e,
-            AgentEvent::CompactionStarted | AgentEvent::CompactionDone { .. }
-        )));
-        let done: Vec<_> = events
-            .iter()
-            .filter_map(|e| match e {
-                AgentEvent::Done {
-                    usage,
-                    context_size,
-                    context_window,
-                    reason,
-                    ..
-                } => Some((*usage, *context_size, *context_window, *reason)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            done,
-            [(
-                TokenUsage::default(),
-                SUMMARISED_PROMPT,
-                default_model().context_window,
-                DoneReason::Compact
-            )]
-        );
-    }
-
-    #[tokio::test]
-    async fn layer_instructions_follow_the_requests_own() {
-        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
-        let mut history = History::new(vec![Message::user("work".into())]);
-
-        let (result, _) = summarize_steered(
-            &provider,
-            &mut history,
-            Some(REQUEST_EXTRA),
-            CompactReason::Manual,
-            before_answers(json!({ FIELD_INSTRUCTIONS: LAYER_EXTRA })),
-        )
-        .await;
-        result.unwrap();
-
-        let requests = provider.requests.lock().unwrap();
-        let prompt = requests[0].last().unwrap().first_text_content().unwrap();
-        let request_at = prompt.find(REQUEST_EXTRA).expect(prompt);
-        let layer_at = prompt.find(LAYER_EXTRA).expect(prompt);
-        assert!(request_at < layer_at, "{prompt}");
-    }
-
-    #[test_case(CompactReason::Manual, "manual" ; "manual")]
-    #[test_case(CompactReason::Requested, "requested" ; "requested")]
-    #[tokio::test]
-    async fn compact_tells_the_layer_why(reason: CompactReason, expected: &str) {
-        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
-        let mut history = History::new(vec![Message::user("work".into())]);
-        let seen = Arc::new(Mutex::new(None));
-        let captured = Arc::clone(&seen);
-
-        let (result, _) = summarize_steered(
-            &provider,
-            &mut history,
-            None,
-            reason,
-            move |slot, payload| {
-                if matches!(slot, AgentSlot::CompactBefore) {
-                    *captured.lock().unwrap() = payload
-                        .get(FIELD_REASON)
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                }
-                Verdict::Unchanged
-            },
-        )
-        .await;
-
-        result.unwrap();
-        assert_eq!(seen.lock().unwrap().as_deref(), Some(expected));
-    }
-
-    const KEEP_GOING: &str = "keep going after the summary";
-
-    #[tokio::test]
-    async fn manual_compact_steers_the_layers_words() {
-        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
-        let mut history = History::new(vec![Message::user("work".into())]);
-
-        let (result, events) = summarize_steered(
-            &provider,
-            &mut history,
-            None,
-            CompactReason::Manual,
-            before_answers(json!({ FIELD_CONTINUE: KEEP_GOING })),
-        )
-        .await;
-        assert_eq!(result.unwrap(), DoneReason::Compact);
-
-        assert!(
-            events.iter().any(|e| matches!(
-                e,
-                AgentEvent::Steered { kind: SteerKind::CompactContinued, text } if text == KEEP_GOING
-            )),
-            "the TUI hears the layer's words: {events:?}"
-        );
-        assert_eq!(
-            history.as_slice().last().unwrap().first_text_content(),
-            Some(KEEP_GOING)
-        );
-    }
-
-    #[tokio::test]
-    async fn manual_compact_reports_the_summary() {
-        let usage = TokenUsage {
-            input: SUMMARISED_INPUT / 2,
-            output: SUMMARY.len() as u64,
-            ..Default::default()
-        };
-        let provider = MockProvider::new(vec![Ok(StreamResponse {
-            message: Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::Text {
-                    text: SUMMARY.into(),
-                }],
-                ..Default::default()
-            },
-            usage,
-            ..text_response(StopReason::EndTurn)
-        })]);
-        let mut history = History::new(vec![Message::user("work".into())]);
-
-        let (result, events) = summarize_steered(
-            &provider,
-            &mut history,
-            None,
-            CompactReason::Manual,
-            |_, _| Verdict::Unchanged,
-        )
-        .await;
-        assert_eq!(result.unwrap(), DoneReason::Compact);
-
-        let [
-            AgentEvent::CompactionStarted,
-            AgentEvent::TurnComplete(turn),
-            AgentEvent::CompactionDone {
-                context_size_after,
-                context_window,
-                summary,
-                ..
-            },
-            AgentEvent::Done {
-                usage: done_usage,
-                context_size,
-                context_window: done_window,
-                ..
-            },
-        ] = events.as_slice()
-        else {
-            panic!("{events:?}");
-        };
-        assert_eq!(summary, SUMMARY);
-        assert_eq!(*done_usage, usage);
-        assert_eq!(context_size, context_size_after);
-        let session_window = default_model().context_window;
-        assert_eq!(
-            [turn.context_window, *context_window, *done_window],
-            [session_window; 3]
-        );
     }
 
     #[test_case(None, None, false, false ; "no_instructions")]
@@ -1887,61 +1420,6 @@ mod tests {
         assert!(
             matches!(&messages[0].content[2], ContentBlock::Text { text } if text == KEPT_TEXT)
         );
-    }
-
-    /// The layer flips the host's pick, and its index past the end is dropped
-    /// rather than trusted.
-    #[tokio::test]
-    async fn prepare_layer_picks_what_collapses() {
-        const TOOL: &str = "read";
-        const OUT_OF_RANGE: usize = 99;
-        let mut messages = vec![
-            Message {
-                role: Role::Assistant,
-                content: vec![
-                    ContentBlock::tool_use("t1", TOOL, json!({})),
-                    ContentBlock::tool_use("t2", TOOL, json!({})),
-                ],
-                ..Default::default()
-            },
-            Message {
-                role: Role::User,
-                content: vec![
-                    ContentBlock::tool_result("t1", OLD_RESULT, false),
-                    ContentBlock::tool_result("t2", NEW_RESULT, true),
-                ],
-                ..Default::default()
-            },
-        ];
-        let registry = ToolRegistry::new();
-        let seen = script(&registry, |_, _| {
-            Verdict::Replaced(json!({ FIELD_COLLAPSE: [2, OUT_OF_RANGE] }))
-        });
-        let model = default_model();
-        let cancel = CancelToken::none();
-
-        prepare_collapse(
-            &test_hooks(&registry, None, &model, &cancel),
-            &mut messages,
-            NEW_RESULT.len(),
-        )
-        .await;
-
-        let (slot, value) = seen.lock().unwrap()[0].clone();
-        assert_eq!(slot, AgentSlot::CompactPrepare);
-        assert_eq!(value[FIELD_COLLAPSE], json!([1]));
-        assert_eq!(value["results"][0]["tool"], TOOL);
-        assert_eq!(value["results"][0]["is_error"], false);
-        assert_eq!(value["results"][1]["is_error"], true);
-        let contents: Vec<&str> = messages[1]
-            .content
-            .iter()
-            .map(|b| match b {
-                ContentBlock::ToolResult { content, .. } => content.as_str(),
-                _ => "",
-            })
-            .collect();
-        assert_eq!(contents, [OLD_RESULT, TOOL_RESULT_PLACEHOLDER]);
     }
 
     fn tool_use(id: &str) -> Message {

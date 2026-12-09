@@ -25,7 +25,6 @@ use futures::future::{LocalBoxFuture, select_all};
 use futures::stream::{FuturesUnordered, StreamExt};
 use maki_agent::agent::SessionExport;
 use maki_agent::command::CustomCommand;
-use maki_agent::permissions::PermissionManager;
 use maki_agent::session::Resumed;
 use maki_agent::{
     AgentConfig, AgentEvent, CancelToken, CompactReason, Envelope, HostPrompt, McpCommand,
@@ -35,13 +34,13 @@ use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, ProjectConfig, UiConfig};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::session_snapshot::{
-    MODE_BUILD, MODE_PLAN, STATUS_IDLE, STATUS_NEEDS_INPUT, STATUS_WORKING, SessionQueueSnapshot,
+    MODE_BUILD, STATUS_IDLE, STATUS_NEEDS_INPUT, STATUS_WORKING, SessionQueueSnapshot,
     SessionSnapshot,
 };
 use maki_lua::{
     EventHandle, HintReader, InputMode, InputRequest, InputRulesReader, Key, KeymapReader,
-    LuaCommandReader, ModelRequest, PackCommand, PackPreparation, PlanRequest, SessionEndReason,
-    SessionRequest, TaskRequest, UiAction, UiReply, WinEvent, fetch_provider_usage,
+    LuaCommandReader, ModelRequest, PackCommand, PackPreparation, SessionEndReason, SessionRequest,
+    TaskRequest, UiAction, UiReply, WinEvent, fetch_provider_usage,
 };
 use maki_providers::Timeouts;
 use maki_providers::model_registry;
@@ -139,7 +138,6 @@ pub struct EventLoopParams {
     pub input_history_size: usize,
     /// Caps stderr.log, where the TUI sends fd 2.
     pub max_log_bytes: u64,
-    pub permissions: Arc<PermissionManager>,
     pub timeouts: Timeouts,
     pub exit_on_done: bool,
     /// How long `exit_on_done` waits for background work, `None` for not at all.
@@ -328,12 +326,10 @@ fn select_notification(
     }
 }
 
-/// The OSC 7501 kinds stop at permission, question and auth, so the plan
-/// menu passes as a question and the package review as a permission.
 fn blocked_kind(attention: &Attention) -> BlockedKind {
     match attention {
-        Attention::Permission { .. } | Attention::PackReview => BlockedKind::Permission,
-        Attention::Question | Attention::PlanReady => BlockedKind::Question,
+        Attention::PackReview => BlockedKind::Permission,
+        Attention::Question => BlockedKind::Question,
         Attention::Authentication => BlockedKind::Auth,
     }
 }
@@ -437,7 +433,6 @@ fn parse_session_id(id: &str) -> Result<MakiId, String> {
 fn parse_mode(mode: &str) -> Result<Mode, String> {
     match mode {
         MODE_BUILD => Ok(Mode::Build),
-        MODE_PLAN => Ok(Mode::Plan),
         other => Err(format!("{UNKNOWN_MODE_ERR}, got {other:?}")),
     }
 }
@@ -503,10 +498,6 @@ struct SpawnCtx {
     config: AgentConfig,
     ui_config: UiConfig,
     input_history_size: usize,
-    /// Prototype only: every runtime forks its own manager so session rules
-    /// stay per-session. `App::new` then restates the fork from the session's
-    /// meta, so a toggle the prototype never heard about still holds.
-    permissions: Arc<PermissionManager>,
     timeouts: Timeouts,
     custom_commands: Arc<[CustomCommand]>,
     lua_command_reader: LuaCommandReader,
@@ -528,7 +519,6 @@ impl SpawnCtx {
     fn spawn_runtime(&self, open: OpenSession, slot: Arc<ModelSlot>) -> SessionRuntime {
         let session = &open.session;
         let resumed = !session.messages().is_empty();
-        let permissions = Arc::new(self.permissions.fork());
         let cell = Arc::new(ArcSwap::from(Arc::clone(&slot)));
         let handles = AgentHandles::spawn(
             &cell,
@@ -544,7 +534,6 @@ impl SpawnCtx {
             },
             self.config.clone(),
             self.ui_config.tool_output_lines,
-            &permissions,
             self.lua_event_handle.clone(),
             AgentDeps {
                 mcp_handle: self.mcp_handle.clone(),
@@ -569,7 +558,6 @@ impl SpawnCtx {
             Arc::clone(&self.storage_writer),
             self.ui_config.clone(),
             self.input_history_size,
-            permissions,
             Arc::clone(&self.custom_commands),
             self.lua_event_handle.clone(),
         );
@@ -956,7 +944,6 @@ impl<'t> EventLoop<'t> {
             ui_config,
             input_history_size,
             max_log_bytes: _,
-            permissions,
             timeouts,
             exit_on_done,
             background_wait,
@@ -1024,7 +1011,6 @@ impl<'t> EventLoop<'t> {
             config,
             ui_config,
             input_history_size,
-            permissions,
             timeouts,
             custom_commands: Arc::from(commands),
             lua_command_reader,
@@ -1444,9 +1430,6 @@ impl<'t> EventLoop<'t> {
             }
             UiAction::Task { req, reply_tx } => {
                 let _ = reply_tx.send(self.handle_task_request(req));
-            }
-            UiAction::Plan { req, reply_tx } => {
-                let _ = reply_tx.send(self.handle_plan_request(req));
             }
             UiAction::WinSaveView { reply_tx } => {
                 let _ = reply_tx.send(self.focused_app().win_view());
@@ -1942,16 +1925,6 @@ impl<'t> EventLoop<'t> {
         let _ = reply_tx.send(reply);
     }
 
-    /// Route a plan-surface request to the session it names, or the focused
-    /// one when it names none. Plan state is per session, so a plugin woken
-    /// by a background tab's `PlanReady` would otherwise read the wrong plan.
-    fn handle_plan_request(&mut self, req: PlanRequest) -> UiReply {
-        let idx = self.resolve_session_index(req.session())?;
-        match req {
-            PlanRequest::Read { .. } => Ok(self.sessions[idx].app.plan_snapshot()),
-        }
-    }
-
     fn handle_task_request(&mut self, req: TaskRequest) -> UiReply {
         match req {
             TaskRequest::List => Ok(json!(self.focused_app().tasks())),
@@ -2096,11 +2069,7 @@ impl<'t> EventLoop<'t> {
             cwd: app.state.session.cwd.clone(),
             title: Some(app.state.session.title.clone()),
             model: app.state.model.spec(),
-            mode: if app.state.mode == Mode::Plan {
-                MODE_PLAN
-            } else {
-                MODE_BUILD
-            },
+            mode: MODE_BUILD,
             thinking: Some(app.state.thinking.to_string()),
             fast: Some(app.state.fast),
             status: SessionStatus::of(app).as_str(),
@@ -2869,8 +2838,7 @@ mod tests {
     use super::*;
     use crate::agent::model_slots::tests::{OTHER_SPEC, STARTUP_SPEC, slots, strict_policy};
     use crate::app::tests::{
-        MOVED_ID, answer_permission, app_with_moved_call, ask_tool_permission, end_turn,
-        open_question_float, streaming_app, test_app,
+        MOVED_ID, app_with_moved_call, end_turn, open_question_float, streaming_app, test_app,
     };
 
     use crate::components::BackgroundOutcome;
@@ -2886,8 +2854,6 @@ mod tests {
     use tokio::sync::oneshot;
 
     const OBSERVATION: &str = "failed";
-    const ASKED_TOOL: &str = "bash";
-    const OTHER_TOOL: &str = "write";
     const USER_TEXT: &str = "hello";
     const SHELL_RESULT: &str = "command finished";
 
@@ -3137,21 +3103,6 @@ mod tests {
         assert_eq!(SessionStatus::of(&app), SessionStatus::Idle);
     }
 
-    /// The next permission prompt opens the moment one is answered, so the
-    /// session never leaves `needs_input` in between. Only a status that
-    /// names the prompt tells a plugin the session waits on something new.
-    #[test_case(OTHER_TOOL, true ; "another_tool_is_a_new_status")]
-    #[test_case(ASKED_TOOL, false ; "the_same_tool_reads_the_same")]
-    fn a_prompt_right_behind_an_answered_one(next_tool: &str, changed: bool) {
-        let mut app = test_app();
-        ask_tool_permission(&mut app, ASKED_TOOL);
-        let before = SessionStatus::of(&app);
-
-        answer_permission(&mut app);
-        ask_tool_permission(&mut app, next_tool);
-        assert_eq!(SessionStatus::of(&app) != before, changed);
-    }
-
     /// The question tool asks mid-turn. The user has to hear about it, not
     /// just see a spinner.
     #[test]
@@ -3176,13 +3127,10 @@ mod tests {
         app.state
             .session_mut()
             .push_message(Message::user(USER_TEXT.into()));
-        ask_tool_permission(&mut app, ASKED_TOOL);
+        open_question_float(&mut app);
         let waiting = live_entry(&app, true);
-        let asked = Attention::Permission {
-            tool: Some(ASKED_TOOL.into()),
-        };
         assert_eq!(waiting["status"], STATUS_NEEDS_INPUT);
-        assert_eq!(waiting["attention"], asked.message());
+        assert_eq!(waiting["attention"], Attention::Question.message());
         assert_eq!(waiting["resumable"], true);
     }
 

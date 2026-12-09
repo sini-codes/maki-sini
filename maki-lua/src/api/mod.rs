@@ -16,7 +16,6 @@ pub(crate) mod model;
 pub(crate) mod net;
 pub(crate) mod options;
 pub(crate) mod pack;
-pub(crate) mod plan;
 pub(crate) mod provider;
 pub(crate) mod session;
 pub(crate) mod slot;
@@ -38,7 +37,7 @@ use mlua::{Lua, Result as LuaResult, Table, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::options::PluginOpts;
-use crate::api::tool::{PendingRules, PendingTools};
+use crate::api::tool::PendingTools;
 use crate::api::util::command::UiAction;
 use crate::plugin_permissions::{Permission, PluginReach, warn_invalid_net_hosts};
 use maki_providers::plugin::DeclAuthority;
@@ -57,7 +56,6 @@ pub(crate) struct Owner {
 pub(crate) fn create_maki_global(
     lua: &Lua,
     pending: PendingTools,
-    pending_rules: PendingRules,
     owner: Owner,
     ui_action_tx: Option<UnboundedSender<UiAction>>,
     reach: &PluginReach,
@@ -71,7 +69,6 @@ pub(crate) fn create_maki_global(
     let api = tool::create_api_table(
         lua,
         pending,
-        pending_rules,
         reach.clone(),
         Arc::clone(&plugin),
         opts,
@@ -108,10 +105,6 @@ pub(crate) fn create_maki_global(
     #[cfg(unix)]
     net::unix::add_unix_methods(&net, lua, permissions, Arc::clone(&plugin))?;
     maki.set("net", net)?;
-    maki.set(
-        "plan",
-        plan::create_plan_table(lua, ui_action_tx.clone(), permissions)?,
-    )?;
     maki.set(
         "provider",
         provider::create_provider_namespace(lua, permissions, owner, egress, ui_action_tx.clone())?,

@@ -1,14 +1,14 @@
 <img src="./banner.png">
 
+Fork of [tontinton/maki](https://github.com/tontinton/maki), installed as `maki-sini`.
+
 An AI coding agent optimized for minimal use of context tokens, while providing a great user experience.
 
-I got frustrated with existing coding agents and hitting hourly/weekly token limits, so I built maki. It's a single Rust binary with a TUI, a bunch of tricks to keep junk out of the context window, and a Neovim style Lua plugin system.
-
 ```sh
-curl -fsSL https://maki.sh/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/sini-codes/maki-sini/main/install.sh | sh
 ```
 
-Other platforms and ways to install are [below](#installation). [Docs](https://maki.sh/docs) · [Plugins](https://maki.sh/plugins/) · [Discord](https://discord.gg/8VKuA4naC3)
+Other platforms and ways to install are [below](#installation). Upstream [Docs](https://maki.sh/docs) · [Plugins](https://maki.sh/plugins/)
 
 ## Benchmarks
 
@@ -102,30 +102,27 @@ Anything else that speaks the OpenAI or Anthropic API can be added as a custom p
 
 ```sh
 # Linux / macOS / Git Bash on Windows
-curl -fsSL https://maki.sh/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/sini-codes/maki-sini/main/install.sh | sh
 
 # Windows (PowerShell)
-irm https://maki.sh/install.ps1 | iex
-
-# Homebrew
-brew install maki
+irm https://raw.githubusercontent.com/sini-codes/maki-sini/main/install.ps1 | iex
 
 # Nix
-nix run github:tontinton/maki
+nix run github:sini-codes/maki-sini
 
 # Living on the edge (main branch)
-cargo install --locked --git https://github.com/tontinton/maki.git maki
+cargo install --locked --git https://github.com/sini-codes/maki-sini.git maki
 ```
 
-Don't blindly trust shell scripts, download it first (`curl -fsSL https://maki.sh/install.sh -o install.sh`, or `irm https://maki.sh/install.ps1 -OutFile install.ps1`), read it, then run it.
+Don't blindly trust shell scripts, download it first (`curl -fsSL https://raw.githubusercontent.com/sini-codes/maki-sini/main/install.sh -o install.sh`, or `irm https://raw.githubusercontent.com/sini-codes/maki-sini/main/install.ps1 -OutFile install.ps1`), read it, then run it.
 
-The scripts install to `~/.local/bin`, or `%LOCALAPPDATA%\maki` on Windows (added to your user PATH). Override with `MAKI_INSTALL_DIR` / `$env:MAKI_INSTALL_DIR`.
+The scripts install `maki-sini` to `~/.local/bin`, or `%LOCALAPPDATA%\maki-sini` on Windows (added to your user PATH). Override with `MAKI_INSTALL_DIR` / `$env:MAKI_INSTALL_DIR`.
 
-Or download a pre-built binary from [GitHub Releases](https://github.com/tontinton/maki/releases/latest).
+Or download a pre-built binary from [GitHub Releases](https://github.com/sini-codes/maki-sini/releases/latest).
 
-Then set an API key for one of the [providers](#supported-providers) and run `maki` in your project. Config lives in `~/.config/maki/init.lua`, the [Quick Start](https://maki.sh/docs/quick-start/) goes through the rest.
+Then set an API key for one of the [providers](#supported-providers) and run `maki-sini` in your project. Config lives in `~/.config/maki/init.lua`, the [Quick Start](https://maki.sh/docs/quick-start/) goes through the rest.
 
-Packaging maki? Build with `MAKI_DISABLE_UPDATE=1` to turn off self-update, see [`maki update`](https://maki.sh/docs/cli/#maki-update-maki-rollback).
+Packaging maki-sini? Build with `MAKI_DISABLE_UPDATE=1` to turn off self-update, see [`maki update`](https://maki.sh/docs/cli/#maki-update-maki-rollback).
 
 ## ACP
 

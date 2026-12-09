@@ -9,18 +9,16 @@ use std::time::Duration;
 
 use maki_agent::agent::{LoadedInstructions, tool_dispatch};
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
-use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
 use maki_agent::tools::interpreter_bridge;
 use maki_agent::tools::registry::ToolRegistry;
 use maki_agent::tools::schema::sanitize_tool_input_schema;
 use maki_agent::tools::{
-    Authority, BackgroundFor, CallOrigin, Deadline, DescriptionContext, LocalTool, LocalTools,
-    RequestTools, ToolAudience, ToolContext, ToolFilter, ToolLive, ToolOutputMode,
+    CallOrigin, Deadline, DescriptionContext, LocalTool, LocalTools, RequestTools, ToolAudience,
+    ToolContext, ToolFilter, ToolLive, ToolOutputMode, ToolReach,
 };
-use maki_agent::types::ALLOWED_BY;
 use maki_agent::{
-    Activity, Agent, AgentEvent, AgentInput, AgentMode, AgentParams, AgentRunParams, AgentSeed,
-    CallScope, Delivery, DoneReason, EMPTY_RESPONSE_MARKER, EndReason, Envelope, EventSender,
+    Activity, Agent, AgentEvent, AgentInput, AgentParams, AgentRunParams, AgentSeed, CallScope,
+    Delivery, DoneReason, EMPTY_RESPONSE_MARKER, EndReason, Envelope, EventSender,
     EventStreamGuard, History, InputSource, McpSession, RunContext, RunContextBuilder, RunLedger,
     RunTotals, SessionControl, SessionEvents, SessionMailbox, SessionStub, SubagentInfo, TaskHome,
     ToolDoneEvent, TurnHost, UNAVAILABLE_RESULT, event_stream, run_turns,
@@ -126,15 +124,8 @@ fn dispatch_ctx<'a>(ctx: &'a LuaCtx, method: &str) -> Result<&'a AgentContext, S
 
 /// What the config and the model take away from `base`, the same for a
 /// subagent's tools as for the hints in its prompt.
-fn config_filter(base: ToolFilter, agent: &AgentContext, model: &Model) -> ToolFilter {
-    let disabled: Vec<&str> = agent
-        .config
-        .disabled_tools
-        .iter()
-        .map(String::as_str)
-        .collect();
-    base.excluding(&disabled)
-        .excluding(maki_agent::tools::capability_exclusions(model))
+fn config_filter(base: ToolFilter, _agent: &AgentContext, model: &Model) -> ToolFilter {
+    base.excluding(maki_agent::tools::capability_exclusions(model))
 }
 
 fn required_opts(opts: Option<Table>) -> LuaResult<Table> {
@@ -179,6 +170,14 @@ fn seed_ctx(
 /// declaring `{}` is free, undeclared reach costs everything. A name the
 /// registry does not know never dispatches, so it is free. The error names
 /// every unpaid tool at once, so the author fixes them in one edit.
+fn reach_requires(reach: Option<ToolReach>, perm: Permission) -> bool {
+    match reach {
+        Some(ToolReach::Inert) => false,
+        Some(ToolReach::Capability { permission, .. }) => permission == perm,
+        None => !matches!(perm, Permission::Agent | Permission::Input),
+    }
+}
+
 fn delegated_reach(
     lua: &Lua,
     perms: &PluginPermissions,
@@ -188,13 +187,13 @@ fn delegated_reach(
     let registry = lua
         .app_data_ref::<Arc<ToolRegistry>>()
         .ok_or(NO_REGISTRY_ERR)?;
-    let unpaid = |authority: Authority| -> Vec<Permission> {
+    let unpaid = |reach: Option<ToolReach>| -> Vec<Permission> {
         perms
             .lacking()
-            .filter(|&perm| authority.requires(perm))
+            .filter(|&perm| reach_requires(reach, perm))
             .collect()
     };
-    let undeclared_unpaid = unpaid(Authority::Unbounded);
+    let undeclared_unpaid = unpaid(None);
     let mcp_unpaid = mcp && !undeclared_unpaid.is_empty();
     let mut clauses = Vec::new();
     let mut undeclared = Vec::new();
@@ -210,14 +209,14 @@ fn delegated_reach(
         let Some(registered) = registry.get(name) else {
             continue;
         };
-        let authority = Authority::from(registered.tool.reach());
-        let missing = unpaid(authority);
+        let reach = registered.tool.reach();
+        let missing = unpaid(reach);
         if missing.is_empty() {
             continue;
         }
         excepted.push(format!("\"{name}\""));
-        match authority {
-            Authority::Unbounded => undeclared.push(name),
+        match reach {
+            None => undeclared.push(name),
             _ => clauses.push(format!("{name} ({})", manifest_keys(&missing))),
         }
     }
@@ -541,9 +540,6 @@ async fn relay_session_events(
 /// own retry budget is spent.
 fn unattended_answer(event: &AgentEvent) -> Option<String> {
     match event {
-        AgentEvent::PermissionRequest { id, .. } => {
-            Some(TaggedAnswer::new(id, PermissionAnswer::Unattended).encode())
-        }
         AgentEvent::AuthRequired => Some(String::new()),
         _ => None,
     }
@@ -929,7 +925,6 @@ async fn dispatch_child(
     }
     let cbs = LiveCallbacks {
         tool: name,
-        caller: ToolContext::clone(agent),
         on_buf,
         on_ann,
         on_usage,
@@ -1339,21 +1334,10 @@ async fn session(
             model,
             config: agent_ctx.config.clone(),
             tool_output_lines: maki_config::ToolOutputLines::default(),
-            permissions: Arc::clone(&agent_ctx.permissions),
             session_id: agent_ctx.session_id.clone(),
-            // Once the call moves nobody watches its writes, so they honour
-            // plan mode from then on, as other background work does.
-            background_for: match (&agent_ctx.background_for, &agent_ctx.call) {
-                (BackgroundFor::None, Some(call)) => BackgroundFor::Call(Arc::clone(call)),
-                (inherited, _) => inherited.clone(),
-            },
             task_id: Some(Arc::from(cancellation.ui_id.as_str())),
             mailbox: Some(cancellation.mailbox.clone()),
             timeouts: agent_ctx.timeouts,
-            // Shared with the parent, not fresh: a lock that a subagent does
-            // not take is no lock at all once two of them edit one file, and a
-            // subagent starting with an empty read history would overwrite
-            // whatever its parent read without ever being told it was stale.
             file_access: Arc::clone(&agent_ctx.file_access),
             prompt_slots: Arc::clone(&agent_ctx.prompt_slots),
             subagent_cancels: Arc::new(CancelMap::new()),
@@ -1536,9 +1520,6 @@ lua_table! {
 /// markdown) hit the C-call boundary otherwise.
 struct LiveCallbacks<'a> {
     tool: &'a str,
-    /// The tool that called `call_tool`. A child's "allowed by" mark goes on
-    /// its row when there is no `on_annotation` to show it.
-    caller: ToolContext,
     on_buf: Option<Function>,
     on_ann: Option<Function>,
     on_usage: Option<Function>,
@@ -1552,13 +1533,6 @@ impl LiveCallbacks<'_> {
             ToolLive::Buf(buf) => call_opt(&self.on_buf, BufHandle::foreign(buf)).await,
             ToolLive::Annotation(ann) => call_opt(&self.on_ann, ann).await,
             ToolLive::Usage(usage) => call_opt(&self.on_usage, usage).await,
-            ToolLive::AllowedBy(plugin) if self.on_ann.is_some() => {
-                call_opt(&self.on_ann, format!("{ALLOWED_BY} {plugin}")).await
-            }
-            ToolLive::AllowedBy(plugin) => {
-                tool_dispatch::mark_allowed_by(&self.caller, plugin);
-                None
-            }
             ToolLive::Movable(movable) => call_opt(&self.on_movable, movable).await,
             ToolLive::Task(id) => call_opt(&self.on_task, id).await,
         };
@@ -1925,7 +1899,6 @@ impl Drop for LuaSession {
 pub(crate) fn plugin_input(message: String, opts: RequestOptions) -> AgentInput {
     AgentInput {
         message,
-        mode: AgentMode::Build,
         images: Vec::new(),
         preamble: Vec::new(),
         earlier: Vec::new(),
@@ -2283,7 +2256,6 @@ mod tests {
         BackgroundNotice, Cutter, DoneReason, MovedTrigger, SessionMailbox, SharedBuf,
         SnapshotSpan, SpanStyle, TaskEnd, ToolOutput, ToolStartEvent, TurnCompleteEvent,
     };
-    use maki_config::ToolKey;
     use maki_providers::model::ThinkingSupport;
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
@@ -2317,7 +2289,6 @@ mod tests {
     const CALL_ID: &str = "toolu_call";
     const CALL_TOOL: &str = "task";
     const CALL_PLUGIN: &str = "batch";
-    const REQUEST_ID: &str = "toolu_ask";
     const ASKING_TOOL: &str = "bash";
     const CALL_SUMMARY: &str = "cargo test -p maki-lua";
     const FIRST_REPLY: &str = "The build runs in the background.";
@@ -2430,7 +2401,7 @@ mod tests {
     #[tokio::test]
     async fn closing_a_session_leaves_its_siblings_running(dispose: bool) {
         let lua = Lua::new();
-        let ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let ctx = stub_ctx_with(None, Some(PARENT_ID));
         let first = native_session(&lua, &ctx).await;
         let sibling = native_session(&lua, &ctx).await;
         if dispose {
@@ -2463,7 +2434,7 @@ mod tests {
     async fn notify_reaches_a_subagent_by_its_task_id() {
         let lua = Lua::new();
         let parent = MakiId::generate();
-        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let mut ctx = stub_ctx_with(None, Some(PARENT_ID));
         ctx.session_id = Some(SessionRef::from(parent));
         let sess = native_session(&lua, &ctx).await;
         let mailbox = sess
@@ -2490,7 +2461,7 @@ mod tests {
         expected: Result<String, String>,
     ) {
         let lua = Lua::new();
-        let ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let ctx = stub_ctx_with(None, Some(PARENT_ID));
         let sess = native_session(&lua, &ctx).await;
         let result = lua.create_table().unwrap();
         result.set("llm_output", TOOL_OUTPUT).unwrap();
@@ -2517,7 +2488,7 @@ mod tests {
         let (started_tx, mut started_rx) = unbounded_channel();
         let (event_tx, mut events) = unbounded_channel();
         let event_tx = EventSender::new(event_tx, RUN_ID);
-        let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(PARENT_ID));
+        let mut ctx = stub_ctx_with(Some(&event_tx), Some(PARENT_ID));
         ctx.provider = Arc::new(PendingProvider(started_tx));
         timeout(SESSION_TIMEOUT, async {
                 let sess = native_session(&lua, &ctx).await;
@@ -2628,13 +2599,11 @@ mod tests {
         }
     }
 
-    #[test_case(&[], None, true ; "tool_enabled")]
-    #[test_case(&[HINTED_TOOL], None, false ; "tool_disabled")]
-    #[test_case(&[], Some(&[HINTED_TOOL]), true ; "tool_sent")]
-    #[test_case(&[], Some(&[OTHER_TOOL]), false ; "tool_left_out_of_the_sent_array")]
+    #[test_case(None, true ; "tool_enabled")]
+    #[test_case(Some(&[HINTED_TOOL]), true ; "tool_sent")]
+    #[test_case(Some(&[OTHER_TOOL]), false ; "tool_left_out_of_the_sent_array")]
     #[tokio::test]
     async fn subagent_prompt_drops_hints_of_tools_it_does_not_get(
-        disabled: &[&str],
         sent: Option<&[&str]>,
         hinted: bool,
     ) {
@@ -2647,8 +2616,7 @@ mod tests {
             .register(mock_tool(HINTED_TOOL, ToolAudience::all()), source)
             .unwrap();
         lua.set_app_data(Arc::new(registry));
-        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
-        ctx.config.disabled_tools = disabled.iter().map(|name| (*name).to_owned()).collect();
+        let mut ctx = stub_ctx_with(None, Some(PARENT_ID));
         let mut prompts = ResolvedPrompts::default();
         let entry = SlotEntry {
             plugin: PLUGIN.into(),
@@ -2681,7 +2649,7 @@ mod tests {
         lua.set_app_data(SpawnedTasks::default());
         lua.set_app_data(Arc::new(ToolRegistry::new()));
         let (sent, requests) = channel();
-        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let mut ctx = stub_ctx_with(None, Some(PARENT_ID));
         ctx.provider = Arc::new(PromptRecorder(sent));
         let mut prompts = ResolvedPrompts::default();
         prompts.set_template(id, CHILD_SYSTEM.into());
@@ -2791,7 +2759,7 @@ mod tests {
         let (release, release_rx) = unbounded_channel();
         let (event_tx, mut events) = unbounded_channel();
         let event_tx = EventSender::new(event_tx, RUN_ID);
-        let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(PARENT_ID));
+        let mut ctx = stub_ctx_with(Some(&event_tx), Some(PARENT_ID));
         ctx.provider = Arc::new(GatedProvider {
             requests: requests_tx,
             release: AsyncMutex::new(release_rx),
@@ -2912,7 +2880,7 @@ mod tests {
         let lua = Lua::new();
         let (started_tx, mut started) = unbounded_channel();
         let (requests_tx, requests) = channel();
-        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let mut ctx = stub_ctx_with(None, Some(PARENT_ID));
         ctx.provider = Arc::new(HangingToolProvider {
             requests: requests_tx,
         });
@@ -3151,26 +3119,11 @@ mod tests {
         }
     }
 
-    fn permission_ask() -> AgentEvent {
-        AgentEvent::PermissionRequest {
-            id: REQUEST_ID.into(),
-            tool: ToolKey::native(ASKING_TOOL),
-            scopes: Vec::new(),
-            reason: None,
-        }
-    }
-
-    fn unattended_permission() -> String {
-        TaggedAnswer::new(REQUEST_ID, PermissionAnswer::Unattended).encode()
-    }
-
     /// Headless, a moved session's chat has no reader, so an ask that parks
     /// its run would wait forever. The relay answers it in place of the user
     /// it lacks, and nobody hears the ask. A watched chat's ask reaches the
     /// tab instead, and its user answers it.
-    #[test_case(permission_ask, unattended_permission(), false ; "unwatched_permission")]
     #[test_case(|| AgentEvent::AuthRequired, String::new(), false ; "unwatched_auth")]
-    #[test_case(permission_ask, unattended_permission(), true ; "watched_permission")]
     #[test_case(|| AgentEvent::AuthRequired, String::new(), true ; "watched_auth")]
     #[tokio::test]
     async fn relay_answers_an_ask_only_when_nobody_watches(
@@ -3665,7 +3618,7 @@ mod tests {
     #[tokio::test]
     async fn a_prompt_paints_its_card_then_hands_the_row_back() {
         let lua = Lua::new();
-        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let mut ctx = stub_ctx_with(None, Some(PARENT_ID));
         let (mut streamed, replies) = hanging_provider(&mut ctx);
         let sess = native_session(&lua, &ctx).await;
         let buf = Arc::new(SharedBuf::new());
@@ -3688,7 +3641,7 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_prompt_leaves_its_frame_for_later_and_the_next_one_paints() {
         let lua = Lua::new();
-        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let mut ctx = stub_ctx_with(None, Some(PARENT_ID));
         let (mut streamed, _replies) = hanging_provider(&mut ctx);
         let sess = native_session(&lua, &ctx).await;
         let buf = Arc::new(SharedBuf::new());
@@ -3715,7 +3668,7 @@ mod tests {
     #[test_case(Some(STALE_SPEC) ; "stale_assignment_fails_instead_of_falling_back")]
     #[tokio::test]
     async fn task_model_selection_follows_the_tier_assignment(assigned: Option<&str>) {
-        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let mut ctx = stub_ctx_with(None, Some(PARENT_ID));
         ctx.model = Arc::new(Model::from_spec(SESSION_SPEC).unwrap());
         let ctx = AgentContext::from(&ctx);
         if let Some(spec) = assigned {
@@ -3781,7 +3734,7 @@ mod tests {
 
     /// A model call's ctx as dispatch builds it: one scope under the run.
     fn call_ctx(run: &CancelToken, tool_use_id: Option<&str>) -> (ToolContext, Arc<CallScope>) {
-        let mut ctx = stub_ctx_with(&AgentMode::Build, None, tool_use_id);
+        let mut ctx = stub_ctx_with(None, tool_use_id);
         let call = Arc::new(CallScope::new(CALL_ID.into(), run));
         ctx.cancel = call.cancel().clone();
         ctx.call = Some(Arc::clone(&call));
@@ -3872,7 +3825,7 @@ mod tests {
     #[tokio::test]
     async fn cancelling_its_id_stops_a_session(before_open: bool) {
         let lua = Lua::new();
-        let ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let ctx = stub_ctx_with(None, Some(PARENT_ID));
         if before_open {
             ctx.subagent_cancels.cancel(PARENT_ID.to_owned());
         }
@@ -3881,26 +3834,6 @@ mod tests {
             ctx.subagent_cancels.cancel(PARENT_ID.to_owned());
         }
         assert!(session_cancelled(&sess));
-    }
-
-    #[test_case(false ; "a_watched_call")]
-    #[test_case(true ; "work_already_in_the_background")]
-    #[tokio::test]
-    async fn a_session_honours_plan_mode_once_its_call_moves(inherited: bool) {
-        let lua = Lua::new();
-        let (_run_trigger, run) = CancelToken::new();
-        let (mut ctx, call) = call_ctx(&run, Some(CALL_ID));
-        let owner = MakiId::generate();
-        if inherited {
-            ctx.background_for = BackgroundFor::Chat(owner);
-        }
-        let sess = native_session(&lua, &ctx).await;
-        let blocked_by = || session_state(&sess, |state| state.params.background_for.chat());
-        assert_eq!(blocked_by(), inherited.then_some(owner));
-
-        let chat = MakiId::generate();
-        let _call_trigger = call.move_to(home(chat, CALL_ID)).unwrap();
-        assert_eq!(blocked_by(), Some(if inherited { owner } else { chat }));
     }
 
     /// Esc in the adopted tab of a subagent a moved `batch` runs. Its prompt
@@ -4078,7 +4011,7 @@ mod tests {
     }
 
     fn scripted_ctx() -> (ToolContext, UnboundedReceiver<ScriptedRequest>) {
-        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let mut ctx = stub_ctx_with(None, Some(PARENT_ID));
         let (requests, replies) = scripted_provider(&mut ctx);
         for reply in [FIRST_REPLY, WOKEN_REPLY] {
             replies.send(reply).unwrap();
@@ -4320,7 +4253,7 @@ mod tests {
     fn install_task_table(lua: &Lua, mailbox: &SessionMailbox) {
         let task = create_task_table(lua, None, &PluginPermissions::trusted()).unwrap();
         lua.globals().set("task", task).unwrap();
-        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PEEK_CALL_ID));
+        let mut ctx = stub_ctx_with(None, Some(PEEK_CALL_ID));
         ctx.mailbox = Some(mailbox.clone());
         let ctx = lua.create_userdata(LuaCtx::handler(&ctx)).unwrap();
         lua.globals().set("ctx", ctx).unwrap();

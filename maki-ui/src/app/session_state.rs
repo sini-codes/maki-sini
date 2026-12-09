@@ -1,48 +1,29 @@
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use maki_config::Effect;
 use maki_providers::{Model, RequestOptions, ThinkingConfig, TokenUsage, settle_session};
 use maki_storage::StateDir;
-use maki_storage::sessions::{SessionClaim, StoredEffect, StoredMode, StoredRule};
+use maki_storage::sessions::{SessionClaim, StoredMode};
 
 use crate::{AppSession, OpenSession};
 
-use super::mode::{Mode, PlanState};
+use super::mode::Mode;
 
 pub(crate) struct SessionState {
-    /// Shared with the writer thread, so a checkpoint is just a refcount bump.
     pub session: Arc<AppSession>,
-    /// The right to write [`Self::session`]. Every queued snapshot carries a
-    /// clone, so swapping this out frees the old session once its last
-    /// snapshot lands.
     pub claim: SessionClaim,
     pub model: Model,
     pub token_usage: TokenUsage,
-    /// What the session has billed so far: the restored total plus every turn
-    /// since. Kept running, because re-deriving it from the counters would
-    /// re-price history at today's rates. `None` while nothing was priced.
     pub cost: Option<f64>,
-    /// Sum of what subsidised turns in this session would have cost at the
-    /// provider's published list price: the total restored from the session
-    /// file plus every subsidised turn since. `None` until a subsidised turn
-    /// lands; unaffected by ordinary, per-token-billed turns.
     pub subsidised_list_cost: Option<f64>,
     pub context_size: u32,
     pub mode: Mode,
-    pub plan: PlanState,
     pub warnings: Vec<String>,
     pub thinking: ThinkingConfig,
     pub pending_thinking: Option<ThinkingConfig>,
-    /// What we actually bill and send.
     pub fast: bool,
-    /// A wish parked until discovery answers, so a `/fast` typed while the
-    /// model list is still loading is not thrown on the floor.
     pub pending_fast: bool,
     pub workflow: bool,
 }
-
-const PLAN_FILE_MISSING_WARNING: &str = "Plan file was deleted \u{2014} started a new plan";
 
 /// The badge, the cost line and the request all read the same gate, so none of
 /// them can advertise a mode this model lacks, or miss one it demands. Fast
@@ -72,39 +53,13 @@ impl SessionState {
     /// provider. Deciding again here is exactly how the app and the agent used
     /// to drift apart, so this adopts what it is handed and stays the only
     /// writer of `session.model`. Drawn, sent and stored then agree for free.
-    pub fn from_session(open: OpenSession, model: &Model, storage: &StateDir) -> Self {
+    pub fn from_session(open: OpenSession, model: &Model, _storage: &StateDir) -> Self {
         let OpenSession { mut session, claim } = open;
         session.set_model(model.spec());
         let model = model.clone();
 
-        let mode = match session.meta.mode {
-            Some(StoredMode::Plan) => Mode::Plan,
-            _ => Mode::Build,
-        };
-
-        let mut warnings = Vec::new();
-
-        let mut plan = match &session.meta.plan_path {
-            Some(p) if Path::new(p).exists() => {
-                if session.meta.plan_written {
-                    PlanState::Ready {
-                        path: PathBuf::from(p),
-                        revision: None,
-                    }
-                } else {
-                    PlanState::Drafting(PathBuf::from(p))
-                }
-            }
-            Some(_) => {
-                warnings.push(PLAN_FILE_MISSING_WARNING.into());
-                PlanState::None
-            }
-            None => PlanState::None,
-        };
-
-        if mode == Mode::Plan {
-            plan.allocate_path(storage);
-        }
+        let mode = Mode::Build;
+        let warnings = Vec::new();
 
         // Saved model may differ from the live one (updated, removed, etc), so
         // reconcile before anyone reads the toggles or prices history with them.
@@ -112,10 +67,6 @@ impl SessionState {
             clamp(session.meta.thinking.into(), session.meta.fast, &model);
         let token_usage = session.token_usage;
         let cost = settle_session(&token_usage, session.usage_by_spec_mut(), &model, fast);
-        // Unlike `cost` there is nothing to settle: the list price was
-        // recorded per turn and never moves, so resuming just adds the rows
-        // back up. Without it a resumed subsidised session reads `$0.000`
-        // with no reference figure until the next turn lands.
         let subsidised_list_cost = session
             .usage_by_spec()
             .values()
@@ -137,7 +88,6 @@ impl SessionState {
             subsidised_list_cost,
             context_size,
             mode,
-            plan,
             warnings,
         }
     }
@@ -181,78 +131,8 @@ impl From<Mode> for StoredMode {
     fn from(mode: Mode) -> Self {
         match mode {
             Mode::Build => StoredMode::Build,
-            Mode::Plan => StoredMode::Plan,
         }
     }
-}
-
-pub(crate) fn rules_to_stored(rules: &[maki_config::PermissionRule]) -> Vec<StoredRule> {
-    rules
-        .iter()
-        .map(|r| {
-            let effect = match r.effect {
-                Effect::Allow => StoredEffect::Allow,
-                Effect::Deny => StoredEffect::Deny,
-            };
-            StoredRule {
-                tool: r.tool.to_string(),
-                scope: r.scope.clone(),
-                effect,
-            }
-        })
-        .collect()
-}
-
-/// Migrate old stored tool key formats to `ToolKey`.
-/// Handles `"mcp:server__tool"` (pre-PR1 format) -> `McpTool`.
-/// All other formats go through `ToolKey::parse` (current format: `server.tool`).
-fn migrate_stored_tool_key(s: &str) -> Option<maki_config::ToolKey> {
-    // Pre-PR1 format: "mcp:server__tool" — rewrite to new format and parse.
-    if let Some(rest) = s.strip_prefix("mcp:")
-        && let Some((server, tool)) = rest.split_once("__")
-    {
-        let new_form = format!("{server}.{tool}");
-        return maki_config::ToolKey::parse(&new_form)
-            .map_err(|e| tracing::warn!(key = s, error = %e, "malformed stored tool key: skipping"))
-            .ok();
-    }
-    match maki_config::ToolKey::parse(s) {
-        Ok(key) => Some(key),
-        Err(e) => {
-            tracing::error!(key = s, error = %e, "malformed stored tool key: rule DROPPED; a deny rule may have been lost");
-            None
-        }
-    }
-}
-
-pub(crate) fn stored_to_rules(stored: &[StoredRule]) -> Vec<maki_config::PermissionRule> {
-    stored
-        .iter()
-        .filter_map(|r| {
-            let tool = match migrate_stored_tool_key(&r.tool) {
-                Some(t) => t,
-                None => {
-                    if matches!(r.effect, StoredEffect::Deny) {
-                        tracing::error!(
-                            key = %r.tool,
-                            "SECURITY: stored DENY rule dropped: tool may now be accessible. \
-                             Re-add this rule manually in permissions.toml"
-                        );
-                    }
-                    return None;
-                }
-            };
-            let effect = match r.effect {
-                StoredEffect::Allow => Effect::Allow,
-                StoredEffect::Deny => Effect::Deny,
-            };
-            Some(maki_config::PermissionRule {
-                tool,
-                scope: r.scope.clone(),
-                effect,
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -420,57 +300,6 @@ mod tests {
     }
 
     #[test]
-    fn plan_mode_without_path_allocates_path() {
-        let tmp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(tmp.path().to_path_buf());
-        let session = make_plan_session(Some(StoredMode::Plan), None);
-        let state = SessionState::from_session(
-            OpenSession::claimed(session, &storage),
-            &test_model(),
-            &storage,
-        );
-        assert_eq!(state.mode, Mode::Plan);
-        assert!(state.plan.path().is_some(), "plan path should be allocated");
-    }
-
-    #[test]
-    fn plan_mode_with_missing_file_allocates_new_path_and_warns() {
-        let tmp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(tmp.path().to_path_buf());
-        let session =
-            make_plan_session(Some(StoredMode::Plan), Some("/nonexistent/plan.md".into()));
-        let state = SessionState::from_session(
-            OpenSession::claimed(session, &storage),
-            &test_model(),
-            &storage,
-        );
-        assert_eq!(state.mode, Mode::Plan);
-        let path = state.plan.path().expect("plan path should be allocated");
-        assert_ne!(path, Path::new("/nonexistent/plan.md"));
-        assert_eq!(state.warnings.len(), 1);
-        assert_eq!(state.warnings[0], PLAN_FILE_MISSING_WARNING);
-    }
-
-    #[test]
-    fn plan_mode_with_existing_file_preserves_path() {
-        let tmp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(tmp.path().to_path_buf());
-        let plan_file = tmp.path().join("existing-plan.md");
-        std::fs::write(&plan_file, "# Plan").unwrap();
-        let session = make_plan_session(
-            Some(StoredMode::Plan),
-            Some(plan_file.to_string_lossy().into_owned()),
-        );
-        let state = SessionState::from_session(
-            OpenSession::claimed(session, &storage),
-            &test_model(),
-            &storage,
-        );
-        assert_eq!(state.mode, Mode::Plan);
-        assert_eq!(state.plan.path(), Some(plan_file.as_path()));
-    }
-
-    #[test]
     fn from_session_adopts_the_model_it_is_given() {
         let tmp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
@@ -489,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn build_mode_does_not_allocate_path() {
+    fn build_mode_is_restored() {
         let tmp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
         let session = make_plan_session(Some(StoredMode::Build), None);
@@ -499,7 +328,6 @@ mod tests {
             &storage,
         );
         assert_eq!(state.mode, Mode::Build);
-        assert!(state.plan.path().is_none());
     }
 
     /// The level `clamped` picks is its own business. All this layer promises

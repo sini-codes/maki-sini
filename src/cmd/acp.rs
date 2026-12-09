@@ -34,7 +34,7 @@ async fn load_stack(
         Interaction::None,
         |host, names, warnings| {
             warnings.extend(trust.warning.clone());
-            let mut config = host
+            let config = host
                 .load_init_files(
                     InitFiles::resolve(&trust.project_config, cli.no_plugins),
                     warnings,
@@ -43,7 +43,6 @@ async fn load_stack(
                 .unwrap_or_default()
                 .into_config(&names(host)?)
                 .context("invalid config")?;
-            cli.apply_tool_flags(&mut config.agent)?;
             config.validate()?;
             Ok(config)
         },
@@ -55,7 +54,6 @@ async fn load_stack(
 pub async fn run(
     cli: &Cli,
     model_arg: Option<String>,
-    yolo: bool,
     trust_mode: TrustMode,
     legacy_notice: Option<String>,
 ) -> Result<()> {
@@ -112,9 +110,7 @@ pub async fn run(
             prompt_slots: Arc::new(prompt_slots),
             defaults: config.session_defaults,
             model_policy: Arc::new(config.provider.model_policy),
-            plugin_rules: plugin_host.plugin_rules(),
             trust_policy: Arc::new(config.trust),
-            yolo: yolo || config.always_yolo,
             on_session_end: Some(Arc::new(move |id, reason| {
                 let handle = event_handle.clone();
                 Box::pin(async move { handle.end_sessions([id], reason).await })

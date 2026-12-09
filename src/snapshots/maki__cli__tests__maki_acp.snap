@@ -10,8 +10,5 @@ Options:
   -m, --model <MODEL>
           Model spec (provider/model-id)
 
-      --yolo
-          Skip all permission prompts
-
   -h, --help
           Print help

@@ -34,7 +34,6 @@ const CONFIGURED: &str = "\x1b[32m✓\x1b[0m";
 const FROM_ENV: &str = "\x1b[33m~\x1b[0m";
 const UNCONFIGURED: &str = " ";
 const CUSTOM_PROVIDER_LABEL: &str = "Custom provider...";
-const PLAN_PREVIEW_PATH: &str = "plan.md";
 
 pub async fn auth_login(provider: Option<&str>, storage: &StateDir) -> Result<()> {
     match provider {
@@ -733,7 +732,6 @@ pub fn mcp_logout(server: &str, storage: &StateDir) -> Result<()> {
 pub async fn prompt(
     PromptArgs {
         variant,
-        plan,
         tools,
         names,
     }: PromptArgs,
@@ -742,17 +740,13 @@ pub async fn prompt(
     no_jit: bool,
     trust_mode: TrustMode,
 ) -> Result<()> {
-    use maki_agent::agent::{load_instruction_text, plan_mode_update};
+    use maki_agent::agent::load_instruction_text;
     use maki_agent::prompt::PromptId;
     use maki_agent::template;
     use maki_agent::tools::{
         DescriptionContext, RequestTools, ToolAudience, ToolFilter, ToolRegistry,
     };
     use maki_providers::Model;
-
-    if plan && !matches!(variant, PromptVariant::System) {
-        bail!("--plan can only be used with the 'system' prompt variant");
-    }
 
     let (host, config) = super::cli_stack(no_plugins, no_jit, trust_mode).await?;
 
@@ -796,7 +790,7 @@ pub async fn prompt(
             let model = Model::from_spec_or_warm_catalog(model_spec)
                 .await
                 .context("invalid default model")?;
-            let prompt = host_prompt
+            host_prompt
                 .context(
                     &vars,
                     &instructions,
@@ -804,17 +798,7 @@ pub async fn prompt(
                     &model,
                     RequestTools::default(),
                 )
-                .system;
-            // Plan mode reaches the model as a context update after the
-            // prompt, so this shows that message too.
-            if plan {
-                format!(
-                    "{prompt}\n\n{}",
-                    plan_mode_update(Path::new(PLAN_PREVIEW_PATH), &slots)
-                )
-            } else {
-                prompt
-            }
+                .system
         }
         PromptVariant::Research => slots.render(PromptId::Research, &vars, &instructions),
         PromptVariant::General => slots.render(PromptId::General, &vars, &instructions),

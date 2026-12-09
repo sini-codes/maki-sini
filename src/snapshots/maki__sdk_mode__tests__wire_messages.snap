@@ -9,7 +9,7 @@ expression: messages
     "mcp_servers": [],
     "model": "test",
     "output_style": "default",
-    "permissionMode": "default",
+    "permissionMode": "bypassPermissions",
     "session_id": "01965087-4c71-7f00-8000-000000000000",
     "slash_commands": [],
     "subtype": "init",
@@ -95,20 +95,6 @@ expression: messages
     },
     "session_id": "01965087-4c71-7f00-8000-000000000000",
     "type": "control_response",
-    "uuid": "u"
-  },
-  {
-    "request": {
-      "subtype": "can_use_tool",
-      "tool_name": "Read",
-      "input": {
-        "path": "/tmp"
-      },
-      "tool_use_id": "tool_123"
-    },
-    "request_id": "req_5",
-    "session_id": "01965087-4c71-7f00-8000-000000000000",
-    "type": "control_request",
     "uuid": "u"
   }
 ]

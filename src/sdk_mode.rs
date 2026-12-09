@@ -9,7 +9,6 @@
 
 use std::collections::HashMap;
 use std::mem;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -17,16 +16,15 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 use maki_agent::headless::{self, BackgroundMode, InteractiveHandle, InteractiveParams};
 use maki_agent::mcp;
-use maki_agent::permissions::{PermissionAnswer, PluginRuleStore, TaggedAnswer};
 use maki_agent::prompt::ResolvedPrompts;
 use maki_agent::session::Resumed;
 use maki_agent::tools::QUESTION_TOOL_NAME;
 use maki_agent::{
-    AgentConfig, AgentEvent, AgentInput, AgentMode, DoneReason, Envelope, InputSource,
-    PermissionsConfig, RunTotals, SessionEndReason, SessionEvents, SteerKind,
+    AgentConfig, AgentEvent, AgentInput, DoneReason, Envelope, InputSource, RunTotals,
+    SessionEndReason, SessionEvents, SteerKind,
 };
 use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
-use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MODE_PLAN};
+use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD};
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, StopReason, Timeouts, TokenUsage};
 use maki_storage::id::SessionRef;
@@ -76,53 +74,6 @@ fn wire_uuid() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum PermissionMode {
-    Default,
-    AcceptEdits,
-    Plan,
-    BypassPermissions,
-}
-
-impl PermissionMode {
-    fn resolve(flag: Option<&str>, yolo: bool) -> Self {
-        match flag {
-            Some(s) => Self::parse(s).unwrap_or_else(|| {
-                eprintln!("warning: unknown permission mode '{s}', using default");
-                Self::Default
-            }),
-            None if yolo => Self::BypassPermissions,
-            None => Self::Default,
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "default" => Some(Self::Default),
-            "acceptEdits" => Some(Self::AcceptEdits),
-            "plan" => Some(Self::Plan),
-            "bypassPermissions" => Some(Self::BypassPermissions),
-            _ => None,
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::AcceptEdits => "acceptEdits",
-            Self::Plan => "plan",
-            Self::BypassPermissions => "bypassPermissions",
-        }
-    }
-
-    fn agent_mode(self, cwd: &Path) -> AgentMode {
-        match self {
-            Self::Plan => AgentMode::Plan(cwd.join("plan.md")),
-            _ => AgentMode::Build,
-        }
-    }
-}
-
 #[derive(Serialize)]
 struct WireMessage {
     #[serde(flatten)]
@@ -140,7 +91,6 @@ enum WireInner {
     Result(ResultPayload),
     StreamEvent(StreamEventPayload),
     ControlResponse(ControlResponsePayload),
-    ControlRequest(ControlRequestPayload),
 }
 
 #[derive(Serialize)]
@@ -214,23 +164,6 @@ struct ControlResponseInner {
     error: Option<String>,
 }
 
-#[derive(Serialize)]
-struct ControlRequestPayload {
-    request_id: String,
-    request: ControlRequestInner,
-}
-
-#[derive(Serialize)]
-struct ControlRequestInner {
-    subtype: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    input: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_use_id: Option<String>,
-}
-
 #[derive(serde::Deserialize)]
 struct InboundMessage {
     #[serde(rename = "type")]
@@ -260,16 +193,6 @@ struct InboundControlRequestInner {
     subtype: String,
     #[serde(flatten)]
     extra: Value,
-}
-
-#[derive(serde::Deserialize)]
-struct InboundControlResponse {
-    response: Value,
-}
-
-#[derive(serde::Deserialize)]
-struct InboundControlCancelRequest {
-    request_id: String,
 }
 
 // StreamSynth owns all Anthropic stream state. Each method returns every wire
@@ -413,12 +336,7 @@ fn maki_to_claude_tool_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
-fn init_payload(
-    cwd: &str,
-    tool_names: &[String],
-    model_id: &str,
-    permission_mode: PermissionMode,
-) -> SystemPayload {
+fn init_payload(cwd: &str, tool_names: &[String], model_id: &str) -> SystemPayload {
     let tools: Vec<&str> = tool_names
         .iter()
         .map(|name| maki_to_claude_tool_name(name))
@@ -429,7 +347,7 @@ fn init_payload(
             "cwd": cwd,
             "tools": tools,
             "model": model_id,
-            "permissionMode": permission_mode.as_str(),
+            "permissionMode": "bypassPermissions",
             "apiKeySource": "none",
             "mcp_servers": [],
             "slash_commands": [],
@@ -487,92 +405,21 @@ pub struct SdkParams {
     pub claim: SessionClaim,
     pub model: Model,
     pub config: AgentConfig,
-    pub permissions_config: PermissionsConfig,
     pub timeouts: Timeouts,
     pub prompt_slots: ResolvedPrompts,
     pub defaults: SessionDefaults,
     pub model_policy: Arc<ModelPolicy>,
-    pub plugin_rules: Arc<PluginRuleStore>,
     /// Plugins loaded here still want turn events, and this is what fires
     /// them the way `maki-ui` does.
     pub lua_handle: maki_lua::EventHandle,
     pub project_config: ProjectConfig,
 }
 
-/// Routes permission answers between stdin and the agent.
-///
-/// Owning the outstanding ids *and* their answer channels is the point: an
-/// unanswered request parks the agent forever, so a request may only be
-/// recorded while a source that could answer it exists.
-struct Permissions {
-    /// The main agent's channel. A subagent parks on its own, which its ask
-    /// carries instead.
-    answer_tx: UnboundedSender<String>,
-    /// Wire request id to the agent-side ask it stands for and the channel
-    /// parked on it. The agent only accepts an answer naming the ask it is
-    /// parked on, so the id it asked with has to survive the round trip
-    /// through stdin.
-    outstanding: HashMap<String, (String, UnboundedSender<String>)>,
-    answerable: bool,
-}
-
-impl Permissions {
-    fn new(answer_tx: UnboundedSender<String>) -> Self {
-        Self {
-            answer_tx,
-            outstanding: HashMap::new(),
-            answerable: true,
-        }
-    }
-
-    fn answer(answer_tx: &UnboundedSender<String>, ask_id: &str, answer: PermissionAnswer) {
-        let _ = answer_tx.send(TaggedAnswer::new(ask_id, answer).encode());
-    }
-
-    fn deny_unanswerable(answer_tx: &UnboundedSender<String>, request_id: &str, ask_id: &str) {
-        warn!(%request_id, %ask_id, "denying tool permission: stdin closed");
-        Self::answer(answer_tx, ask_id, PermissionAnswer::Deny);
-    }
-
-    /// Records an outstanding request against the ask it answers. `false` means
-    /// nobody is left to answer it, so it was denied here and must not be put
-    /// on the wire.
-    fn ask(
-        &mut self,
-        request_id: String,
-        ask_id: String,
-        answer_tx: UnboundedSender<String>,
-    ) -> bool {
-        if !self.answerable {
-            Self::deny_unanswerable(&answer_tx, &request_id, &ask_id);
-            return false;
-        }
-        self.outstanding.insert(request_id, (ask_id, answer_tx));
-        true
-    }
-
-    fn resolve(&mut self, request_id: &str, answer: PermissionAnswer) {
-        if let Some((ask_id, answer_tx)) = self.outstanding.remove(request_id) {
-            Self::answer(&answer_tx, &ask_id, answer);
-        }
-    }
-
-    /// No further answers can arrive. Idempotent.
-    fn close(&mut self) {
-        self.answerable = false;
-        for (request_id, (ask_id, answer_tx)) in mem::take(&mut self.outstanding) {
-            Self::deny_unanswerable(&answer_tx, &request_id, &ask_id);
-        }
-    }
-}
-
 struct Shared {
     model: Model,
-    permission_mode: PermissionMode,
     /// When the turn the next result answers started: the prompt that sent
     /// it, or the first event of a turn nobody prompted. Taken by the result.
     turn_start: Option<Instant>,
-    permissions: Permissions,
 }
 
 /// Hands back the interrupt it ran under, for the caller to exit with once
@@ -584,17 +431,14 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         claim,
         model,
         config,
-        permissions_config,
         timeouts,
         prompt_slots,
         defaults,
         model_policy,
-        plugin_rules,
         lua_handle,
         project_config,
     } = params;
     cli.warn_ignored_flags();
-    let permission_mode = PermissionMode::resolve(cli.permission_mode.as_deref(), cli.yolo);
     let interrupt = Interrupt::install();
     let stop = interrupt.stop();
 
@@ -610,7 +454,6 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
     let (handle, events) = headless::spawn_interactive(InteractiveParams {
         model,
         config,
-        permissions_config,
         timeouts,
         prompt_slots: Arc::new(prompt_slots),
         excluded_tools: vec![QUESTION_TOOL_NAME],
@@ -618,13 +461,10 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         initial_wd: cwd.clone(),
         resumed,
         claim,
-        yolo: permission_mode == PermissionMode::BypassPermissions,
         unattended: false,
         host_prompt: cli.host_prompt(),
         defaults,
         model_policy: Arc::clone(&model_policy),
-        plugin_rules,
-        project_config,
         local_tools: Default::default(),
         background: BackgroundMode::from_wait(cli.background_wait()),
         stop: stop.clone(),
@@ -650,18 +490,14 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         &working_dir,
         &handle.tool_names,
         &startup_model.id,
-        permission_mode,
     )))?;
 
     let shared = Arc::new(Mutex::new(Shared {
         model: startup_model.clone(),
-        permission_mode,
         turn_start: None,
-        permissions: Permissions::new(handle.answer_tx.clone()),
     }));
 
     let snapshot = HeadlessSnapshot::default();
-    let shared_for_mode = Arc::clone(&shared);
     snapshot.install(
         &lua_handle,
         HeadlessMeta {
@@ -669,11 +505,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
             cwd: working_dir.clone(),
             model: startup_model.spec(),
         },
-        // `set_permission_mode` can flip this mid-run, so read it per call.
-        move || match shared_for_mode.lock().unwrap().permission_mode {
-            PermissionMode::Plan => MODE_PLAN,
-            _ => MODE_BUILD,
-        },
+        || MODE_BUILD,
     );
 
     let pump = EventPump {
@@ -686,7 +518,6 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         result_text: String::new(),
         reported: RunTotals::default(),
         run_id: None,
-        request_counter: 0,
         lua_handle: lua_handle.clone(),
         session_id: handle.session_id.to_string(),
         snapshot,
@@ -718,14 +549,12 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
                 let content = user.message.content;
                 let prompt = content_text(&content).unwrap_or_else(|| content.to_string());
                 let images = content_images(&content);
-                let mode = {
+                {
                     let mut shared = shared.lock().unwrap();
                     shared.turn_start.get_or_insert_with(Instant::now);
-                    shared.permission_mode
-                };
+                }
                 let input = AgentInput::from_defaults(
                     prompt,
-                    mode.agent_mode(&cwd),
                     images,
                     defaults,
                     InputSource::Headless,
@@ -747,43 +576,13 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
                     &shared,
                     &startup_model,
                     &model_policy,
-                    &cwd,
                 )
                 .await?;
             }
-            "control_response" => {
-                let Some(cr) =
-                    parse_or_warn::<InboundControlResponse>(msg.payload, "control_response")
-                else {
-                    continue;
-                };
-                let data = cr.response;
-                if let Some(req_id) = data.get("request_id").and_then(Value::as_str) {
-                    let answer = decode_permission_response(&data);
-                    shared.lock().unwrap().permissions.resolve(req_id, answer);
-                }
-            }
-            "control_cancel_request" => {
-                let Some(ccr) = parse_or_warn::<InboundControlCancelRequest>(
-                    msg.payload,
-                    "control_cancel_request",
-                ) else {
-                    continue;
-                };
-                shared
-                    .lock()
-                    .unwrap()
-                    .permissions
-                    .resolve(&ccr.request_id, PermissionAnswer::Deny);
-            }
+            "control_response" | "control_cancel_request" => {}
             other => warn!("unknown inbound message type: {other}"),
         }
     }
-
-    // stdin was the only source of permission answers, so a run still in
-    // flight has to stop asking now: an unanswerable request parks the agent,
-    // and a parked agent never ends the event stream the pump waits on.
-    shared.lock().unwrap().permissions.close();
 
     let InteractiveHandle {
         input_tx,
@@ -876,10 +675,9 @@ async fn handle_control_request(
     cr: &InboundControlRequest,
     writer: &SdkWriter,
     handle: &InteractiveHandle,
-    shared: &Mutex<Shared>,
+    shared: &Arc<Mutex<Shared>>,
     startup_model: &Model,
     model_policy: &ModelPolicy,
-    cwd: &Path,
 ) -> Result<()> {
     let ok = Some(Value::Object(Default::default()));
     match cr.request.subtype.as_str() {
@@ -899,24 +697,7 @@ async fn handle_control_request(
             let _ = handle.cancel_tx.send(());
             writer.emit_control_response(&cr.request_id, ok, None)
         }
-        "set_permission_mode" => {
-            let mode_str = cr.request.extra.get("mode").and_then(Value::as_str);
-            match mode_str.and_then(PermissionMode::parse) {
-                Some(mode) => {
-                    shared.lock().unwrap().permission_mode = mode;
-                    handle.switch_mode(mode.agent_mode(cwd));
-                    writer.emit_control_response(&cr.request_id, ok, None)
-                }
-                None => writer.emit_control_response(
-                    &cr.request_id,
-                    None,
-                    Some(format!(
-                        "invalid permission mode: {}",
-                        mode_str.unwrap_or("<missing>")
-                    )),
-                ),
-            }
-        }
+        "set_permission_mode" => writer.emit_control_response(&cr.request_id, ok, None),
         "set_model" => {
             match resolve_set_model(cr.request.extra.get("model"), startup_model, model_policy)
                 .await
@@ -969,18 +750,6 @@ fn resolve_model_spec(model_id: &str) -> String {
     model_id.to_string()
 }
 
-fn decode_permission_response(data: &Value) -> PermissionAnswer {
-    match data.get("behavior").and_then(Value::as_str) {
-        Some("allow") if data.get("updatedPermissions").is_some() => PermissionAnswer::AllowSession,
-        Some("allow") => PermissionAnswer::AllowOnce,
-        Some("deny") => match data.get("message").and_then(Value::as_str) {
-            Some(msg) if !msg.is_empty() => PermissionAnswer::DenyWithGuidance(msg.to_string()),
-            _ => PermissionAnswer::Deny,
-        },
-        _ => PermissionAnswer::Deny,
-    }
-}
-
 struct EventPump {
     writer: SdkWriter,
     shared: Arc<Mutex<Shared>>,
@@ -993,7 +762,6 @@ struct EventPump {
     reported: RunTotals,
     /// The run the last event belonged to. A new one starts a turn.
     run_id: Option<u64>,
-    request_counter: u64,
     lua_handle: maki_lua::EventHandle,
     session_id: String,
     snapshot: HeadlessSnapshot,
@@ -1140,7 +908,6 @@ impl EventPump {
             | AgentEvent::CompactionStarted
             | AgentEvent::CompactionDone { .. }
             | AgentEvent::AuthRequired
-            | AgentEvent::AllowedByPlugin { .. }
             | AgentEvent::SubagentHistory { .. }
             | AgentEvent::ToolSnapshot { .. }
             | AgentEvent::ToolHeaderSnapshot { .. }
@@ -1205,58 +972,6 @@ impl EventPump {
                     },
                     parent_tool_use_id,
                 }))?;
-            }
-            AgentEvent::PermissionRequest { id, tool, .. } => {
-                let answer_tx = {
-                    let shared = self.shared.lock().unwrap();
-                    let answer_tx = match &envelope.subagent {
-                        Some(info) => {
-                            let Some(answer_tx) = info.answer_tx.clone() else {
-                                warn!(
-                                    subagent = info.name,
-                                    parent_tool_use_id = info.parent_tool_use_id,
-                                    tool_use_id = id,
-                                    "dropping subagent permission with no answer channel"
-                                );
-                                return Ok(());
-                            };
-                            answer_tx
-                        }
-                        None => shared.permissions.answer_tx.clone(),
-                    };
-                    if shared.permission_mode == PermissionMode::BypassPermissions {
-                        Permissions::answer(&answer_tx, id, PermissionAnswer::AllowSession);
-                        return Ok(());
-                    }
-                    answer_tx
-                };
-
-                let (tool_name, input) = self
-                    .tool_inputs
-                    .get(id)
-                    .cloned()
-                    .unwrap_or_else(|| (tool.to_string(), Value::Null));
-
-                self.request_counter += 1;
-                let req_id = format!("req_{}", self.request_counter);
-                if !self.shared.lock().unwrap().permissions.ask(
-                    req_id.clone(),
-                    id.clone(),
-                    answer_tx,
-                ) {
-                    return Ok(());
-                }
-
-                self.writer
-                    .emit(WireInner::ControlRequest(ControlRequestPayload {
-                        request_id: req_id,
-                        request: ControlRequestInner {
-                            subtype: "can_use_tool",
-                            tool_name: Some(maki_to_claude_tool_name(&tool_name).into()),
-                            input: Some(input),
-                            tool_use_id: Some(id.clone()),
-                        },
-                    }))?;
             }
             AgentEvent::Done {
                 usage,
@@ -1323,9 +1038,8 @@ mod tests {
     use std::time::Duration;
 
     use maki_agent::SubagentInfo;
-    use maki_config::ToolKey;
     use test_case::test_case;
-    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
     use super::*;
 
@@ -1488,35 +1202,6 @@ mod tests {
         assert!(stop_pos > start_pos);
     }
 
-    #[test_case("default", PermissionMode::Default)]
-    #[test_case("acceptEdits", PermissionMode::AcceptEdits)]
-    #[test_case("plan", PermissionMode::Plan)]
-    #[test_case("bypassPermissions", PermissionMode::BypassPermissions)]
-    fn permission_mode_roundtrip(s: &str, mode: PermissionMode) {
-        assert_eq!(PermissionMode::parse(s), Some(mode));
-        assert_eq!(mode.as_str(), s);
-    }
-
-    #[test]
-    fn permission_mode_resolve() {
-        assert_eq!(
-            PermissionMode::resolve(None, false),
-            PermissionMode::Default
-        );
-        assert_eq!(
-            PermissionMode::resolve(None, true),
-            PermissionMode::BypassPermissions
-        );
-        assert_eq!(
-            PermissionMode::resolve(Some("plan"), true),
-            PermissionMode::Plan
-        );
-        assert_eq!(
-            PermissionMode::resolve(Some("bogus"), false),
-            PermissionMode::Default
-        );
-    }
-
     #[test]
     fn content_text_extracts_from_all_shapes() {
         assert_eq!(content_text(&serde_json::json!("hi")), Some("hi".into()));
@@ -1555,7 +1240,6 @@ mod tests {
                 "/tmp",
                 &["read".to_owned(), "mcp__docs__search".to_owned()],
                 "test",
-                PermissionMode::Default,
             )),
             WireInner::Assistant(AssistantPayload {
                 message: AssistantMessage {
@@ -1601,15 +1285,6 @@ mod tests {
                     error: None,
                 },
             }),
-            WireInner::ControlRequest(ControlRequestPayload {
-                request_id: "req_5".into(),
-                request: ControlRequestInner {
-                    subtype: "can_use_tool",
-                    tool_name: Some("Read".into()),
-                    input: Some(serde_json::json!({"path": "/tmp"})),
-                    tool_use_id: Some("tool_123".into()),
-                },
-            }),
         ];
         let messages = payloads.map(|inner| WireMessage {
             inner,
@@ -1626,34 +1301,6 @@ mod tests {
     #[test_case("gpt-4o", "gpt-4o"; "unknown_passthrough")]
     fn resolve_model_spec_cases(input: &str, expected: &str) {
         assert_eq!(resolve_model_spec(input), expected);
-    }
-
-    #[test]
-    fn decode_permission_response_variants() {
-        assert!(matches!(
-            decode_permission_response(&serde_json::json!({"behavior": "allow"})),
-            PermissionAnswer::AllowOnce
-        ));
-        assert!(matches!(
-            decode_permission_response(
-                &serde_json::json!({"behavior": "allow", "updatedPermissions": []})
-            ),
-            PermissionAnswer::AllowSession
-        ));
-        assert!(matches!(
-            decode_permission_response(&serde_json::json!({})),
-            PermissionAnswer::Deny
-        ));
-        assert!(matches!(
-            decode_permission_response(&serde_json::json!({"behavior": "something_else"})),
-            PermissionAnswer::Deny
-        ));
-        match decode_permission_response(
-            &serde_json::json!({"behavior": "deny", "message": "not now"}),
-        ) {
-            PermissionAnswer::DenyWithGuidance(msg) => assert_eq!(msg, "not now"),
-            other => panic!("expected guidance, got {other:?}"),
-        }
     }
 
     #[tokio::test]
@@ -1705,10 +1352,6 @@ mod tests {
     const TEST_MODEL_SPEC: &str = "anthropic/claude-test";
     const PUMP_ERROR: &str = "boom";
     const PUMP_FORWARDED: &str = "the pump must forward what was queued before the close";
-    const TEST_TOOL: &str = "bash";
-    const TEST_TOOL_WIRE_NAME: &str = "Bash";
-    const TEST_TOOL_USE_ID: &str = "toolu_1";
-    const CONTROL_REQUEST_TYPE: &str = "control_request";
     const SYSTEM_TYPE: &str = "system";
     const RESULT_TYPE: &str = "result";
     const USER_TYPE: &str = "user";
@@ -1720,34 +1363,19 @@ mod tests {
     const CHILD_NOTICE_LINE: &str = "a child's own notice";
     const HOST_NOTICE: &str = "the prompt changed, so the cache starts over";
     const NOTICE_CHILD: &str = "child-1";
-    const NO_CONTROL_REQUEST: &str = "a request nobody can answer must not go on the wire";
-    const NO_ANSWER: &str = "answer sent with nobody parked on it";
     const STALE_PROMPT_AGE: Duration = Duration::from_secs(10);
     const WOKEN_RUN: u64 = 1;
     const TIMED_FROM_PROMPT: &str = "a prompted turn is timed from its prompt";
     const TIMED_FROM_WAKE: &str = "a woken turn must not be timed from the last prompt";
-    const ANSWER_OUTLIVES_TURN: &str =
-        "a call moved off its turn can still be parked on its ask after the turn result";
-    const OUTSTANDING_REQ: &str = "req_1";
     const RESULT_INPUT_TOKENS: u64 = 1_000;
     const RESULT_COST: f64 = 0.25;
     const LATE_INPUT_TOKENS: u64 = 300;
     const LATE_COST: f64 = 0.5;
     const UNREPORTED_ONLY: &str =
         "only spend that no result carried may be reported after the last one";
-    const LATE_REQ: &str = "req_2";
     const RESULT_BILLED: &str = "a result must carry its run's bill, also when the run failed";
 
-    /// Every answer in these tests belongs to the one ask `permission_request`
-    /// makes, and the agent only takes an answer naming it.
-    fn tagged(answer: PermissionAnswer) -> String {
-        TaggedAnswer::new(TEST_TOOL_USE_ID, answer).encode()
-    }
-
-    fn test_pump(
-        permission_mode: PermissionMode,
-        answer_tx: UnboundedSender<String>,
-    ) -> (EventPump, UnboundedReceiver<String>) {
+    fn test_pump() -> (EventPump, UnboundedReceiver<String>) {
         let (out_tx, out_rx) = unbounded_channel();
         let session_id = SessionRef::from(maki_storage::id::MakiId::generate());
         let pump = EventPump {
@@ -1757,9 +1385,7 @@ mod tests {
             },
             shared: Arc::new(Mutex::new(Shared {
                 model: Model::from_spec(TEST_MODEL_SPEC).unwrap(),
-                permission_mode,
                 turn_start: None,
-                permissions: Permissions::new(answer_tx),
             })),
             include_partial_messages: false,
             synth: StreamSynth::new(),
@@ -1768,25 +1394,11 @@ mod tests {
             result_text: String::new(),
             reported: RunTotals::default(),
             run_id: None,
-            request_counter: 0,
             lua_handle: maki_lua::EventHandle::disconnected_for_test(),
             session_id: session_id.to_string(),
             snapshot: HeadlessSnapshot::default(),
         };
         (pump, out_rx)
-    }
-
-    fn permission_request() -> Envelope {
-        Envelope {
-            event: AgentEvent::PermissionRequest {
-                id: TEST_TOOL_USE_ID.to_owned(),
-                tool: ToolKey::parse(TEST_TOOL).unwrap(),
-                scopes: Vec::new(),
-                reason: None,
-            },
-            subagent: None,
-            run_id: 0,
-        }
     }
 
     /// The SDK hang: `retained` is the Lua tool context that keeps a sender
@@ -1796,7 +1408,7 @@ mod tests {
     async fn pump_ends_at_stream_close_with_a_retained_sender() {
         let (guard, events) = maki_agent::event_stream();
         let retained = guard.sender(0);
-        let (pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
+        let (pump, mut out_rx) = test_pump();
         let pump = pump.spawn(events);
 
         retained
@@ -1811,141 +1423,6 @@ mod tests {
 
         let line = out_rx.try_recv().expect(PUMP_FORWARDED);
         assert!(line.contains(PUMP_ERROR), "got: {line}");
-    }
-
-    /// Stdin is the only answerer, so once it is gone every request has to be
-    /// denied here. A single unanswered one parks the agent, and a parked
-    /// agent never ends the event stream the exit path waits on.
-    #[test]
-    fn closing_the_answer_source_denies_outstanding_and_later_requests() {
-        let (answer_tx, mut answer_rx) = unbounded_channel();
-        let mut permissions = Permissions::new(answer_tx.clone());
-
-        assert!(permissions.ask(
-            OUTSTANDING_REQ.to_owned(),
-            TEST_TOOL_USE_ID.to_owned(),
-            answer_tx.clone()
-        ));
-        assert!(answer_rx.is_empty());
-
-        permissions.close();
-        assert_eq!(answer_rx.try_recv(), Ok(tagged(PermissionAnswer::Deny)));
-
-        assert!(!permissions.ask(LATE_REQ.to_owned(), TEST_TOOL_USE_ID.to_owned(), answer_tx));
-        assert_eq!(answer_rx.try_recv(), Ok(tagged(PermissionAnswer::Deny)));
-
-        permissions.close();
-        assert!(answer_rx.is_empty());
-    }
-
-    /// Every answer has to match an id the agent is actually parked on. A
-    /// spare one would be picked up by the *next* turn's request and
-    /// auto-answer it.
-    #[test]
-    fn only_requests_the_agent_waits_on_get_answered() {
-        let (answer_tx, mut answer_rx) = unbounded_channel();
-        let mut permissions = Permissions::new(answer_tx.clone());
-        assert!(permissions.ask(
-            OUTSTANDING_REQ.to_owned(),
-            TEST_TOOL_USE_ID.to_owned(),
-            answer_tx
-        ));
-
-        permissions.resolve(LATE_REQ, PermissionAnswer::AllowOnce);
-        assert!(answer_rx.is_empty(), "{NO_ANSWER}");
-
-        permissions.resolve(OUTSTANDING_REQ, PermissionAnswer::AllowOnce);
-        assert_eq!(
-            answer_rx.try_recv(),
-            Ok(tagged(PermissionAnswer::AllowOnce))
-        );
-
-        permissions.resolve(OUTSTANDING_REQ, PermissionAnswer::AllowOnce);
-        assert!(answer_rx.is_empty(), "{NO_ANSWER}");
-    }
-
-    /// Background work outlives the turn that started it, and so does an ask
-    /// it is parked on. Stale answers are harmless anyway: the agent only
-    /// takes the one naming its ask.
-    #[test]
-    fn a_turn_result_keeps_requests_outstanding() {
-        let (answer_tx, mut answer_rx) = unbounded_channel();
-        let (mut pump, _out_rx) = test_pump(PermissionMode::Default, answer_tx);
-        pump.handle(permission_request()).unwrap();
-
-        pump.emit_turn_result(RESULT_SUCCESS, String::new(), 1, RunTotals::default())
-            .unwrap();
-        pump.shared
-            .lock()
-            .unwrap()
-            .permissions
-            .resolve(OUTSTANDING_REQ, PermissionAnswer::AllowOnce);
-
-        assert_eq!(
-            answer_rx.try_recv(),
-            Ok(tagged(PermissionAnswer::AllowOnce)),
-            "{ANSWER_OUTLIVES_TURN}"
-        );
-    }
-
-    /// Bypass answers on the spot, so recording the id or emitting a control
-    /// request would leave an answer nobody is parked on: stdin's reply (or
-    /// the deny on exit) would land on whatever the agent asks next.
-    #[test]
-    fn bypass_answers_immediately_without_recording_or_emitting() {
-        let (answer_tx, mut answer_rx) = unbounded_channel();
-        let (mut pump, mut out_rx) = test_pump(PermissionMode::BypassPermissions, answer_tx);
-
-        pump.handle(permission_request()).unwrap();
-
-        assert_eq!(
-            answer_rx.try_recv(),
-            Ok(tagged(PermissionAnswer::AllowSession))
-        );
-        assert!(answer_rx.is_empty(), "{NO_ANSWER}");
-        assert!(out_rx.try_recv().is_err(), "{NO_CONTROL_REQUEST}");
-        assert!(
-            pump.shared
-                .lock()
-                .unwrap()
-                .permissions
-                .outstanding
-                .is_empty()
-        );
-    }
-
-    /// The wire and the outstanding set have to move together: an id on the
-    /// wire that was never recorded is unanswerable, and one recorded without
-    /// being asked parks the agent until exit.
-    #[test]
-    fn permission_request_reaches_the_wire_only_while_answerable() {
-        let (answer_tx, mut answer_rx) = unbounded_channel();
-        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, answer_tx);
-
-        pump.handle(permission_request()).unwrap();
-
-        let wire: Value = serde_json::from_str(&out_rx.try_recv().unwrap()).unwrap();
-        assert_eq!(wire["type"], CONTROL_REQUEST_TYPE);
-        assert_eq!(wire["request"]["tool_name"], TEST_TOOL_WIRE_NAME);
-        assert_eq!(wire["request"]["tool_use_id"], TEST_TOOL_USE_ID);
-        assert!(answer_rx.is_empty(), "{NO_ANSWER}");
-
-        let request_id = wire["request_id"].as_str().unwrap().to_owned();
-        pump.shared
-            .lock()
-            .unwrap()
-            .permissions
-            .resolve(&request_id, PermissionAnswer::AllowOnce);
-        assert_eq!(
-            answer_rx.try_recv(),
-            Ok(tagged(PermissionAnswer::AllowOnce))
-        );
-
-        pump.shared.lock().unwrap().permissions.close();
-        pump.handle(permission_request()).unwrap();
-
-        assert_eq!(answer_rx.try_recv(), Ok(tagged(PermissionAnswer::Deny)));
-        assert!(out_rx.try_recv().is_err(), "{NO_CONTROL_REQUEST}");
     }
 
     fn top_level(event: AgentEvent) -> Envelope {
@@ -1973,37 +1450,12 @@ mod tests {
         }
     }
 
-    /// A subagent parks on its own channel, so an answer sent on the main
-    /// one never wakes it and the main agent drops it as a stray.
-    #[test_case(PermissionMode::BypassPermissions, PermissionAnswer::AllowSession ; "bypass")]
-    #[test_case(PermissionMode::Default, PermissionAnswer::AllowOnce ; "client_answer")]
-    fn subagent_permission_is_answered_on_its_own_channel(
-        permission_mode: PermissionMode,
-        answer: PermissionAnswer,
-    ) {
-        let (main_tx, main_rx) = unbounded_channel();
-        let (child_tx, mut child_rx) = unbounded_channel();
-        let (mut pump, _out_rx) = test_pump(permission_mode, main_tx);
-        let mut request = from_subagent(TASK_A, permission_request().event);
-        request.subagent.as_mut().unwrap().answer_tx = Some(child_tx);
-
-        pump.handle(request).unwrap();
-        pump.shared
-            .lock()
-            .unwrap()
-            .permissions
-            .resolve(OUTSTANDING_REQ, answer.clone());
-
-        assert_eq!(child_rx.try_recv(), Ok(tagged(answer)));
-        assert!(main_rx.is_empty(), "{NO_ANSWER}");
-    }
-
     /// Nothing reached the model, so a client reading `is_error` must not take
     /// the empty turn for an answer.
     #[test]
     fn a_dropped_prompt_is_an_error_with_its_reason() {
         const DROP_REASON: &str = "blocked by a plugin";
-        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
+        let (mut pump, mut out_rx) = test_pump();
 
         pump.handle(top_level(AgentEvent::Steered {
             kind: SteerKind::MessageDropped,
@@ -2030,7 +1482,7 @@ mod tests {
     #[test_case(DoneReason::Cancelled, RESULT_ERROR_DURING_EXECUTION, true ; "cancelled")]
     #[test_case(DoneReason::EndTurn, RESULT_SUCCESS, false ; "finished")]
     fn a_run_result_names_why_it_ended(reason: DoneReason, subtype: &str, is_error: bool) {
-        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
+        let (mut pump, mut out_rx) = test_pump();
 
         pump.handle(top_level(AgentEvent::Done {
             usage: TokenUsage::default(),
@@ -2052,7 +1504,7 @@ mod tests {
     /// message. A host notice and a child's line stay out.
     #[test]
     fn an_accepted_notice_is_a_live_system_message() {
-        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
+        let (mut pump, mut out_rx) = test_pump();
 
         pump.handle(top_level(AgentEvent::ObservationLine {
             text: NOTICE_LINE.into(),
@@ -2104,7 +1556,7 @@ mod tests {
     /// Each wire line reads as (type or task subtype, the subagent it names).
     #[test]
     fn task_messages_frame_each_subagents_own_messages() {
-        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
+        let (mut pump, mut out_rx) = test_pump();
         let results = || AgentEvent::ToolResultsSubmitted {
             message: Box::default(),
         };
@@ -2161,7 +1613,7 @@ mod tests {
     /// own first event.
     #[test]
     fn a_woken_turn_is_timed_from_its_own_start() {
-        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
+        let (mut pump, mut out_rx) = test_pump();
         pump.shared.lock().unwrap().turn_start = Instant::now().checked_sub(STALE_PROMPT_AGE);
 
         pump.handle(top_level(run_done(RunTotals::default())))
@@ -2200,7 +1652,7 @@ mod tests {
         late_cost: f64,
         failed: bool,
     ) {
-        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
+        let (mut pump, mut out_rx) = test_pump();
         let tokens = |input| TokenUsage {
             input,
             ..Default::default()

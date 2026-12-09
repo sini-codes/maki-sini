@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
+use maki_config::{ModelPolicy, SessionDefaults};
 use maki_providers::model::Model;
 use maki_providers::provider::{self, Provider};
 use maki_providers::{Message, RequestOptions, Timeouts};
@@ -21,20 +21,17 @@ use tokio::time::{sleep_until, timeout};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, warn};
 
-use crate::agent::{self, AgentHooks, CompactReason, HostPrompt, RunContext, RunContextBuilder};
+use crate::agent::{self, CompactReason, HostPrompt, RunContext, RunContextBuilder};
 use crate::cancel::{CancelMap, CancelToken, CancelTrigger};
-use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::ResolvedPrompts;
 use crate::session::{Resumed, SessionTrack};
 use crate::template;
-use crate::tools::{
-    BackgroundFor, FileAccess, LocalTools, RequestTools, ToolAudience, ToolRegistry,
-};
+use crate::tools::{FileAccess, LocalTools, RequestTools, ToolAudience, ToolRegistry};
 use crate::types::EventSender;
 use crate::{
-    Agent, AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AgentSeed,
-    DoneReason, EventStreamGuard, McpHandle, McpSession, ModelSlot, PermissionsConfig, RunLedger,
-    RunTotals, SessionEvents, SessionMailbox, ToolDeferral, ToolOutputLines, event_stream,
+    Agent, AgentConfig, AgentError, AgentEvent, AgentInput, AgentParams, AgentSeed, DoneReason,
+    EventStreamGuard, McpHandle, McpSession, ModelSlot, RunLedger, RunTotals, SessionEvents,
+    SessionMailbox, ToolDeferral, ToolOutputLines, event_stream,
 };
 
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -97,7 +94,7 @@ fn adopt_chat_settings(seed: Option<&AgentSeed>, input: &AgentInput) {
             fast: input.fast,
             ..Default::default()
         };
-        seed.set_chat_settings(opts, &input.mode);
+        seed.set_chat_settings(opts);
     }
 }
 
@@ -154,14 +151,6 @@ impl KeepAlive {
     fn fail(&mut self) {
         if matches!(self.next, AfterInput::Wake(_)) {
             self.next = AfterInput::Fail;
-        }
-    }
-
-    /// The host switched after the last run, so a woken turn runs in the
-    /// mode it switched to.
-    fn switch_mode(&mut self, mode: AgentMode) {
-        if let AfterInput::Wake(next) = &mut self.next {
-            next.mode = mode;
         }
     }
 
@@ -227,20 +216,12 @@ impl Next {
 /// Where an interactive session's turns come from.
 struct Inputs {
     host: UnboundedReceiver<SessionInput>,
-    modes: UnboundedReceiver<AgentMode>,
     keep_alive: KeepAlive,
     /// Ends the session at once, whatever is still out.
     stop: CancelToken,
 }
 
 impl Inputs {
-    /// While prompts can come, results ride them and nothing wakes a turn.
-    /// Once they end, the keep-alive wakes turns, in the mode the host last
-    /// switched to. Every prompt carries the mode current when it was sent,
-    /// so the last switch is never older than the last prompt.
-    ///
-    /// The stop wins over an input that is ready in the same poll, so a
-    /// stopped session never takes notices it would not deliver.
     async fn next(&mut self) -> Option<Next> {
         let stop = self.stop.clone();
         let next = async {
@@ -249,9 +230,6 @@ impl Inputs {
                     SessionInput::Prompt(input) => Next::Prompt(input),
                     SessionInput::Compact(guidance) => Next::Compact(guidance),
                 });
-            }
-            if let Some(mode) = iter::from_fn(|| self.modes.try_recv().ok()).last() {
-                self.keep_alive.switch_mode(mode);
             }
             self.keep_alive.next_input().await.map(Next::Woken)
         };
@@ -274,7 +252,6 @@ impl Inputs {
 fn woken_input(like: &AgentInput) -> AgentInput {
     AgentInput {
         message: String::new(),
-        mode: like.mode.clone(),
         images: Vec::new(),
         preamble: Vec::new(),
         earlier: Vec::new(),
@@ -418,7 +395,6 @@ fn advertised_tool_names(tools: &Value, mcp: Option<&McpSession>) -> Vec<String>
 pub struct InteractiveParams {
     pub model: Model,
     pub config: AgentConfig,
-    pub permissions_config: PermissionsConfig,
     pub timeouts: Timeouts,
     pub prompt_slots: Arc<ResolvedPrompts>,
     pub excluded_tools: Vec<&'static str>,
@@ -428,17 +404,12 @@ pub struct InteractiveParams {
     /// The right to write [`Self::resumed`]'s session, taken before its
     /// transcript was read, in the dir it was read from.
     pub claim: SessionClaim,
-    pub yolo: bool,
-    /// Nobody answers permission prompts, so they are denied at once instead
-    /// of waiting forever.
     pub unattended: bool,
     pub host_prompt: HostPrompt,
     /// The `always_*` knobs. `workflow` picks the tool catalog here; the rest
     /// are what a host without toggles puts on every [`AgentInput`] it sends.
     pub defaults: SessionDefaults,
     pub model_policy: Arc<ModelPolicy>,
-    pub plugin_rules: Arc<PluginRuleStore>,
-    pub project_config: ProjectConfig,
     /// Host-side overrides that shadow a registered tool's execution while
     /// keeping its advertised schema (e.g. ACP answers `question` via elicitation).
     pub local_tools: LocalTools,
@@ -476,26 +447,11 @@ pub struct InteractiveHandle {
     pub answer_tx: UnboundedSender<String>,
     pub cancel_tx: watch::Sender<()>,
     pub model_tx: UnboundedSender<Model>,
-    /// Send through [`Self::switch_mode`], which also tells background work.
-    pub mode_tx: UnboundedSender<AgentMode>,
     pub session_id: SessionRef,
-    pub permissions: Arc<PermissionManager>,
     pub task: SessionTask,
     /// What the session spends in this process, background work included.
     /// Final once that work is stopped.
     pub spend: Arc<RunLedger>,
-}
-
-impl InteractiveHandle {
-    /// A switch between prompts reaches background work at once, so a switch
-    /// to plan mode blocks its next write, and a turn that work wakes once
-    /// the input ended runs in the new mode.
-    pub fn switch_mode(&self, mode: AgentMode) {
-        if let Some(seed) = AgentSeed::live(self.session_id.id()) {
-            seed.set_chat_settings(seed.chat_opts(), &mode);
-        }
-        let _ = self.mode_tx.send(mode);
-    }
 }
 
 pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle, SessionEvents) {
@@ -530,25 +486,14 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
     let (answer_tx, answer_rx) = unbounded_channel::<String>();
     let (cancel_tx, cancel_rx) = watch::channel(());
     let (model_tx, mut model_rx) = unbounded_channel::<Model>();
-    let (mode_tx, mode_rx) = unbounded_channel::<AgentMode>();
 
     let session_ref = params.resumed.id.clone();
     let mailbox = open_mailbox(&params.resumed);
 
     let working_dir = params.initial_wd.to_string_lossy().into_owned();
-    let mut permissions_config = params.permissions_config;
-    permissions_config.yolo |= params.yolo;
-    let permissions = Arc::new(PermissionManager::new(
-        permissions_config,
-        params.initial_wd,
-        params.project_config,
-        Arc::clone(&params.plugin_rules),
-    ));
-
     let answer_rx = Arc::new(Mutex::new(answer_rx));
 
     let session_ref_clone = session_ref.clone();
-    let task_permissions = Arc::clone(&permissions);
     let spend = Arc::new(
         params
             .config
@@ -575,7 +520,6 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
                 })),
                 params.config.clone(),
                 ToolOutputLines::default(),
-                Arc::clone(&task_permissions),
                 mcp.clone(),
                 params.timeouts,
                 Arc::clone(&params.model_policy),
@@ -586,7 +530,6 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             .map_or_else(FileAccess::fresh, |seed| Arc::clone(&seed.file_access));
         let mut inputs = Inputs {
             host: input_rx,
-            modes: mode_rx,
             keep_alive: KeepAlive::new(mailbox.clone(), params.background),
             stop: params.stop.clone(),
         };
@@ -680,9 +623,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
                             model: model.clone(),
                             config: params.config.clone(),
                             tool_output_lines: ToolOutputLines::default(),
-                            permissions: Arc::clone(&task_permissions),
                             session_id: Some(session_ref_clone.clone()),
-                            background_for: BackgroundFor::None,
                             task_id: None,
                             mailbox: Some(mailbox.clone()),
                             timeouts: params.timeouts,
@@ -745,9 +686,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             answer_tx,
             cancel_tx,
             model_tx,
-            mode_tx,
             session_id: session_ref,
-            permissions,
             task: AbortOnDropHandle::new(task),
             spend,
         },
@@ -788,24 +727,18 @@ async fn compact_session(
     let ledger = turn.ledger();
     let workflow = turn.workflow();
     let run = turn.run_params(event_tx, Arc::clone(context));
-    let hooks = AgentHooks {
-        registry: ToolRegistry::global(),
-        session_id: Some(session_id),
-        task_id: None,
-        model,
-        cancel,
-        context_size: run.gauge.size(),
-    };
     let result = agent::compact(
         &*summarizer,
         &summary_model,
+        model,
         run.history,
         run.gauge,
         context,
         workflow,
         mcp,
         &run.event_tx,
-        &hooks,
+        cancel,
+        Some(session_id),
         config,
         guidance,
         timeouts.retry,
@@ -878,7 +811,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use futures::FutureExt;
-    use maki_config::project::{self, TrustMode};
     use maki_config::providers::Protocol;
     use maki_providers::model::ModelTier;
     use maki_providers::model_registry;
@@ -898,7 +830,6 @@ mod tests {
     use tokio::task::yield_now;
 
     use super::*;
-    use crate::live_session::BACKGROUND_PLAN_WRITE_DENIED;
     use crate::mcp::McpCommand;
     use crate::prompt::{PromptId, Slot, SlotEntry};
     use crate::session::StoredSession;
@@ -909,7 +840,6 @@ mod tests {
     const TASK_ID: &str = "toolu_bg";
     const NOTICE_BODY: &str = "build finished";
     const PROMPT: &str = "start the build";
-    const PLAN_PATH: &str = "/project/plan.md";
     const CWD: &str = "/project";
     const LONG_WAIT: Duration = Duration::from_secs(3600);
     const WAITS_FOR_WORK: &str = "the keep-alive must wait while a receipt is outstanding";
@@ -929,7 +859,6 @@ mod tests {
     const NO_WAKE_WHILE_OPEN: &str = "a result must ride the next prompt while input is open";
     const WAKES_AFTER_INPUT_END: &str = "a waking result runs a turn once the input ended";
     const WOKEN_NOTICES_KEPT: &str = "a woken turn's notices must survive a failed switch";
-    const RUNS_IN_CURRENT_MODE: &str = "a woken turn must run in the mode the host switched to";
     const STOP_ENDS_SESSION: &str = "a stop must end the session without another turn";
     const FAILED_RUN_ENDS_SESSION: &str = "a failed run must not be woken once the input ended";
     const STALE_CANCEL_IGNORED: &str = "a cancel sent before the turn started must not end it";
@@ -1161,7 +1090,6 @@ mod tests {
                 max_turns: Some(0),
                 ..AgentConfig::default()
             },
-            permissions_config: PermissionsConfig::default(),
             timeouts: Timeouts::default(),
             prompt_slots: Arc::default(),
             excluded_tools: Vec::new(),
@@ -1169,14 +1097,10 @@ mod tests {
             initial_wd: tmp.path().to_path_buf(),
             resumed: Resumed::empty(SessionRef::from(id)),
             claim: SessionClaim::acquire(id, &dir).expect("nothing else holds it"),
-            yolo: false,
             unattended: true,
             host_prompt: HostPrompt::default(),
             defaults: SessionDefaults::default(),
             model_policy: Arc::default(),
-            plugin_rules: Arc::default(),
-            project_config: project::resolve_noninteractive(tmp.path(), TrustMode::Session)
-                .project_config,
             local_tools: LocalTools::default(),
             background,
             stop: CancelToken::none(),
@@ -1199,7 +1123,7 @@ mod tests {
         for _ in 0..2 {
             handle
                 .input_tx
-                .send(prompt_in(AgentMode::Build).into())
+                .send(prompt_input().into())
                 .unwrap();
             next_done(&mut events).await;
         }
@@ -1209,7 +1133,7 @@ mod tests {
         for _ in 0..2 {
             handle
                 .input_tx
-                .send(prompt_in(AgentMode::Build).into())
+                .send(prompt_input().into())
                 .unwrap();
             timeout(RELAY_WAIT, hung.recv())
                 .await
@@ -1243,7 +1167,7 @@ mod tests {
 
         handle
             .input_tx
-            .send(prompt_in(AgentMode::Build).into())
+            .send(prompt_input().into())
             .unwrap();
         next_done(&mut events).await;
         assert_ne!(slot_window(), LISTED_WINDOW);
@@ -1257,7 +1181,7 @@ mod tests {
         );
         handle
             .input_tx
-            .send(prompt_in(AgentMode::Build).into())
+            .send(prompt_input().into())
             .unwrap();
         next_done(&mut events).await;
         assert_eq!(slot_window(), LISTED_WINDOW, "{DISCOVERY_HEALS}");
@@ -1291,7 +1215,7 @@ mod tests {
         );
         handle
             .input_tx
-            .send(prompt_in(AgentMode::Build).into())
+            .send(prompt_input().into())
             .unwrap();
         assert_eq!(
             next_done(&mut events).await,
@@ -1316,7 +1240,7 @@ mod tests {
         for _ in 0..2 {
             handle
                 .input_tx
-                .send(prompt_in(AgentMode::Build).into())
+                .send(prompt_input().into())
                 .unwrap();
             handle.input_tx.send(SessionInput::Compact(None)).unwrap();
         }
@@ -1380,7 +1304,7 @@ mod tests {
 
         handle
             .input_tx
-            .send(prompt_in(AgentMode::Build).into())
+            .send(prompt_input().into())
             .unwrap();
         assert_eq!(next_ending(&mut events).await, Some(DoneReason::MaxTurns));
         handle.input_tx.send(SessionInput::Compact(None)).unwrap();
@@ -1581,17 +1505,8 @@ mod tests {
     }
 
     fn prompt_input() -> AgentInput {
-        prompt_in(plan_mode())
-    }
-
-    fn plan_mode() -> AgentMode {
-        AgentMode::Plan(PLAN_PATH.into())
-    }
-
-    fn prompt_in(mode: AgentMode) -> AgentInput {
         AgentInput::from_defaults(
             PROMPT.into(),
-            mode,
             Vec::new(),
             SessionDefaults::default(),
             InputSource::Headless,
@@ -1615,20 +1530,14 @@ mod tests {
         mailbox: &SessionMailbox,
         background: BackgroundMode,
         stop: CancelToken,
-    ) -> (
-        Inputs,
-        UnboundedSender<SessionInput>,
-        UnboundedSender<AgentMode>,
-    ) {
+    ) -> (Inputs, UnboundedSender<SessionInput>) {
         let (prompt_tx, host) = unbounded_channel();
-        let (mode_tx, modes) = unbounded_channel();
         let inputs = Inputs {
             host,
-            modes,
             keep_alive: KeepAlive::new(mailbox.clone(), background),
             stop,
         };
-        (inputs, prompt_tx, mode_tx)
+        (inputs, prompt_tx)
     }
 
     impl Next {
@@ -1647,14 +1556,14 @@ mod tests {
     #[tokio::test]
     async fn only_input_end_wakes_a_turn_and_a_failed_switch_keeps_it() {
         let mailbox = SessionMailbox::register(MakiId::generate());
-        let (mut inputs, prompt_tx, _mode_tx) = inputs_for(
+        let (mut inputs, prompt_tx) = inputs_for(
             &mailbox,
             BackgroundMode::KeepAlive(LONG_WAIT),
             CancelToken::none(),
         );
         mailbox.track(TASK_ID);
 
-        prompt_tx.send(prompt_in(AgentMode::Build).into()).unwrap();
+        prompt_tx.send(prompt_input().into()).unwrap();
         let prompt = inputs.next().await.expect(PROMPT_ARRIVES);
         assert!(
             !prompt.survives_failed_switch(),
@@ -1676,59 +1585,20 @@ mod tests {
         assert_eq!(woken.preamble[0].first_text_content(), Some(NOTICE_BODY));
     }
 
-    /// The host switched to plan mode after its last prompt, then ended its
-    /// input. The woken turn must run in plan mode, and adopting its settings
-    /// must leave background work blocked from writing.
-    #[tokio::test]
-    async fn a_woken_turn_runs_in_the_mode_switched_to_after_the_last_prompt() {
-        let id = MakiId::generate();
-        let mailbox = SessionMailbox::register(id);
-        let background = BackgroundMode::KeepAlive(LONG_WAIT);
-        let seed = publish_seed(&mailbox, &background, || stub_seed(id));
-        let (mut inputs, prompt_tx, mode_tx) =
-            inputs_for(&mailbox, background, CancelToken::none());
-        mailbox.track(TASK_ID);
-
-        let woken = async {
-            prompt_tx.send(prompt_in(AgentMode::Build).into()).unwrap();
-            let prompt = inputs.next().await.expect(PROMPT_ARRIVES).into_input();
-            adopt_chat_settings(seed.as_deref(), &prompt);
-            inputs.keep_alive.follow(&prompt);
-
-            mode_tx.send(plan_mode()).unwrap();
-            drop(prompt_tx);
-            settle_waking(&mailbox);
-            inputs
-                .next()
-                .await
-                .expect(WAKES_AFTER_INPUT_END)
-                .into_input()
-        }
-        .await;
-        adopt_chat_settings(seed.as_deref(), &woken);
-
-        assert_eq!(woken.mode, plan_mode(), "{RUNS_IN_CURRENT_MODE}");
-        assert_eq!(
-            AgentSeed::background_write_block(id).as_deref(),
-            Some(BACKGROUND_PLAN_WRITE_DENIED),
-            "{RUNS_IN_CURRENT_MODE}"
-        );
-    }
-
     /// `-p` is this with one prompt. A failed run is never woken again, so
     /// the session ends at once, and the result it would have woken with
     /// stays unsettled for the warning and the session meta.
     #[tokio::test]
     async fn a_failed_run_ends_the_session_once_the_input_ends() {
         let mailbox = SessionMailbox::register(MakiId::generate());
-        let (mut inputs, prompt_tx, _mode_tx) = inputs_for(
+        let (mut inputs, prompt_tx) = inputs_for(
             &mailbox,
             BackgroundMode::KeepAlive(LONG_WAIT),
             CancelToken::none(),
         );
         mailbox.track(TASK_ID);
 
-        prompt_tx.send(prompt_in(AgentMode::Build).into()).unwrap();
+        prompt_tx.send(prompt_input().into()).unwrap();
         drop(prompt_tx);
         let prompt = inputs.next().await.expect(PROMPT_ARRIVES).into_input();
         inputs.keep_alive.follow(&prompt);
@@ -1778,7 +1648,6 @@ mod tests {
         };
 
         assert!(woken.message.is_empty());
-        assert_eq!(woken.mode, plan_mode());
         assert_eq!(woken.preamble.len(), 1);
         assert_eq!(woken.preamble[0].first_text_content(), Some(NOTICE_BODY));
 
@@ -1811,7 +1680,7 @@ mod tests {
         let mailbox = SessionMailbox::register(MakiId::generate());
         mailbox.track(TASK_ID);
         let (trigger, stop) = CancelToken::new();
-        let (mut inputs, prompt_tx, _mode_tx) =
+        let (mut inputs, prompt_tx) =
             inputs_for(&mailbox, BackgroundMode::KeepAlive(LONG_WAIT), stop);
         drop(prompt_tx);
         inputs.keep_alive.follow(&prompt_input());
@@ -1832,7 +1701,7 @@ mod tests {
         let mailbox = SessionMailbox::register(MakiId::generate());
         mailbox.track(TASK_ID);
         let (trigger, stop) = CancelToken::new();
-        let (mut inputs, prompt_tx, _mode_tx) =
+        let (mut inputs, prompt_tx) =
             inputs_for(&mailbox, BackgroundMode::KeepAlive(LONG_WAIT), stop);
         if prompt_queued {
             prompt_tx.send(prompt_input().into()).unwrap();

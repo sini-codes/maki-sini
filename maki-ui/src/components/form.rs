@@ -33,14 +33,6 @@ pub(crate) fn render_form(
     inner
 }
 
-pub(crate) fn selected_prefix(t: &Theme, is_selected: bool) -> (&'static str, Style) {
-    if is_selected {
-        ("▸ ", t.active)
-    } else {
-        ("  ", Style::new().fg(t.foreground))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

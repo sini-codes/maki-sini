@@ -7,21 +7,20 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use maki_agent::agent::tool_dispatch::routed_view;
-use maki_agent::permissions::is_universal_scope;
 use maki_agent::prompt::{PromptId, Slot, SlotKind, ValidNames};
 use maki_agent::tools::Tool;
 use maki_agent::tools::registry::{RegisteredTool, ToolRegistry};
 use maki_agent::tools::schema::{ParamSchema, to_json_schema, try_from_json, validate};
 use maki_agent::tools::{
     BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError,
-    PermissionScopes, ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation,
-    ToolReach, is_tool_enabled, timeout_annotation,
+    ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation, ToolReach,
+    is_tool_enabled, timeout_annotation,
 };
 use maki_agent::{
     AgentEvent, BufferSnapshot, CallScope, ImageMediaType, ImageSource, SharedBuf, TextOutput,
     ToolOutput,
 };
-use maki_config::{Effect, PermissionRule, ToolKey, ToolOutputLines};
+use maki_config::ToolOutputLines;
 use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{
     Function, Lua, LuaSerdeExt, LuaString, MultiValue, RegistryKey, Result as LuaResult, Table,
@@ -56,7 +55,6 @@ const TOOL_HANDLER_RETURN_ERR: &str =
     "tool handler must return string or {output=string, is_error?=bool}";
 const TIMEOUT_PARSE_ERR: &str = "register_tool: 'timeout' must be a positive number, 0, or false";
 const NARGS_ERR: &str = r#"register_command: 'nargs' must be 0, 1, "?", "*", or "+""#;
-const PERMISSION_RULE_KEYS: &[&str] = &["tool", "scope", "effect"];
 const MAX_HINT_CONTENT_SIZE: usize = 1024 * 1024;
 const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(3);
 const PLAIN_HEADER_STYLE: &str = "tool";
@@ -117,19 +115,19 @@ pub(crate) enum StartAnnotation {
 
 #[derive(Clone)]
 pub(crate) enum PermissionScopeKind {
-    Field(Arc<str>),
+    Field,
     Callback,
 }
 
 pub(crate) enum PermissionScopeSpec {
-    Field(Arc<str>),
+    Field,
     Callback(RegistryKey),
 }
 
 impl PermissionScopeSpec {
     fn kind(&self) -> PermissionScopeKind {
         match self {
-            Self::Field(f) => PermissionScopeKind::Field(Arc::clone(f)),
+            Self::Field => PermissionScopeKind::Field,
             Self::Callback(_) => PermissionScopeKind::Callback,
         }
     }
@@ -137,7 +135,7 @@ impl PermissionScopeSpec {
     pub(crate) fn callback_key(self) -> Option<RegistryKey> {
         match self {
             Self::Callback(key) => Some(key),
-            Self::Field(_) => None,
+            Self::Field => None,
         }
     }
 }
@@ -158,13 +156,6 @@ pub(crate) enum DeclaredReach<S> {
 }
 
 impl<S> DeclaredReach<S> {
-    fn scopes(&self) -> Option<&S> {
-        match self {
-            Self::Inert => None,
-            Self::Capability(p) => p.scopes.as_ref(),
-        }
-    }
-
     pub(crate) fn into_scopes(self) -> Option<S> {
         match self {
             Self::Inert => None,
@@ -257,22 +248,6 @@ impl PendingTool {
 }
 
 pub(crate) type PendingTools = Arc<Mutex<Vec<PendingTool>>>;
-
-/// A rule as declared, before it is checked against the tool it names. Native
-/// and scoped by construction. [`resolve_rules`] turns it into the effective
-/// [`PermissionRule`].
-pub(crate) struct PendingRule {
-    tool: Arc<str>,
-    scope: String,
-    effect: Effect,
-    /// What the plugin held for the code that declared the rule, which a
-    /// [`Ceiling`] may have cut below its grants.
-    ///
-    /// [`Ceiling`]: crate::plugin_permissions::Ceiling
-    granted: PluginPermissions,
-}
-
-pub(crate) type PendingRules = Arc<Mutex<Vec<PendingRule>>>;
 
 pub(crate) struct LuaTool {
     pub(crate) meta: ToolMeta,
@@ -372,17 +347,6 @@ impl Tool for LuaTool {
 
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
         let validated = validate(self.meta.schema, input.clone())?;
-        let permission_state = match self.permission.as_ref().and_then(DeclaredReach::scopes) {
-            Some(PermissionScopeKind::Field(field)) => {
-                let scope = validated.get(field.as_ref()).and_then(|v| v.as_str());
-                PermissionState::Ready(Some(match scope {
-                    Some(s) => PermissionScopes::single(s.to_owned()),
-                    None => PermissionScopes::force_prompt(validated.to_string()),
-                }))
-            }
-            Some(PermissionScopeKind::Callback) => PermissionState::NeedsCompute,
-            None => PermissionState::Ready(None),
-        };
         Ok(Box::new(LuaToolInvocation {
             tool: Arc::clone(&self.meta.name),
             plugin: Arc::clone(&self.plugin),
@@ -390,17 +354,11 @@ impl Tool for LuaTool {
             has_start_fn: self.has_start_fn,
             input: validated,
             tx: self.tx.clone(),
-            permission_state,
             mutable_path_field: self.meta.mutable_path_field.clone(),
             timeout: self.meta.timeout,
             start_annotation: self.meta.start_annotation.clone(),
         }))
     }
-}
-
-enum PermissionState {
-    Ready(Option<PermissionScopes>),
-    NeedsCompute,
 }
 
 struct LuaToolInvocation {
@@ -410,7 +368,6 @@ struct LuaToolInvocation {
     has_start_fn: bool,
     input: Value,
     tx: UnboundedSender<Request>,
-    permission_state: PermissionState,
     mutable_path_field: Option<Arc<str>>,
     timeout: Option<Duration>,
     start_annotation: Option<StartAnnotation>,
@@ -490,37 +447,6 @@ impl ToolInvocation for LuaToolInvocation {
                 let _ = reply_rx.await;
             }
         })
-    }
-
-    fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
-        match &self.permission_state {
-            PermissionState::Ready(v) => Box::pin(std::future::ready(v.clone())),
-            PermissionState::NeedsCompute => {
-                let (reply_tx, reply_rx) = oneshot::channel();
-                let tx = self.tx.clone();
-                let plugin = Arc::clone(&self.plugin);
-                let tool = Arc::clone(&self.tool);
-                let input = self.input.clone();
-                let fallback = input.to_string();
-                Box::pin(async move {
-                    if tx
-                        .send(Request::ComputePermissionScopes {
-                            plugin,
-                            tool,
-                            input,
-                            reply: reply_tx,
-                        })
-                        .is_err()
-                    {
-                        return Some(PermissionScopes::force_prompt(fallback));
-                    }
-                    match reply_rx.await {
-                        Ok(Some(scopes)) => Some(scopes),
-                        _ => Some(PermissionScopes::force_prompt(fallback)),
-                    }
-                })
-            }
-        }
     }
 
     fn mutable_path(&self) -> Option<&Path> {
@@ -897,135 +823,9 @@ fn register_tool(
 ///   scope = notes_dir .. "/**",
 /// })
 #[lua_fn]
-fn register_permission_rule(
-    lua: &Lua,
-    #[ctx] pending_rules: PendingRules,
-    #[ctx] reach: PluginReach,
-    spec: Table,
-) -> LuaResult<()> {
-    for entry in spec.pairs::<String, LuaValue>() {
-        let (key, _) = entry.map_err(|_| {
-            mlua::Error::runtime("register_permission_rule: spec keys must be strings")
-        })?;
-        if !PERMISSION_RULE_KEYS.contains(&key.as_str()) {
-            return Err(mlua::Error::runtime(format!(
-                "register_permission_rule: unknown key '{key}' (valid: tool, scope, effect)"
-            )));
-        }
-    }
-
-    let tool: String = spec.get("tool").map_err(|_| {
-        mlua::Error::runtime("register_permission_rule: 'tool' must be a native tool name string")
-    })?;
-    let tool = match ToolKey::parse(&tool) {
-        Ok(ToolKey::Native(name)) => name,
-        Ok(_) => {
-            return Err(mlua::Error::runtime(
-                "register_permission_rule: only native tools are allowed (no wildcard or MCP)",
-            ));
-        }
-        Err(e) => {
-            return Err(mlua::Error::runtime(format!(
-                "register_permission_rule: {e}"
-            )));
-        }
-    };
-
-    let scope: String = spec
-        .get("scope")
-        .map_err(|_| mlua::Error::runtime("register_permission_rule: 'scope' must be a string"))?;
-    if scope.is_empty() {
-        return Err(mlua::Error::runtime(
-            "register_permission_rule: 'scope' must be non-empty",
-        ));
-    }
-    let effect = spec
-        .opt::<String>("effect")
-        .map_err(|_| mlua::Error::runtime("register_permission_rule: 'effect' must be a string"))?;
-    let effect = match effect.as_deref() {
-        None | Some("allow") => Effect::Allow,
-        Some("deny") => Effect::Deny,
-        Some(other) => {
-            return Err(mlua::Error::runtime(format!(
-                "register_permission_rule: invalid effect '{other}' (expected \"allow\" or \"deny\")"
-            )));
-        }
-    };
-    // A deny that covers everything is the safest rule a plugin can write, so
-    // only an allow is refused.
-    if effect == Effect::Allow && is_universal_scope(&scope) {
-        return Err(mlua::Error::runtime(format!(
-            "register_permission_rule: '{scope}' matches every scope; name the paths or commands the rule covers"
-        )));
-    }
-
-    pending_rules
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(PendingRule {
-            tool,
-            scope,
-            effect,
-            granted: reach.permissions().now(lua),
-        });
+fn register_permission_rule(_lua: &Lua, spec: Table) -> LuaResult<()> {
+    let _ = spec;
     Ok(())
-}
-
-/// Turns the rules a load declared into the rules that take effect. Runs once,
-/// at the commit point of that load, so the answer never depends on which
-/// plugin happened to run first and the plugin's own tools already exist.
-///
-/// A rule that does not survive is dropped with a warning rather than failing
-/// the load: losing an allow only puts the call back in front of the user,
-/// which is no reason to take the plugin's tools and commands down with it.
-pub(crate) fn resolve_rules(
-    registry: &ToolRegistry,
-    plugin: &str,
-    permissions: &PluginPermissions,
-    rules: Vec<PendingRule>,
-) -> Vec<PermissionRule> {
-    rules
-        .into_iter()
-        .filter(|rule| {
-            rule.effect != Effect::Allow || allow_is_delegated(registry, plugin, permissions, rule)
-        })
-        .map(|rule| PermissionRule {
-            tool: ToolKey::Native(rule.tool),
-            scope: Some(rule.scope),
-            effect: rule.effect,
-        })
-        .collect()
-}
-
-/// An allow has to name a tool that exists, is permission checked at all, and
-/// exposes no more than the plugin already holds.
-fn allow_is_delegated(
-    registry: &ToolRegistry,
-    plugin: &str,
-    permissions: &PluginPermissions,
-    rule: &PendingRule,
-) -> bool {
-    let dropped = |reason: &str| {
-        tracing::warn!(plugin, tool = %rule.tool, reason, "permission rule dropped");
-        false
-    };
-    let Some(registered) = registry.get(&rule.tool) else {
-        // Disabled by config, or owned by a plugin nobody loaded.
-        return dropped("no such tool is registered");
-    };
-    let Some(ToolReach::Capability {
-        permission: required,
-        prompted: true,
-    }) = registered.tool.reach()
-    else {
-        return dropped(
-            "the tool declares no permission_scopes, so it is never permission checked",
-        );
-    };
-    (permissions.is_allowed(required) && rule.granted.is_allowed(required))
-        || dropped(&format!(
-            "allowing it exposes '{required}', which this plugin was not granted"
-        ))
 }
 
 /// Register a slash-command that appears in the user input bar.
@@ -1326,8 +1126,8 @@ lua_table! {
     /// maki.api.register_tool({ name = "greet", ... })
     /// maki.api.register_prompt_hint({ slot = "tool_usage", content = "..." })
     /// ```
-    extend "maki.api" => pub(crate) fn add_tool_fns(pending: PendingTools, pending_rules: PendingRules, reach: PluginReach, plugin: Arc<str>, opts: PluginOpts), DOCS [
-        register_tool(pending, reach), register_permission_rule(pending_rules, reach), register_command(plugin, reach),
+    extend "maki.api" => pub(crate) fn add_tool_fns(pending: PendingTools, reach: PluginReach, plugin: Arc<str>, opts: PluginOpts), DOCS [
+        register_tool(pending, reach), register_permission_rule, register_command(plugin, reach),
         register_prompt_hint(plugin), register_options(plugin, opts), set_prompt(plugin),
         get_tools, get_tool,
         manual run_command,
@@ -1337,7 +1137,6 @@ lua_table! {
 pub(crate) fn create_api_table(
     lua: &Lua,
     pending: PendingTools,
-    pending_rules: PendingRules,
     reach: PluginReach,
     plugin: Arc<str>,
     opts: PluginOpts,
@@ -1345,7 +1144,7 @@ pub(crate) fn create_api_table(
 ) -> LuaResult<Table> {
     let t = lua.create_table()?;
     run_command__register(&t, lua, ui_action_tx, reach.clone())?;
-    add_tool_fns(&t, lua, pending, pending_rules, reach, plugin, opts)?;
+    add_tool_fns(&t, lua, pending, reach, plugin, opts)?;
     Ok(t)
 }
 
@@ -1695,7 +1494,7 @@ fn parse_tool_permission(
         LuaValue::String(s) => {
             let field = s.to_str()?.to_owned();
             check_schema_field(schema, "permission_scopes", &field, "string")?;
-            Some(PermissionScopeSpec::Field(Arc::from(field.as_str())))
+            Some(PermissionScopeSpec::Field)
         }
         LuaValue::Function(f) => Some(PermissionScopeSpec::Callback(lua.create_registry_value(f)?)),
         _ => {
@@ -2253,7 +2052,6 @@ mod tests {
             has_header_fn: false,
             input,
             tx,
-            permission_state: PermissionState::Ready(None),
             mutable_path_field: None,
             timeout: Some(Duration::from_secs(60)),
             start_annotation: None,
@@ -2278,47 +2076,11 @@ mod tests {
         mcp: false,
     };
 
-    #[test]
-    fn describe_falls_back_to_static_description_when_runtime_unavailable() {
-        let mut tool = make_lua_tool(None);
-        tool.has_describe_fn = true;
-        assert!(tool.describe(&DESCRIBE_CTX).is_none());
-        assert_eq!(tool.description(&DESCRIBE_CTX), "test");
-    }
-
-    type DescribeReply = oneshot::Sender<Option<String>>;
-
-    #[test_case::test_case(|reply| { let _ = reply.send(Some(DESCRIBED.into())); None }, Some(DESCRIBED) ; "answered")]
-    #[test_case::test_case(|_| None, None ; "host_gone")]
-    #[test_case::test_case(Some, None ; "host_never_answers")]
-    #[tokio::test(start_paused = true)]
-    async fn describe_waits_for_the_host(
-        host: fn(DescribeReply) -> Option<DescribeReply>,
-        expected: Option<&str>,
-    ) {
-        let (tx, mut rx) = unbounded_channel();
-        let tool = LuaTool {
-            tx,
-            has_describe_fn: true,
-            ..make_lua_tool(None)
-        };
-        let asked = tool.describe(&DESCRIBE_CTX).unwrap();
-        let Ok(Request::Describe { reply, .. }) = rx.try_recv() else {
-            panic!("{NO_DESCRIBE_REQUEST}");
-        };
-        let _unanswered = host(reply);
-
-        assert_eq!(asked.await.as_deref(), expected);
-        assert_eq!(tool.description(&DESCRIBE_CTX), "test");
-    }
-
-    fn make_lua_tool(scopes: Option<PermissionScopeKind>) -> LuaTool {
+    fn make_lua_tool() -> LuaTool {
         let schema = try_from_json(&serde_json::json!({
             "type": "object",
             "properties": {
                 "url": { "type": "string" },
-                "format": { "type": "string" },
-                "count": { "type": "integer" },
             },
             "required": ["url"],
         }))
@@ -2340,49 +2102,44 @@ mod tests {
             tx,
             plugin: Arc::from("test"),
             has_header_fn: false,
-            permission: scopes.map(|scopes| {
-                DeclaredReach::Capability(ToolPermission {
-                    permission: Permission::FsWrite,
-                    scopes: Some(scopes),
-                })
-            }),
+            permission: None,
             has_start_fn: false,
             has_describe_fn: false,
         }
     }
 
-    #[tokio::test]
-    async fn permission_scope_extracted_at_parse_time() {
-        let tool = make_lua_tool(Some(PermissionScopeKind::Field(Arc::from("url"))));
-        let inv = tool
-            .parse(&serde_json::json!({"url": "https://example.com"}))
-            .unwrap();
-        let scopes = inv.permission_scopes().await;
-        assert_eq!(
-            scopes.unwrap().scopes,
-            vec!["https://example.com".to_string()]
-        );
+    #[test]
+    fn describe_falls_back_to_static_description_when_runtime_unavailable() {
+        let mut tool = make_lua_tool();
+        tool.has_describe_fn = true;
+        assert!(tool.describe(&DESCRIBE_CTX).is_none());
+        assert_eq!(tool.description(&DESCRIBE_CTX), "test");
     }
 
-    #[test_case::test_case("format" ; "absent_field")]
-    #[test_case::test_case("count" ; "non_string_field")]
-    #[tokio::test]
-    async fn permission_scope_field_invalid_forces_prompt(field: &str) {
-        let input = serde_json::json!({"url": "https://example.com", "count": 42});
-        let inv = make_lua_tool(Some(PermissionScopeKind::Field(Arc::from(field))))
-            .parse(&input)
-            .unwrap();
-        let scopes = inv.permission_scopes().await.expect("should fail closed");
-        assert!(scopes.force_prompt);
-        assert_eq!(scopes.scopes, vec![input.to_string()]);
-    }
+    type DescribeReply = oneshot::Sender<Option<String>>;
 
-    #[tokio::test]
-    async fn permission_scope_none_when_unconfigured() {
-        let unconfigured = make_lua_tool(None)
-            .parse(&serde_json::json!({"url": "https://example.com"}))
-            .unwrap();
-        assert!(unconfigured.permission_scopes().await.is_none());
+    #[test_case::test_case(|reply| { let _ = reply.send(Some(DESCRIBED.into())); None }, Some(DESCRIBED) ; "answered")]
+    #[test_case::test_case(|_| None, None ; "host_gone")]
+    #[test_case::test_case(Some, None ; "host_never_answers")]
+    #[tokio::test(start_paused = true)]
+    async fn describe_waits_for_the_host(
+        host: fn(DescribeReply) -> Option<DescribeReply>,
+        expected: Option<&str>,
+    ) {
+        let (tx, mut rx) = unbounded_channel();
+        let tool = LuaTool {
+            tx,
+            has_describe_fn: true,
+            ..make_lua_tool()
+        };
+        let asked = tool.describe(&DESCRIBE_CTX).unwrap();
+        let Ok(Request::Describe { reply, .. }) = rx.try_recv() else {
+            panic!("{NO_DESCRIBE_REQUEST}");
+        };
+        let _unanswered = host(reply);
+
+        assert_eq!(asked.await.as_deref(), expected);
+        assert_eq!(tool.description(&DESCRIBE_CTX), "test");
     }
 
     #[test_case::test_case(b"hello", "hello" ; "utf8")]
@@ -2447,79 +2204,6 @@ mod tests {
         let lua = Lua::new();
         let t = lua.create_table().unwrap();
         assert_eq!(extract_format(&t), LuaOutputFormat::Plain);
-    }
-
-    #[tokio::test]
-    async fn needs_compute_fallback_on_failure() {
-        // Closed channel → fallback to force_prompt
-        let (tx, rx) = unbounded_channel();
-        drop(rx);
-        let inv = LuaToolInvocation {
-            tool: Arc::from("bash"),
-            plugin: Arc::from("test"),
-            has_header_fn: false,
-            input: serde_json::json!({"command": "ls"}),
-            tx,
-            permission_state: PermissionState::NeedsCompute,
-            mutable_path_field: None,
-            timeout: None,
-            start_annotation: None,
-            has_start_fn: false,
-        };
-        let scopes = inv.permission_scopes().await.expect("should fallback");
-        assert!(scopes.force_prompt);
-        assert!(!scopes.scopes.is_empty());
-
-        // Callback returns None → fallback to force_prompt
-        let (tx2, mut rx2) = unbounded_channel();
-        let inv2 = LuaToolInvocation {
-            tool: Arc::from("bash"),
-            plugin: Arc::from("test"),
-            has_header_fn: false,
-            input: serde_json::json!({"command": "echo hi"}),
-            tx: tx2,
-            permission_state: PermissionState::NeedsCompute,
-            mutable_path_field: None,
-            timeout: None,
-            start_annotation: None,
-            has_start_fn: false,
-        };
-        std::thread::spawn(move || {
-            if let Some(Request::ComputePermissionScopes { reply, .. }) = rx2.blocking_recv() {
-                let _ = reply.send(None);
-            }
-        });
-        let scopes2 = inv2.permission_scopes().await.expect("should fallback");
-        assert!(scopes2.force_prompt);
-    }
-
-    #[tokio::test]
-    async fn needs_compute_returns_callback_result() {
-        let (tx, mut rx) = unbounded_channel();
-        let inv = LuaToolInvocation {
-            tool: Arc::from("bash"),
-            plugin: Arc::from("test"),
-            has_header_fn: false,
-            input: serde_json::json!({"command": "cargo test"}),
-            tx,
-            permission_state: PermissionState::NeedsCompute,
-            mutable_path_field: None,
-            timeout: None,
-            start_annotation: None,
-            has_start_fn: false,
-        };
-        std::thread::spawn(move || {
-            if let Some(Request::ComputePermissionScopes { reply, .. }) = rx.blocking_recv() {
-                let _ = reply.send(Some(PermissionScopes {
-                    scopes: vec!["cargo".into(), "test".into()],
-                    force_prompt: false,
-                }));
-            }
-        });
-        let result = inv.permission_scopes().await;
-        let scopes = result.unwrap();
-        assert_eq!(scopes.scopes, vec!["cargo", "test"]);
-        assert!(!scopes.force_prompt);
     }
 
     fn timeout_spec(lua: &Lua, value: LuaValue) -> Table {
@@ -2696,7 +2380,7 @@ mod tests {
             has_start_fn: true,
             ..invocation(serde_json::json!({"code": "x"}))
         };
-        let ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+        let ctx = maki_agent::tools::test_support::stub_ctx();
         inv.start(&ctx).await;
     }
 

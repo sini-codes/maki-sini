@@ -11,7 +11,6 @@ use super::{
 };
 use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent};
 use crate::chat::{Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT};
-use crate::components::permission_prompt::ProjectAnswers;
 use crate::components::{
     BackgroundOutcome, DisplayMessage, DisplayRole, ExitRequest, RetryInfo, Status,
 };
@@ -225,7 +224,7 @@ impl App {
 
         self.account_usage(chat_idx, subagent_id.as_deref(), &event);
 
-        let Some(event) = self.answer_request(chat_idx, subagent_id, event) else {
+        let Some(event) = self.answer_request(chat_idx, event) else {
             return;
         };
 
@@ -371,14 +370,9 @@ impl App {
     }
 
     /// The events that ask the App rather than the chat for something: a
-    /// queued message going out, a permission prompt, a login. Hands any
+    /// queued message going out, a login. Hands any
     /// other event back for the chat.
-    fn answer_request(
-        &mut self,
-        chat_idx: usize,
-        subagent_id: Option<String>,
-        event: AgentEvent,
-    ) -> Option<AgentEvent> {
+    fn answer_request(&mut self, chat_idx: usize, event: AgentEvent) -> Option<AgentEvent> {
         match event {
             AgentEvent::QueueItemConsumed { text, images } => {
                 if chat_idx == MAIN_CHAT {
@@ -386,25 +380,6 @@ impl App {
                 } else {
                     self.chats[chat_idx].show_user_message(text, images);
                 }
-            }
-            AgentEvent::PermissionRequest {
-                id,
-                tool,
-                scopes,
-                reason,
-            } => {
-                let project_answers =
-                    ProjectAnswers::new(self.permissions.project_is_trusted(), &self.trust);
-                self.open_prompt(|app| {
-                    app.permission_prompt.push(
-                        id,
-                        tool,
-                        scopes,
-                        subagent_id,
-                        project_answers,
-                        reason,
-                    );
-                });
             }
             AgentEvent::AuthRequired => self.park_for_auth(chat_idx),
             event => return Some(event),

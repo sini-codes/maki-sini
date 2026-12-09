@@ -495,6 +495,7 @@ pub struct Theme {
     pub keybind_desc: Style,
     pub keybind_section: Style,
     pub mode_build: Color,
+    #[allow(dead_code)]
     pub mode_plan: Color,
     pub mode_bash: Color,
     pub queue: Style,

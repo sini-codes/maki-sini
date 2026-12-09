@@ -4,21 +4,18 @@
 //! the model reads and what the transcript shows.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use maki_agent::permissions::PermissionManager;
 use maki_agent::session::Resumed;
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{
-    AgentConfig, AgentEvent, AgentInput, AgentMode, DoneReason, InputSource, ModelSlot,
-    ToolDoneEvent, ToolOutputLines,
+    AgentConfig, AgentEvent, AgentInput, DoneReason, InputSource, ModelSlot, ToolDoneEvent,
+    ToolOutputLines,
 };
-use maki_config::project::{self, TrustMode};
-use maki_config::{PermissionsConfig, PluginsConfig};
+use maki_config::PluginsConfig;
 use maki_lua::test_support::{wait_next, wait_reply};
 use maki_lua::{MoveOutcome, PluginHost, UiAction};
 use maki_providers::provider::{BoxFuture, Provider};
@@ -346,18 +343,11 @@ impl World {
             model: crate::components::test_model(),
             provider,
         }));
-        let permissions = Arc::new(PermissionManager::new(
-            PermissionsConfig::default(),
-            PathBuf::from("/tmp"),
-            project::resolve_noninteractive(Path::new("/tmp"), TrustMode::Session).project_config,
-            Arc::default(),
-        ));
         let handles = AgentHandles::spawn(
             &model_slot,
             Resumed::fresh(),
             AgentConfig::default(),
             ToolOutputLines::default(),
-            &permissions,
             host.event_handle(),
             test_deps(),
         );
@@ -388,7 +378,6 @@ impl World {
             text: String::new(),
             input: AgentInput {
                 message: String::new(),
-                mode: AgentMode::default(),
                 images: Vec::new(),
                 preamble,
                 earlier: Vec::new(),
