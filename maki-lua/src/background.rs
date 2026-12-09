@@ -714,6 +714,28 @@ impl BackgroundTasks {
             .collect()
     }
 
+    /// Running tasks that `asker`'s run moved (or sessions nested in them),
+    /// in registration order. Includes activity and elapsed metadata for
+    /// `maki.task.list(ctx)`.
+    pub(crate) fn list_for_model(
+        &self,
+        asker: Option<MakiId>,
+    ) -> Vec<(BackgroundInfo, Option<Activity>)> {
+        self.locked()
+            .iter()
+            .filter(|e| e.answers(asker) && e.stopped.is_none())
+            .filter(|e| match &e.info.kind {
+                Kind::Call { .. } => !e.has_final(),
+                Kind::Nested { .. } => e.live_session().is_some(),
+                Kind::Agent => false,
+            })
+            .map(|e| {
+                let activity = e.control.as_ref().map(|c| c.activity());
+                (e.info.clone(), activity)
+            })
+            .collect()
+    }
+
     /// What `maki.agent.list()` shows: the sessions plugins opened by chat id.
     pub(crate) fn list_agents(&self, session: MakiId) -> Vec<(BackgroundInfo, Activity)> {
         self.locked()

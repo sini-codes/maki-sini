@@ -865,9 +865,20 @@ maki.api.register_tool({
 
     view:append({ { "Waiting for output...", "dim" } })
 
+    local subagent = ctx:task_id() ~= "main"
+    local job_env = { GIT_TERMINAL_PROMPT = "0" }
+    if subagent then
+      job_env.PAGER = "cat"
+      job_env.GIT_PAGER = "cat"
+      job_env.GIT_EDITOR = "true"
+      job_env.EDITOR = "true"
+      job_env.VISUAL = "true"
+      job_env.CI = "1"
+    end
+
     local job, err = maki.fn.jobstart(command, {
       cwd = workdir,
-      env = { GIT_TERMINAL_PROMPT = "0" },
+      env = job_env,
       max_line_bytes = max_bytes and math.max(max_bytes, LOG_LINE_BYTES),
       on_stdout = function(_, line, _, bytes)
         capture(line, bytes)

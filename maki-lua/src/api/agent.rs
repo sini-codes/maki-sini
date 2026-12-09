@@ -1,10 +1,10 @@
 //! `maki.agent` exposes subagent primitives to Lua plugins. Policy (retries,
 //! validation, concurrency) lives in the task plugin, not here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::ready;
 use std::pin::pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use maki_agent::agent::{LoadedInstructions, tool_dispatch};
@@ -41,7 +41,9 @@ use mlua::{
 use serde_json::Value as JsonValue;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::api::card::{Card, Ending, Painter, SessionActivity, View, owed_paints};
@@ -55,7 +57,9 @@ use crate::api::util::ctx::{AgentContext, LuaCtx};
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::background::{BackgroundInfo, BackgroundTask, BackgroundTasks, Fire, Kind};
 use crate::plugin_permissions::{Permission, PluginPermissions, require};
-use crate::runtime::{CANCELLED_MSG, active_task_cancel, host_ui};
+use crate::runtime::{
+    CANCELLED_MSG, DeferredCallback, Request, active_task_cancel, host_senders, host_ui,
+};
 
 const INTERRUPT_OPT: &str = "interrupt";
 const DEFAULT_SESSION_AUDIENCE: ToolAudience = ToolAudience::GENERAL_SUB;
@@ -74,6 +78,178 @@ pub const MCP_HINT: &str = "pass mcp = false";
 const GRANT_HINT: &str = "or grant the permissions in plugin.toml";
 const TASK_REQUIRED_ERR: &str = "maki.agent.session({ session = id }) and its prompts must run \
      in a task: maki.async.spawn, an autocmd callback or a tool handler";
+const RESUME_NOT_FOUND_ERR: &str = "no resumable task with id";
+const RESUME_MAX_BYTES: usize = 32 * 1024 * 1024;
+const RESUME_MAX_ENTRIES: usize = 64;
+
+/// A closed subagent's saved transcript and pinned configuration for `resume_from`.
+#[derive(Clone)]
+struct SavedSubagent {
+    messages: Vec<Message>,
+    model_spec: String,
+    thinking: ThinkingConfig,
+    fast: bool,
+    audience: ToolAudience,
+    name: String,
+    bytes: usize,
+}
+
+fn estimate_messages_bytes(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(|m| {
+            let content_bytes: usize = m
+                .content
+                .iter()
+                .map(|b| match b {
+                    ContentBlock::Text { text } => text.len(),
+                    ContentBlock::Thinking { thinking, signature, .. } => {
+                        thinking.len() + signature.as_deref().map_or(0, str::len)
+                    }
+                    ContentBlock::RedactedThinking { data } => data.len(),
+                    ContentBlock::ToolUse { name, input, .. } => {
+                        name.len() + input.to_string().len()
+                    }
+                    ContentBlock::ToolResult { content, .. } => content.len(),
+                    ContentBlock::Image { source } => source.data.len(),
+                    ContentBlock::Unknown(v) => v.to_string().len(),
+                })
+                .sum();
+            content_bytes + 64
+        })
+        .sum()
+}
+
+/// Process-local, byte- and entry-capped LRU of closed subagent transcripts,
+/// keyed by `(parent_session_id, task_id)` so one chat cannot resume another's
+/// subagents. Kept in Rust so opaque provider blocks (thinking signatures,
+/// redacted thinking, images) survive intact without a Lua table round-trip.
+#[derive(Clone, Default)]
+pub(crate) struct SavedSubagents {
+    inner: Arc<Mutex<SavedSubagentsInner>>,
+}
+
+#[derive(Default)]
+struct SavedSubagentsInner {
+    entries: HashMap<(Option<MakiId>, String), SavedSubagent>,
+    order: VecDeque<(Option<MakiId>, String)>,
+    total_bytes: usize,
+}
+
+impl SavedSubagents {
+    pub(crate) fn of(lua: &Lua) -> Self {
+        if let Some(store) = lua.app_data_ref::<Self>() {
+            return store.clone();
+        }
+        let store = Self::default();
+        lua.set_app_data(store.clone());
+        store
+    }
+
+    fn save(&self, parent: Option<MakiId>, id: String, mut entry: SavedSubagent) {
+        if entry.messages.is_empty() {
+            return;
+        }
+        let mut history = History::new(entry.messages);
+        history.close_dangling_tool_calls(UNAVAILABLE_RESULT);
+        entry.messages = history.into_vec();
+        entry.bytes = estimate_messages_bytes(&entry.messages);
+        if entry.bytes > RESUME_MAX_BYTES {
+            return;
+        }
+        let key = (parent, id);
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(old) = inner.entries.remove(&key) {
+            inner.total_bytes = inner.total_bytes.saturating_sub(old.bytes);
+            inner.order.retain(|k| k != &key);
+        }
+        inner.total_bytes += entry.bytes;
+        inner.entries.insert(key.clone(), entry);
+        inner.order.push_back(key);
+        while inner.entries.len() > RESUME_MAX_ENTRIES || inner.total_bytes > RESUME_MAX_BYTES {
+            let Some(evicted_key) = inner.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = inner.entries.remove(&evicted_key) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(evicted.bytes);
+            }
+        }
+    }
+
+    fn get(&self, parent: Option<MakiId>, id: &str) -> Option<SavedSubagent> {
+        let key = (parent, id.to_owned());
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let found = inner.entries.get(&key)?.clone();
+        inner.order.retain(|k| k != &key);
+        inner.order.push_back(key);
+        Some(found)
+    }
+
+    pub(crate) fn clear_session(&self, parent: MakiId) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        inner.order.retain(|(sess, _)| *sess != Some(parent));
+        let mut removed_bytes = 0usize;
+        inner.entries.retain(|(sess, _), entry| {
+            if *sess == Some(parent) {
+                removed_bytes += entry.bytes;
+                false
+            } else {
+                true
+            }
+        });
+        inner.total_bytes = inner.total_bytes.saturating_sub(removed_bytes);
+    }
+}
+
+/// Drops a `RegistryKey` back on the Lua thread via the defer queue if the
+/// owning `LocalTool` outlives the Lua stack frame that created it.
+struct LocalToolHandler {
+    plugin: Arc<str>,
+    key: Option<Arc<mlua::RegistryKey>>,
+    release: UnboundedSender<DeferredCallback>,
+}
+
+impl Drop for LocalToolHandler {
+    fn drop(&mut self) {
+        if let Some(arc_key) = self.key.take()
+            && let Ok(func) = Arc::try_unwrap(arc_key)
+        {
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            let _ = self.release.send(DeferredCallback {
+                func,
+                delay: Duration::ZERO,
+                plugin: Arc::clone(&self.plugin),
+                cancel: cancelled,
+                ceiling: None,
+            });
+        }
+    }
+}
+
+/// Runs a subagent's Lua `local_tools` handler asynchronously on the Lua thread.
+pub(crate) async fn run_local_tool(
+    lua: &Lua,
+    key: &mlua::RegistryKey,
+    input: &JsonValue,
+) -> Result<String, String> {
+    let func: Function = lua.registry_value(key).map_err(|e| e.to_string())?;
+    let arg = json_to_lua(lua, input).map_err(|e| e.to_string())?;
+    let values = func
+        .call_async::<mlua::MultiValue>(arg)
+        .await
+        .map_err(|e| e.to_string())?;
+    lua_tool_result(values)
+}
 
 /// Also returns the tier when the user's assignment picked the model. A curated
 /// default that does not resolve falls back quietly. An assigned model is an
@@ -132,10 +308,9 @@ fn required_opts(opts: Option<Table>) -> LuaResult<Table> {
     opts.ok_or_else(|| mlua::Error::runtime(OPTS_REQUIRED_ERR))
 }
 
-/// Settings left out come from the parent, and a thinking level the plugin
-/// asks for can't go above the parent's. We clamp to the model once, right
-/// here, so the status badge, `AgentInput` and the request all agree on what
-/// this session really runs.
+/// Settings left out come from the parent. An explicit `thinking` value is
+/// honored directly (clamped only to the target model's capabilities), so a
+/// parent running at low thinking can still delegate a high-thinking subagent.
 fn session_opts(
     thinking: Option<ThinkingConfig>,
     fast: Option<bool>,
@@ -143,7 +318,7 @@ fn session_opts(
     model: &Model,
 ) -> RequestOptions {
     RequestOptions {
-        thinking: thinking.map_or(parent.thinking, |t| t.clamp_to(parent.thinking)),
+        thinking: thinking.unwrap_or(parent.thinking),
         fast: fast.unwrap_or(parent.fast),
         ..parent
     }
@@ -741,10 +916,12 @@ async fn tools(
     let mcp_enabled: bool = opts.opt::<bool>("mcp")?.unwrap_or(false);
 
     let parsed = match spec_str {
-        Some(spec) => Model::from_spec_with_policy(&spec, &agent.model_policy)
-            .await
-            .ok(),
-        None => None,
+        Some(spec) if spec != agent.model.spec() => {
+            Model::from_spec_with_policy(&spec, &agent.model_policy)
+                .await
+                .ok()
+        }
+        _ => None,
     };
     let model = parsed.as_ref().unwrap_or(&agent.model);
 
@@ -1076,6 +1253,21 @@ async fn session(
             (agent_ctx, opts, Some((session, task, cancel)))
         }
     };
+    let resume_from: Option<String> = opts.opt("resume_from")?;
+    let parent_session = agent_ctx.session_id.as_ref().map(maki_storage::id::SessionRef::id);
+    let saved_store = SavedSubagents::of(&lua);
+    let resumed = match resume_from.as_deref() {
+        Some(id) => {
+            let Some(saved) = saved_store.get(parent_session, id) else {
+                return Ok(err_pair(format!(
+                    "{RESUME_NOT_FOUND_ERR} {id} (evicted, from another session, or from before restart; start a new task with full context)"
+                )));
+            };
+            Some(saved)
+        }
+        None => None,
+    };
+
     let model_spec: Option<String> = opts.opt("model_spec")?;
     let system: Option<String> = opts.opt("system")?;
     let tools_val: Option<LuaValue> = opts.opt("tools")?;
@@ -1086,22 +1278,35 @@ async fn session(
         Some(s) => {
             try_pair!(ToolAudience::parse_name(&s).ok_or_else(|| format!("unknown audience: {s}")))
         }
-        None => DEFAULT_SESSION_AUDIENCE,
+        None => resumed
+            .as_ref()
+            .map_or(DEFAULT_SESSION_AUDIENCE, |s| s.audience),
     };
     let fast: Option<bool> = opts.opt("fast")?;
     let mcp_enabled: bool = opts.opt::<bool>("mcp")?.unwrap_or(false);
 
-    let (model, provider): (Model, Arc<dyn provider::Provider>) = if let Some(ref spec) = model_spec
-    {
-        let mut m = try_pair!(Model::from_spec_with_policy(spec, &agent_ctx.model_policy).await);
-        let p = try_pair!(provider::from_model_async(&mut m, agent_ctx.timeouts).await);
-        (m, Arc::from(p))
-    } else {
-        (
-            Model::clone(&agent_ctx.model),
-            Arc::clone(&agent_ctx.provider),
-        )
-    };
+    let effective_model_spec = model_spec
+        .as_deref()
+        .or_else(|| resumed.as_ref().map(|s| s.model_spec.as_str()));
+    let (model, provider): (Model, Arc<dyn provider::Provider>) =
+        if let Some(spec) = effective_model_spec {
+            if spec == agent_ctx.model.spec() {
+                (
+                    Model::clone(&agent_ctx.model),
+                    Arc::clone(&agent_ctx.provider),
+                )
+            } else {
+                let mut m =
+                    try_pair!(Model::from_spec_with_policy(spec, &agent_ctx.model_policy).await);
+                let p = try_pair!(provider::from_model_async(&mut m, agent_ctx.timeouts).await);
+                (m, Arc::from(p))
+            }
+        } else {
+            (
+                Model::clone(&agent_ctx.model),
+                Arc::clone(&agent_ctx.provider),
+            )
+        };
     // A standalone task shows its model via SubagentInfo on the header;
     // a dispatching caller (batch) gets the same thing as a live annotation.
     if let Some(sink) = &agent_ctx.live_sink {
@@ -1125,6 +1330,7 @@ async fn session(
 
     let mut local_map: HashMap<String, LocalTool> = HashMap::new();
     if let Some(tbl) = local_tools_tbl {
+        let senders = host_senders(&lua).ok();
         for pair in tbl.pairs::<String, Table>() {
             let (name, spec) = pair?;
             let description = try_pair!(
@@ -1143,14 +1349,53 @@ async fn session(
                 "input_schema": sanitized_schema,
             }));
             let audience = parse_audience(spec.opt::<Table>("audiences")?, ToolAudience::MODEL)?;
-            let weak = lua.weak();
-            local_map.insert(
-                name,
-                maki_agent::tools::local_tool(audience, move |input, _ctx| {
-                    let result = call_local_tool(&weak, &handler, &input);
-                    Box::pin(async move { result })
-                }),
-            );
+            if let Some((requests, release)) = &senders {
+                let key = Arc::new(lua.create_registry_value(handler)?);
+                let holder = Arc::new(LocalToolHandler {
+                    plugin: Arc::clone(&plugin),
+                    key: Some(Arc::clone(&key)),
+                    release: release.clone(),
+                });
+                let requests = requests.clone();
+                local_map.insert(
+                    name,
+                    maki_agent::tools::local_tool(audience, move |input, ctx| {
+                        let holder = Arc::clone(&holder);
+                        let key = Arc::clone(&key);
+                        let requests = requests.clone();
+                        let cancel = ctx.cancel.clone();
+                        Box::pin(async move {
+                            let _keep_alive = holder;
+                            let (reply_tx, reply_rx) = oneshot::channel();
+                            if requests
+                                .send(Request::CallLocalTool {
+                                    func: key,
+                                    input,
+                                    cancel: cancel.clone(),
+                                    reply: reply_tx,
+                                })
+                                .is_err()
+                            {
+                                return Err("Lua runtime shut down".to_owned());
+                            }
+                            match cancel.race(reply_rx).await {
+                                Ok(Ok(res)) => res,
+                                Ok(Err(_)) => Err("Lua runtime shut down".to_owned()),
+                                Err(_) => Err(CANCELLED_MSG.to_owned()),
+                            }
+                        })
+                    }),
+                );
+            } else {
+                let weak = lua.weak();
+                local_map.insert(
+                    name,
+                    maki_agent::tools::local_tool(audience, move |input, _ctx| {
+                        let result = call_local_tool(&weak, &handler, &input);
+                        Box::pin(async move { result })
+                    }),
+                );
+            }
         }
     }
 
@@ -1177,7 +1422,11 @@ async fn session(
             }
         }
     };
-    let opts = session_opts(requested_thinking, fast, agent_ctx.opts, &model);
+    let effective_thinking = requested_thinking.or_else(|| resumed.as_ref().map(|s| s.thinking));
+    let effective_fast = fast.or_else(|| resumed.as_ref().map(|s| s.fast));
+    let opts = session_opts(effective_thinking, effective_fast, agent_ctx.opts, &model);
+    let initial_messages = resumed.as_ref().map(|s| s.messages.clone()).unwrap_or_default();
+    let save_key = resume_from.clone();
 
     let (stream_guard, sub_events) = event_stream();
     let sub_event_tx = stream_guard.sender(agent_ctx.event_tx.run_id());
@@ -1352,7 +1601,7 @@ async fn session(
             .as_ref()
             .filter(|_| mcp_enabled)
             .map(McpSession::fresh),
-        history: History::new(Vec::new())
+        history: History::restored(initial_messages)
             .with_mirror(Arc::clone(cancellation.control.transcript())),
         gauge: ContextGauge::default(),
         loaded_instructions: LoadedInstructions::new(),
@@ -1369,6 +1618,8 @@ async fn session(
         name,
         dones: RunDones::new(done_rx),
         background,
+        saved_store,
+        save_key,
     };
 
     if state.background.is_some() {
@@ -1438,6 +1689,28 @@ fn list(lua: &Lua, opts: Table) -> LuaResult<Pair<Table>> {
         out.push(t)?;
     }
     Ok((Some(out), None))
+}
+
+/// Inspect the saved metadata of a finished subagent that can be resumed via
+/// `maki.agent.session(ctx, { resume_from = id, ... })`.
+///
+/// @param ctx LuaCtx Agent context.
+/// @param id string Task id of a finished subagent from this session.
+/// @return (table?, string?) `{ model_spec, audience, name, thinking }` or `(nil, err)`.
+#[lua_fn]
+fn saved(lua: &Lua, ctx: UserDataRef<LuaCtx>, id: String) -> LuaResult<Pair<Table>> {
+    let agent = try_pair!(dispatch_ctx(&ctx, "saved"));
+    let parent = agent.session_id.as_ref().map(maki_storage::id::SessionRef::id);
+    let Some(entry) = SavedSubagents::of(lua).get(parent, &id) else {
+        return Ok(err_pair(format!(
+            "{RESUME_NOT_FOUND_ERR} {id} (evicted, from another session, or from before restart; start a new task with full context)"
+        )));
+    };
+    let tbl = lua.create_table()?;
+    tbl.set("model_spec", entry.model_spec)?;
+    tbl.set("audience", entry.audience.name().unwrap_or("general_sub"))?;
+    tbl.set("name", entry.name)?;
+    Ok((Some(tbl), None))
 }
 
 lua_table! {
@@ -1512,7 +1785,7 @@ lua_table! {
     /// ```
     "maki.agent" => pub(crate) fn create_agent_table(plugin: Arc<str>, perms: PluginPermissions), DOCS [
         resolve_model, system_prompt, tools, callable_tools, call_tool,
-        session(plugin, perms), list,
+        session(plugin, perms), list, saved,
     ]
 }
 
@@ -1614,6 +1887,11 @@ struct RunState {
     name: String,
     dones: RunDones,
     background: Option<Background>,
+    saved_store: SavedSubagents,
+    /// When resumed from an earlier task id, also update that original id in
+    /// `saved_store` on close so subsequent resumes using the same id see the
+    /// latest turns.
+    save_key: Option<String>,
 }
 
 /// The run sits apart from the feed and the card because a prompt lends the
@@ -1726,6 +2004,30 @@ impl RunState {
         // first, so `into_vec` owns the messages instead of copying them.
         self.cancellation.control.transcript().store(Arc::default());
         let messages = history.into_vec();
+        if self.background.is_none() && !messages.is_empty() {
+            let parent = self
+                .params
+                .session_id
+                .as_ref()
+                .map(maki_storage::id::SessionRef::id);
+            let saved = SavedSubagent {
+                messages: messages.clone(),
+                model_spec: self.params.model.spec(),
+                thinking: self.opts.thinking,
+                fast: self.opts.fast,
+                audience: self.params.audience,
+                name: self.name.clone(),
+                bytes: 0,
+            };
+            if let Some(orig_id) = &self.save_key
+                && orig_id != &self.cancellation.ui_id
+            {
+                self.saved_store
+                    .save(parent, orig_id.clone(), saved.clone());
+            }
+            self.saved_store
+                .save(parent, self.cancellation.ui_id.clone(), saved);
+        }
         let adopted = self.upstream.adopted();
         adopted
             .as_ref()
@@ -2285,7 +2587,6 @@ mod tests {
     const TOOL_OUTPUT: &str = "auth lives in src/auth.rs";
     const SESSION_TIMEOUT: Duration = Duration::from_secs(5);
     const CLOSE_SESSION: &str = "function(sess) sess:close() end";
-    const THINKING_BUDGET: u32 = 2048;
     const CALL_ID: &str = "toolu_call";
     const CALL_TOOL: &str = "task";
     const CALL_PLUGIN: &str = "batch";
@@ -2316,39 +2617,22 @@ mod tests {
     // fetches models.dev.
     const STALE_SPEC: &str = "removed-model";
 
-    #[test_case(ThinkingConfig::Effort(Effort::Low), json!({"adaptive": {"enable_thinking": true}}), ThinkingConfig::Adaptive, ThinkingConfig::Effort(Effort::Low) ; "toggle_keeps_ancestor_effort_ceiling")]
-    #[test_case(ThinkingConfig::Adaptive, json!({"adaptive": {"enable_thinking": true}}), ThinkingConfig::Adaptive, ThinkingConfig::Effort(Effort::Max) ; "explicit_adaptive_stays_unbounded")]
-    #[test_case(ThinkingConfig::Budget(THINKING_BUDGET), json!({"adaptive": {"enable_thinking": true}}), ThinkingConfig::Budget(THINKING_BUDGET), ThinkingConfig::Budget(THINKING_BUDGET) ; "toggle_keeps_ancestor_numeric_ceiling")]
-    #[test_case(ThinkingConfig::Budget(THINKING_BUDGET), json!({"max": {"reasoning_effort": "xhigh"}}), ThinkingConfig::Effort(Effort::Max), ThinkingConfig::Budget(THINKING_BUDGET) ; "native_budget_display_keeps_ancestor_numeric_ceiling")]
-    #[test_case(ThinkingConfig::Effort(Effort::Low), json!({"max": {"reasoning_effort": "xhigh"}}), ThinkingConfig::Effort(Effort::Max), ThinkingConfig::Effort(Effort::Low) ; "snapping_up_does_not_raise_ancestor_ceiling")]
-    #[test_case(ThinkingConfig::Effort(Effort::High), json!({"low": {"reasoning_effort": "low"}}), ThinkingConfig::Effort(Effort::Low), ThinkingConfig::Effort(Effort::High) ; "snapping_down_keeps_ancestor_intent")]
-    fn native_thinking_display_preserves_nested_delegation_ceiling(
+    #[test_case(ThinkingConfig::Effort(Effort::Low), Some(ThinkingConfig::Effort(Effort::Max)), ThinkingConfig::Effort(Effort::Max) ; "explicit_thinking_is_not_capped_by_parent")]
+    #[test_case(ThinkingConfig::Effort(Effort::High), Some(ThinkingConfig::Effort(Effort::Low)), ThinkingConfig::Effort(Effort::Low) ; "explicit_lower_thinking_is_honored")]
+    #[test_case(ThinkingConfig::Effort(Effort::Low), None, ThinkingConfig::Effort(Effort::Low) ; "omitted_thinking_inherits_parent")]
+    fn session_opts_honors_explicit_thinking_without_parent_cap(
         parent: ThinkingConfig,
-        fields: JsonValue,
-        shown: ThinkingConfig,
-        expected_grandchild: ThinkingConfig,
+        requested: Option<ThinkingConfig>,
+        expected: ThinkingConfig,
     ) {
         let mut model = Model::from_spec("llama-cpp/default").unwrap();
         model.thinking_override = Some(ThinkingSupport::Yes);
-        let mut intermediate = model.clone();
-        intermediate.thinking_fields = Some(Box::new(serde_json::from_value(fields).unwrap()));
         let root = RequestOptions {
             thinking: parent,
             ..Default::default()
         };
-
-        for requested in [None, Some(ThinkingConfig::Adaptive)] {
-            let child = session_opts(requested, None, root, &intermediate);
-            assert_eq!(child.thinking, parent);
-            assert_eq!(child.thinking.shown(&intermediate), shown);
-            let grandchild = session_opts(
-                Some(ThinkingConfig::Effort(Effort::Max)),
-                None,
-                child,
-                &model,
-            );
-            assert_eq!(grandchild.thinking, expected_grandchild);
-        }
+        let child = session_opts(requested, None, root, &model);
+        assert_eq!(child.thinking, expected);
     }
 
     struct PendingProvider(UnboundedSender<()>);

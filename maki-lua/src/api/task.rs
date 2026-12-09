@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use maki_agent::SessionMailbox;
+use maki_agent::{Activity, SessionMailbox};
 use maki_lua_macro::{lua_fn, lua_table};
 use maki_providers::RequestOptions;
 use maki_storage::id::MakiId;
@@ -16,7 +16,7 @@ use crate::api::util::command::{TaskRequest, UiAction, ui_json_roundtrip};
 use crate::api::util::convert::TableExt;
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
-use crate::background::BackgroundTasks;
+use crate::background::{BackgroundTasks, Kind};
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::{CANCEL_ABANDON_AFTER, is_user_action};
 
@@ -46,26 +46,56 @@ async fn roundtrip(
 /// [maki.agent.session](#maki-agent-session) has its session id and a
 /// `plugin` field.
 ///
-/// @return (table|nil, string|nil) Array of `{id, session, name, focused, status?, plugin?,
-///   tool?, parent?, part?, wrapper?, started_at?, ended_at?, cost?}`, or nil and an error.
-///   `status` is `"working"`, `"idle"` (a plugin task between prompts), `"done"`,
-///   `"error"` or `"cancelled"`. `session` is the chat session that `stop()` asks for.
-///   `tool` is the tool whose call the task runs, like `"task"` or `"bash"`, and is
-///   absent on a session a plugin opened on its own. `parent` is the id of the call
-///   the task runs under, like a `batch`, which is listed only once it moved. `part`
-///   is true for a piece listed with `ctx:set_parts()`: stopping it stops its whole
-///   call, while a subagent the call started stops alone. `wrapper` is true for a
-///   call that `/tasks` replaces with the tasks under it, so it gets no row and does
-///   not count as running. `started_at` and `ended_at` are Unix seconds: when the
-///   task started or moved, and when it finished. Tasks saved before they were
-///   recorded lack them. `cost` is what a subagent billed so far, in dollars. The
-///   main chat has none of the three.
+/// From a tool handler, `list(ctx)` returns the calling agent's currently
+/// running background tasks directly from the in-process registry (works
+/// without an interactive UI). Each entry is `{id, name, status, started_at,
+/// tool?, parent?, cost?, subagent}` where `subagent` is true when it has a
+/// live subagent session reachable by `messages()` and `send()`.
+///
+/// @param ctx LuaCtx? Optional tool handler context for the headless-safe
+///   running-tasks list.
+/// @return (table|nil, string|nil) Array of task tables, or nil and an error.
 /// @example
 /// for _, t in ipairs(maki.task.list() or {}) do
 ///   print(t.name, t.status or "main")
 /// end
 #[lua_fn]
-async fn list(lua: Lua, #[ctx] tx: Option<UnboundedSender<UiAction>>) -> LuaResult<Pair<Value>> {
+async fn list(
+    lua: Lua,
+    #[ctx] tx: Option<UnboundedSender<UiAction>>,
+    ctx: Option<UserDataRef<LuaCtx>>,
+) -> LuaResult<Pair<Value>> {
+    if let Some(ctx) = ctx {
+        let asker = try_pair!(asker(&ctx, "maki.task.list"));
+        drop(ctx);
+        let items = BackgroundTasks::of(&lua).list_for_model(asker);
+        let out = lua.create_table_with_capacity(items.len(), 0)?;
+        for (i, (info, activity)) in items.into_iter().enumerate() {
+            let entry = lua.create_table()?;
+            entry.set("id", info.id)?;
+            entry.set("name", info.name)?;
+            entry.set("started_at", info.started_at)?;
+            entry.set("cost", info.cost)?;
+            let status = match activity {
+                Some(Activity::Idle) => "idle",
+                _ => "working",
+            };
+            entry.set("status", status)?;
+            entry.set("subagent", activity.is_some())?;
+            match info.kind {
+                Kind::Call { tool } => {
+                    entry.set("tool", &*tool)?;
+                }
+                Kind::Nested { parent } => {
+                    entry.set("parent", parent)?;
+                }
+                Kind::Agent => {}
+            }
+            out.raw_set(i + 1, entry)?;
+        }
+        out.set_metatable(Some(lua.array_metatable()))?;
+        return Ok((Some(Value::Table(out)), None));
+    }
     roundtrip(lua, tx, TaskRequest::List).await
 }
 

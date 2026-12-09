@@ -4,20 +4,43 @@
 -- Structured-output story: the subagent gets a session-local structured_output
 -- tool whose handler validates the result and keeps it in `capture`. Invalid
 -- input is an inline tool error the model can fix in the same run. This plugin
--- owns structured output and subagent concurrency. Rust exposes primitives only
--- (`maki.agent.session`, `maki.json.schema_validator`, `maki.async.semaphore`).
+-- owns structured output, ask_parent coordination, and subagent concurrency.
+-- Rust exposes primitives only (`maki.agent.session`,
+-- `maki.json.schema_validator`, `maki.async.semaphore`, `maki.async.oneshot`).
+
+local Asks = require("asks")
 
 local STRUCTURED_OUTPUT_NAME = "structured_output"
 local STRUCTURED_OUTPUT_DESCRIPTION = "Report your final result. Call it exactly once when your task is complete."
 local STRUCTURED_OUTPUT_ACK = "Output recorded."
 local STRUCTURED_OUTPUT_PROMPT_SUFFIX = "\n\nWhen finished, call the structured_output tool with your final result."
+local ASK_PARENT_NAME = "ask_parent"
+local ASK_PARENT_DESCRIPTION =
+  "Ask your parent agent a blocking question when you hit a genuine ambiguity or decision you cannot resolve from the codebase or task instructions. Use sparingly; prefer making reasonable progress autonomously."
+local ASK_PARENT_FOREGROUND_REPLY =
+  "Parent is currently waiting synchronously on this task and cannot reply mid-run. Finish your response with your question so the parent can resume you with the answer."
+local ASK_PARENT_TIMEOUT_REPLY =
+  "No answer from parent before timeout; proceed using your best judgment and explicitly note your assumption in your final report."
+local ASK_PARENT_NO_SESSION_REPLY =
+  "Parent notification channel is unavailable in this environment. Proceed using your best judgment or finish with your question in your final response."
+local NON_INTERACTIVE_PROMPT = [[
+
+# Execution environment
+You are running as a subagent worker outside any user-facing terminal or prompt.
+- There is no interactive user at your terminal. Never run interactive commands, TUI apps, editors, pagers, or prompts waiting on stdin (always pass non-interactive flags such as `--yes`/`-y`/`--no-pager`/`--batch`, or pipe stdin).
+- Communicate results directly to your parent agent in your final response (and use `ask_parent` only when genuinely blocked on an ambiguous decision you cannot resolve from the codebase).]]
+
 local MAX_NUDGES = 2
 local MAX_SCHEMA_ERRORS = 3
+local DEFAULT_THINKING = "medium"
+local DEFAULT_ASK_TIMEOUT_MS = 5 * 60 * 1000
 local SCHEMA_COMPILE_ERROR = "invalid output_schema"
 local SCHEMA_ROOT_ERROR = "output_schema must have type object"
 local STRUCTURED_MISSING_ERROR = "subagent finished without calling structured_output"
 local STRUCTURED_INVALID_ERROR = "subagent result does not match output_schema"
 local SUMMARY_MISSING_ERROR = "subagent finished without providing a summary"
+local RESUME_OVERRIDE_ERROR = "cannot override %s when resuming an existing task"
+local RESUME_RUNNING_ERROR = "task %s is still running; use task_message to communicate with it"
 local NUDGE_MISSING =
   "You did not call the structured_output tool. Call it now with your final result matching its input schema."
 local NUDGE_SUMMARY =
@@ -41,15 +64,20 @@ local opts = maki.api.register_options({
   },
   allow_background = {
     default = true,
-    desc = "Expose a `background` input that pushes subagent results to the chat when they finish.",
+    desc = "Expose a `background` input and background control tools (`task_inspect`, `task_message`, `ask_parent`).",
   },
   allow_model = {
-    default = false,
-    desc = "Expose a `model` input that overrides the subagent model. Only enable if you trust callers to pick an exact model themselves.",
+    default = true,
+    desc = "Expose a `model` input that overrides the subagent model.",
   },
   default_tier = {
     type = "string",
     desc = "Model tier (`strong`, `medium` or `weak`) of a subagent whose task names none, capped at the session model's tier. Unset, it runs on the session model.",
+  },
+  ask_timeout_ms = {
+    default = DEFAULT_ASK_TIMEOUT_MS,
+    min = 1000,
+    desc = "Milliseconds `ask_parent` waits for a parent reply before instructing the subagent to proceed on its best judgment.",
   },
 })
 
@@ -70,11 +98,11 @@ local schema = {
     },
     prompt = {
       type = "string",
-      description = "Detailed task prompt for the agent",
+      description = "Detailed task prompt for the agent (or follow-up message when `resume` is set)",
     },
-    subagent_type = {
+    resume = {
       type = "string",
-      description = 'Subagent type: "research" (read-only, default) or "general" (can modify files)',
+      description = "Task id of a finished subagent from this session to continue with its prior conversation history intact. Inherits the original model and thinking.",
     },
     model_tier = {
       type = "string",
@@ -83,7 +111,7 @@ local schema = {
         .. ', capped at current tier):\n- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.\n- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.\n- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits.',
     },
     thinking = {
-      description = "Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Omit to inherit parent; capped at parent.",
+      description = 'Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Defaults to "medium" (uncapped by parent; clamped only to target model).',
     },
     output_schema = {
       type = "object",
@@ -92,12 +120,10 @@ local schema = {
   },
 }
 
--- Only advertise `model` when the plugin opts in: it costs tokens in every
--- task schema, and an off-by-default flag keeps the common path lean.
 if opts.allow_model then
   schema.properties.model = {
     type = "string",
-    description = 'Exact model spec, e.g. "ollama/glm-5.2". You tell maki the model; maki will not guess. Overrides model_tier.',
+    description = 'Exact model spec, e.g. "openrouter/openai/gpt-5.4". Overrides model_tier.',
   }
 end
 
@@ -135,12 +161,110 @@ local function bounded_errors(errors)
   return table.concat(out, "\n")
 end
 
-function Runner.prepare(input, ctx)
-  local subagent_type = input.subagent_type or "research"
-  if subagent_type ~= "research" and subagent_type ~= "general" then
-    return nil, "unknown subagent type: " .. subagent_type
+local function is_running(ctx, id)
+  if not maki.task or type(maki.task.list) ~= "function" then
+    return false
   end
+  local tasks = maki.task.list(ctx)
+  if type(tasks) ~= "table" then
+    return false
+  end
+  for _, t in ipairs(tasks) do
+    if t.id == id then
+      return true
+    end
+  end
+  return false
+end
 
+local function one_line(s)
+  return (s or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function make_ask_parent_tool(ctx, task_name, state)
+  local parent_session = ctx:session_id()
+  return {
+    description = ASK_PARENT_DESCRIPTION,
+    input_schema = {
+      type = "object",
+      required = { "question" },
+      additionalProperties = false,
+      properties = {
+        question = {
+          type = "string",
+          description = "The clear, self-contained question for your parent agent (include concrete options or context if helpful).",
+        },
+      },
+    },
+    handler = function(input)
+      local question = type(input) == "table" and input.question or nil
+      if type(question) ~= "string" or question:match("^%s*$") then
+        return nil, "question must be a non-empty string"
+      end
+      if not ctx:backgrounded() then
+        return ASK_PARENT_FOREGROUND_REPLY
+      end
+      if not parent_session then
+        return ASK_PARENT_NO_SESSION_REPLY
+      end
+
+      local child_id = state.id or ctx:tool_use_id()
+      local parent_call_id = ctx:tool_use_id()
+      if parent_call_id == child_id then
+        parent_call_id = nil
+      end
+
+      local ch = maki.async.oneshot()
+      local ok, reg_err = Asks.register(parent_session, child_id, {
+        id = child_id,
+        name = task_name,
+        parent = parent_call_id,
+        question = question,
+        asked_at = os.time(),
+        ch = ch,
+      })
+      if not ok then
+        return nil, reg_err
+      end
+
+      local notice = string.format(
+        'Subagent %s (%s) is paused waiting for your answer:\n\n%s\n\nReply with task_message(id="%s", message="...") or stop it with task_stop(id="%s").',
+        child_id,
+        task_name,
+        question,
+        child_id,
+        child_id
+      )
+      local snippet = one_line(question)
+      if #snippet > 100 then
+        snippet = snippet:sub(1, 100) .. "..."
+      end
+      local notified, notify_err = maki.session.notify(notice, {
+        session = parent_session,
+        wake = true,
+        display = string.format("Subagent %s asks: %s", task_name, snippet),
+      })
+      if not notified then
+        Asks.clear(parent_session, child_id, false)
+        return nil, "could not notify parent: " .. tostring(notify_err)
+      end
+
+      local answer, wait_err = ch:wait(opts.ask_timeout_ms)
+      if answer ~= nil then
+        Asks.clear(parent_session, child_id, false)
+        return answer
+      end
+      if wait_err == "timeout" then
+        Asks.clear(parent_session, child_id, true)
+        return ASK_PARENT_TIMEOUT_REPLY
+      end
+      Asks.clear(parent_session, child_id, false)
+      return nil, wait_err or "cancelled"
+    end,
+  }
+end
+
+function Runner.prepare(input, ctx)
   -- Compile early: a bad schema costs zero tokens. Models often leave out
   -- the root type, and tool inputs are always objects, so fill it in
   -- instead of bouncing the call.
@@ -158,16 +282,45 @@ function Runner.prepare(input, ctx)
     end
   end
 
-  local model, model_err = maki.agent.resolve_model(ctx, {
-    tier = input.model_tier or opts.default_tier,
-    spec = opts.allow_model and input.model or nil,
-  })
-  if model_err then
-    return nil, model_err
+  local resume_id = input.resume
+  local saved_meta
+  if resume_id then
+    if is_running(ctx, resume_id) then
+      return nil, string.format(RESUME_RUNNING_ERROR, resume_id)
+    end
+    if input.model then
+      return nil, string.format(RESUME_OVERRIDE_ERROR, "model")
+    end
+    if input.model_tier then
+      return nil, string.format(RESUME_OVERRIDE_ERROR, "model_tier")
+    end
+    if input.thinking ~= nil then
+      return nil, string.format(RESUME_OVERRIDE_ERROR, "thinking")
+    end
+    if maki.agent.saved then
+      local meta, saved_err = maki.agent.saved(ctx, resume_id)
+      if not meta then
+        return nil, saved_err
+      end
+      saved_meta = meta
+    end
   end
 
-  local audience = subagent_type == "research" and "research_sub" or "general_sub"
-  local prompt_id = subagent_type == "research" and "research" or "general"
+  local model, model_err
+  if saved_meta then
+    model = { spec = saved_meta.model_spec }
+  else
+    model, model_err = maki.agent.resolve_model(ctx, {
+      tier = input.model_tier or opts.default_tier,
+      spec = opts.allow_model and input.model or nil,
+    })
+    if model_err then
+      return nil, model_err
+    end
+  end
+
+  local audience = "general_sub"
+  local prompt_id = "general"
   local tool_defs, tools_err = maki.agent.tools(ctx, {
     audience = audience,
     spec = model.spec,
@@ -185,25 +338,37 @@ function Runner.prepare(input, ctx)
   if system_err then
     return nil, system_err
   end
+  system = system .. NON_INTERACTIVE_PROMPT
 
   local capture = validator and {} or nil
-  local local_tools
+  local local_tools = {}
+  local has_local_tools = false
   if validator then
-    local_tools = {
-      [STRUCTURED_OUTPUT_NAME] = {
-        description = STRUCTURED_OUTPUT_DESCRIPTION,
-        input_schema = output_schema,
-        handler = function(value)
-          local errs = validator:validate(value)
-          if errs then
-            capture.last_errors = bounded_errors(errs)
-            return nil, INVALID_INPUT_PREFIX .. capture.last_errors
-          end
-          capture.value = value
-          return STRUCTURED_OUTPUT_ACK
-        end,
-      },
+    has_local_tools = true
+    local_tools[STRUCTURED_OUTPUT_NAME] = {
+      description = STRUCTURED_OUTPUT_DESCRIPTION,
+      input_schema = output_schema,
+      handler = function(value)
+        local errs = validator:validate(value)
+        if errs then
+          capture.last_errors = bounded_errors(errs)
+          return nil, INVALID_INPUT_PREFIX .. capture.last_errors
+        end
+        capture.value = value
+        return STRUCTURED_OUTPUT_ACK
+      end,
     }
+  end
+
+  local ask_state = { id = nil }
+  if opts.allow_background and maki.async and maki.async.oneshot then
+    has_local_tools = true
+    local_tools[ASK_PARENT_NAME] = make_ask_parent_tool(ctx, input.description, ask_state)
+  end
+
+  local thinking = input.thinking
+  if not resume_id and thinking == nil then
+    thinking = DEFAULT_THINKING
   end
 
   return {
@@ -211,14 +376,17 @@ function Runner.prepare(input, ctx)
       model_spec = model.spec,
       system = system,
       tools = tool_defs,
-      local_tools = local_tools,
+      local_tools = has_local_tools and local_tools or nil,
       audience = audience,
       mcp = true,
       name = input.description,
-      thinking = input.thinking,
+      thinking = thinking,
+      resume_from = resume_id,
     },
     message = input.prompt .. (validator and STRUCTURED_OUTPUT_PROMPT_SUFFIX or ""),
     capture = capture,
+    ask_state = ask_state,
+    model_spec = model.spec,
     -- The user may have made the assignment long ago and logged out of its
     -- provider since. Naming it turns a bare 401 into something they can fix.
     error_context = model.assigned_tier and string.format(ASSIGNED_MODEL_CONTEXT, model.spec, model.assigned_tier)
@@ -228,6 +396,9 @@ end
 
 -- Nudges go on the same card, so its counts carry over from the first prompt.
 function Runner.run(sess, prepared, card)
+  if prepared.ask_state and sess.id then
+    prepared.ask_state.id = sess:id()
+  end
   local prompt_opts = Runner.live and { view = card, lines = Runner.live_lines } or nil
   local capture = prepared.capture
   local result, err = sess:prompt(prepared.message, prompt_opts)

@@ -414,6 +414,14 @@ pub enum Request {
         deadline: Option<Instant>,
         answer: crate::api::provider::HookAnswer,
     },
+    /// One call into a subagent's Lua `local_tools` handler, run on the Lua
+    /// thread's `LocalSet` so handlers may `await` (e.g. `ask_parent`).
+    CallLocalTool {
+        func: Arc<mlua::RegistryKey>,
+        input: Value,
+        cancel: CancelToken,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
     CallTool {
         plugin: Arc<str>,
         tool: Arc<str>,
@@ -2500,6 +2508,7 @@ async fn run_host_hook(lua: &Lua, hook: HostHook) {
                 .await;
             with_jobs(lua, |store| store.kill_session(lua, end.session));
             BackgroundTasks::of(lua).end_session(end.session);
+            crate::api::agent::SavedSubagents::of(lua).clear_session(end.session);
             clear_session_hints(lua, end.session);
             if let Some((_, reply)) = end.wait {
                 let _ = reply.send(());
@@ -5395,6 +5404,25 @@ pub fn spawn(
                                 .await
                                 .unwrap_or_else(|why| Err(why.to_owned()));
                                 answer(&lua, returned);
+                            });
+                        }
+                        Request::CallLocalTool {
+                            func,
+                            input,
+                            cancel,
+                            reply,
+                        } => {
+                            let lua = rt.lua.clone();
+                            spawn_local(async move {
+                                let returned = run_abandonable(
+                                    &lua,
+                                    cancel,
+                                    None,
+                                    crate::api::agent::run_local_tool(&lua, &func, &input),
+                                )
+                                .await
+                                .unwrap_or_else(|why| Err(why.to_owned()));
+                                let _ = reply.send(returned);
                             });
                         }
                         Request::CallTool {

@@ -4,15 +4,17 @@
 
 local ToolView = require("maki.tool_view")
 local output_limits = require("maki.output_limits")
+local Asks = require("asks")
 require("jobs")
 require("picker")
 require("stop")
 
 local Runner = require("runner")
--- Steering is for parents that chose background delegation, the rest should
--- not pay for the tool's definition.
+-- Steering and inspection are for parents that chose background delegation;
+-- the rest should not pay for those tools' definitions.
 if Runner.allow_background then
   require("message")
+  require("inspect")
 end
 
 local DEFAULT_OUTPUT_LINES = 3
@@ -22,17 +24,15 @@ local WAIT_FRAME = { { { "waiting for a free subagent slot", "dim" } } }
 local MOVED_RECEIPT = "Subagent %s"
 local FOREGROUND_NOTE = "[Could not start in the background (%s). Ran in the foreground.]"
 
-local description = [[Launch an autonomous subagent to perform tasks independently. Best combined with batch.
-
-Subagent types (set via `subagent_type`):
-- `research` (default): Read-only tools. For codebase exploration or gathering context.
-- `general`: Full tool access. For delegating implementation work.
+local description = [[Launch an autonomous general-purpose subagent with full tool and skill access to perform tasks independently. Best combined with batch.
 
 Notes:
 1. Launch multiple tasks concurrently when possible.
-2. The agent's result is not visible to the user. Summarize it in your response.
-3. Each invocation starts fresh - inline any needed context into the prompt.
-4. Tell it to return concise summaries with file:line refs, not full file contents.
+2. Specify `model` and `thinking` (default "medium", uncapped by parent) as needed for the task.
+3. Pass `resume` with a finished task's id to continue that subagent with its full prior conversation intact.
+4. For background tasks, use `task_inspect` to check progress, `task_message` to steer or answer an `ask_parent` question, and `task_stop` to cancel.
+5. The agent's result is not visible to the user. Summarize it in your response.
+6. Tell it to return concise summaries with file:line refs, not full file contents.
 ]]
 
 local examples = {
@@ -70,13 +70,16 @@ local function handler(input, ctx)
   if sess_err then
     return { llm_output = prepared.error_context .. sess_err, is_error = true }
   end
+  if prepared.ask_state and sess.id then
+    prepared.ask_state.id = sess:id()
+  end
   local function receipt()
     return string.format(MOVED_RECEIPT, prepared.options.name)
   end
 
-  -- pcall so a raised error cannot leak the permit or the session: left to
-  -- the garbage collector it keeps the subagent's event relay alive on an
-  -- idle VM.
+  -- pcall so a raised error cannot leak the permit, pending ask, or session:
+  -- left to the garbage collector it keeps the subagent's event relay alive
+  -- on an idle VM.
   local foreground_note, permit
   local run_in_background = Runner.allow_background and input.background == true
   local ok, out = pcall(function()
@@ -109,6 +112,9 @@ local function handler(input, ctx)
     return Runner.run(sess, prepared, card)
   end)
 
+  if prepared.ask_state and prepared.ask_state.id then
+    Asks.clear(ctx:session_id(), prepared.ask_state.id, false)
+  end
   sess:close(ok and out or { llm_output = tostring(out), is_error = true })
   if permit then
     permit:release()

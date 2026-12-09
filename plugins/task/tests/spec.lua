@@ -399,4 +399,77 @@ case("a_task_without_live_paints_nothing", function()
   eq(prompts[1], false, "no options, so the host draws no card")
 end)
 
+--- Asks registry -------------------------------------------------------------
+
+local Asks = require("asks")
+
+case("asks_register_answer_and_clear", function()
+  local sid = "sess_asks_1"
+  local ch = maki.async.oneshot()
+  local ok, err = Asks.register(sid, "t1", {
+    id = "t1",
+    name = "worker",
+    question = "which format?",
+    asked_at = 100,
+    ch = ch,
+  })
+  eq(ok, true)
+  eq(err, nil)
+  eq(Asks.has(sid, "t1"), true)
+
+  -- Reject duplicate concurrent ask from the same task.
+  local ok2, err2 = Asks.register(sid, "t1", { id = "t1", name = "worker", question = "again?", asked_at = 101, ch = ch })
+  eq(ok2, false)
+  assert(err2 ~= nil)
+
+  local status, matched = Asks.answer(sid, "t1", "JSON")
+  eq(status, "answered")
+  eq(matched.id, "t1")
+  eq(Asks.has(sid, "t1"), false)
+
+  local val, wait_err = ch:wait(1000)
+  eq(wait_err, nil)
+  eq(val, "JSON")
+end)
+
+case("asks_batch_parent_ambiguity_and_single_match", function()
+  local sid = "sess_asks_2"
+  local ch1 = maki.async.oneshot()
+  local ch2 = maki.async.oneshot()
+  Asks.register(sid, "c1", { id = "c1", name = "one", parent = "batch_1", question = "q1", asked_at = 1, ch = ch1 })
+  Asks.register(sid, "c2", { id = "c2", name = "two", parent = "batch_1", question = "q2", asked_at = 2, ch = ch2 })
+
+  local status, matches = Asks.answer(sid, "batch_1", "yes")
+  eq(status, "ambiguous")
+  eq(#matches, 2)
+
+  local s1 = Asks.answer(sid, "c1", "for one")
+  eq(s1, "answered")
+  eq(ch1:wait(1000), "for one")
+
+  -- With only one child still waiting under batch_1, batch_1 resolves it unambiguously.
+  local s2, m2 = Asks.answer(sid, "batch_1", "for two")
+  eq(s2, "answered")
+  eq(m2.id, "c2")
+  eq(ch2:wait(1000), "for two")
+end)
+
+case("asks_timeout_flag_consumed_once", function()
+  local sid = "sess_asks_3"
+  local ch = maki.async.oneshot()
+  Asks.register(sid, "t9", { id = "t9", name = "slow", question = "q?", asked_at = 1, ch = ch })
+  Asks.clear(sid, "t9", true)
+  eq(Asks.has(sid, "t9"), false)
+  eq(Asks.consume_timed_out(sid, "t9"), true)
+  eq(Asks.consume_timed_out(sid, "t9"), false)
+end)
+
+case("oneshot_times_out_when_unanswered", function()
+  local ch = maki.async.oneshot()
+  local val, err = ch:wait(15)
+  eq(val, nil)
+  eq(err, "timeout")
+  eq(ch:send("late"), false)
+end)
+
 th.report()

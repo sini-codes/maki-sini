@@ -32,6 +32,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 const TASK_PLUGIN_SRC: &str = include_str!("../../plugins/task/init.lua");
 const TASK_RUNNER_SRC: &str = include_str!("../../plugins/task/runner.lua");
+const TASK_ASKS_SRC: &str = include_str!("../../plugins/task/asks.lua");
+const TASK_MESSAGE_SRC: &str = include_str!("../../plugins/task/message.lua");
+const TASK_INSPECT_SRC: &str = include_str!("../../plugins/task/inspect.lua");
 
 // Mirrors of the plugin's error contracts and policy numbers.
 const STRUCTURED_OUTPUT_TOOL: &str = "structured_output";
@@ -42,7 +45,6 @@ const SCHEMA_ROOT_ERROR: &str = "output_schema must have type object";
 const STRUCTURED_MISSING_ERROR: &str = "subagent finished without calling structured_output";
 const STRUCTURED_INVALID_ERROR: &str = "subagent result does not match output_schema";
 const SUMMARY_MISSING_ERROR: &str = "subagent finished without providing a summary";
-const UNKNOWN_SUBAGENT_ERR: &str = "unknown subagent type: bogus";
 const SUB_AGENT_ERROR_PREFIX: &str = "sub-agent error: ";
 
 const TASK_TOOL: &str = "task";
@@ -380,15 +382,30 @@ fn try_load_task_host_with_opts(
     let source = format!(
         r#"{prelude}
 local builtin_require = require
-local runner
+local cache = {{}}
+local function load_mod(name, fn)
+  if cache[name] == nil then
+    cache[name] = fn()
+  end
+  return cache[name]
+end
 local function require(name)
-  if name == "runner" then
-    if runner == nil then
-      runner = (function()
+  if name == "asks" then
+    return load_mod("asks", function()
+{TASK_ASKS_SRC}
+    end)
+  elseif name == "runner" then
+    return load_mod("runner", function()
 {TASK_RUNNER_SRC}
-      end)()
-    end
-    return runner
+    end)
+  elseif name == "message" then
+    return load_mod("message", function()
+{TASK_MESSAGE_SRC}
+    end)
+  elseif name == "inspect" then
+    return load_mod("inspect", function()
+{TASK_INSPECT_SRC}
+    end)
   end
   return builtin_require(name)
 end
@@ -456,10 +473,10 @@ const FULL_MODEL_SPEC: &str = "aperture/ollama/glm-5.2";
 /// Advertised to the model, so the wording lives in the docs, not here: what
 /// matters is that the property exists and that whatever the model writes
 /// reaches the session verbatim, capping being the session's job.
-#[test_case::test_case(Some(json!("high")) ; "effort")]
-#[test_case::test_case(Some(json!(4096)) ; "token_budget")]
-#[test_case::test_case(None ; "inherit_parent_when_omitted")]
-fn thinking_forwards_to_session(thinking: Option<Value>) {
+#[test_case::test_case(Some(json!("high")), json!("high") ; "effort")]
+#[test_case::test_case(Some(json!(4096)), json!(4096) ; "token_budget")]
+#[test_case::test_case(None, json!("medium") ; "defaults_to_medium_when_omitted")]
+fn thinking_forwards_to_session(thinking: Option<Value>, expected: Value) {
     let (reg, _host) = load_task_host();
     let entry = reg.get(TASK_TOOL).expect("task tool missing");
     assert!(entry.tool.schema()["properties"]["thinking"].is_object());
@@ -470,7 +487,7 @@ fn thinking_forwards_to_session(thinking: Option<Value>) {
 
     exec_tool(&reg, TASK_TOOL, input).expect("task failed");
     let snap = probe(&reg);
-    assert_eq!(snap.get("thinking"), thinking.as_ref());
+    assert_eq!(snap.get("thinking"), Some(&expected));
 }
 
 #[test]
@@ -530,7 +547,9 @@ fn unknown_default_tier_fails_the_plugin_load() {
 
 #[test]
 fn model_spec_ignored_when_allow_model_off() {
-    let (reg, _host) = load_task_host();
+    let mut opts = serde_json::Map::new();
+    opts.insert("allow_model".into(), json!(false));
+    let (reg, _host) = load_task_host_with_opts(opts);
     let mut input = task_input(SCENARIO_PLAIN, None);
     input["model"] = json!(FULL_MODEL_SPEC);
     let out = exec_tool(&reg, TASK_TOOL, input).expect("task with model spec failed");
@@ -570,7 +589,6 @@ fn multi_error_schema() -> Value {
     })
 }
 
-#[test_case::test_case(json!({"subagent_type": "bogus"}), UNKNOWN_SUBAGENT_ERR ; "unknown_subagent_type")]
 #[test_case::test_case(json!({"output_schema": {"type": "object", "properties": {"x": {"type": 42}}}}), SCHEMA_COMPILE_ERROR ; "invalid_output_schema")]
 #[test_case::test_case(json!({"output_schema": {"type": "array"}}), SCHEMA_ROOT_ERROR ; "non_object_output_schema")]
 fn bad_input_errors_before_any_session(extra: Value, expected_prefix: &str) {
@@ -718,8 +736,10 @@ fn interrupted_prompt_reports_the_partial_transcript() {
 }
 
 #[test]
-fn plain_path_returns_text_without_local_tools() {
-    let (reg, _host) = load_task_host();
+fn plain_path_returns_text_without_structured_local_tools_when_background_off() {
+    let mut opts = serde_json::Map::new();
+    opts.insert("allow_background".into(), json!(false));
+    let (reg, _host) = load_task_host_with_opts(opts);
     let out = exec_tool(&reg, TASK_TOOL, task_input(SCENARIO_PLAIN, None)).unwrap();
     assert_eq!(out, PLAIN_TEXT);
 
@@ -966,7 +986,7 @@ maki.api.register_tool({
   name = "peek",
   description = "look at one thing",
   schema = { type = "object", properties = { target = { type = "string" } } },
-  audiences = { "research_sub" },
+  audiences = { "general_sub" },
   header = function(input)
     local buf = maki.ui.buf()
     buf:line({ { "@PEEK_PREFIX@", "@DRAWN_SPAN_STYLE@" }, { input.target, "@DRAWN_STYLE@" } })
@@ -991,15 +1011,30 @@ fn live_task_source() -> String {
     format!(
         r#"
 local builtin_require = require
-local runner
+local cache = {{}}
+local function load_mod(name, fn)
+  if cache[name] == nil then
+    cache[name] = fn()
+  end
+  return cache[name]
+end
 local function require(name)
-  if name == "runner" then
-    if runner == nil then
-      runner = (function()
+  if name == "asks" then
+    return load_mod("asks", function()
+{TASK_ASKS_SRC}
+    end)
+  elseif name == "runner" then
+    return load_mod("runner", function()
 {TASK_RUNNER_SRC}
-      end)()
-    end
-    return runner
+    end)
+  elseif name == "message" then
+    return load_mod("message", function()
+{TASK_MESSAGE_SRC}
+    end)
+  elseif name == "inspect" then
+    return load_mod("inspect", function()
+{TASK_INSPECT_SRC}
+    end)
   end
   return builtin_require(name)
 end

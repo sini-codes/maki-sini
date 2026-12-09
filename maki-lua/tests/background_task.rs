@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::sync_channel;
 use std::thread;
 
@@ -14,10 +14,15 @@ use common::{
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{AgentEvent, CancelToken, SessionMailbox, ToolDoneEvent};
 use maki_lua::{MoveOutcome, Permission, PluginHost, PluginPermissions, UiAction};
-use maki_storage::id::MakiId;
+use maki_providers::provider::{BoxFuture, Provider};
+use maki_providers::{
+    AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
+    StopReason, StreamResponse, TokenUsage,
+};
+use maki_storage::id::{MakiId, SessionRef};
 use serde_json::{Value, json};
 use test_case::test_case;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 const PLUGIN: &str = "background_task_test";
 const MOVER_PLUGIN: &str = "self_mover_test";
@@ -34,6 +39,7 @@ const MOVER_RECEIPT: &str = "mover moved";
 const MOVER_FINAL: &str = "true: nil";
 const DEFAULT_SLOTS: u64 = 8;
 const MESSAGE_TOOL: &str = "task_message";
+const INSPECT_TOOL: &str = "task_inspect";
 const STOP_TOOL: &str = "task_stop";
 const MESSAGE_CALL_ID: &str = "toolu_message";
 const MESSAGE: &str = "the user added an IOC, check it too";
@@ -43,6 +49,9 @@ const NOT_RUNNING: &str = "no running background subagent with id";
 const INTERRUPT_OPEN: &str = "<parent-interrupt>";
 const INIT: &str = include_str!("../../plugins/task/init.lua");
 const RUNNER: &str = include_str!("../../plugins/task/runner.lua");
+const ASKS: &str = include_str!("../../plugins/task/asks.lua");
+const MESSAGE_MOD: &str = include_str!("../../plugins/task/message.lua");
+const INSPECT_MOD: &str = include_str!("../../plugins/task/inspect.lua");
 const BATCH: &str = include_str!("../../plugins/batch/init.lua");
 const BATCH_PLUGIN: &str = "batch";
 const BATCH_TOOL: &str = "batch";
@@ -161,15 +170,30 @@ fn task_source() -> String {
     format!(
         r#"
 local builtin_require = require
-local runner
+local cache = {{}}
+local function load_mod(name, fn)
+  if cache[name] == nil then
+    cache[name] = fn()
+  end
+  return cache[name]
+end
 local function require(name)
-  if name == "runner" then
-    if runner == nil then
-      runner = (function()
+  if name == "asks" then
+    return load_mod("asks", function()
+{ASKS}
+    end)
+  elseif name == "runner" then
+    return load_mod("runner", function()
 {RUNNER}
-      end)()
-    end
-    return runner
+    end)
+  elseif name == "message" then
+    return load_mod("message", function()
+{MESSAGE_MOD}
+    end)
+  elseif name == "inspect" then
+    return load_mod("inspect", function()
+{INSPECT_MOD}
+    end)
   end
   return builtin_require(name)
 end
@@ -615,4 +639,467 @@ fn the_tasks_of_a_moved_batch_are_reached_by_the_batchs_id_or_their_own() {
         last.contains(&format!("{NAMED_SECTION}{first})")),
         "the last subagent's section names its id: {last}"
     );
+}
+
+fn inspect(host: &Host, chat: MakiId, input: Value) -> (String, bool) {
+    let (_run, run_token) = CancelToken::new();
+    let (ctx, _events) = call_ctx(&host.reg, chat, &run_token, "toolu_inspect");
+    done_text(&exec(&host.reg, INSPECT_TOOL, input, &ctx))
+}
+
+/// Scripted multi-turn provider that records every received request's messages
+/// and system prompt, and pops responses from a queue.
+struct ScriptedProvider {
+    turns: Mutex<Vec<Vec<ContentBlock>>>,
+    seen_messages: Mutex<Vec<Vec<Message>>>,
+    seen_systems: Mutex<Vec<String>>,
+}
+
+impl ScriptedProvider {
+    fn new(turns: Vec<Vec<ContentBlock>>) -> Arc<Self> {
+        Arc::new(Self {
+            turns: Mutex::new(turns),
+            seen_messages: Mutex::new(Vec::new()),
+            seen_systems: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn text(s: &str) -> Vec<ContentBlock> {
+        vec![ContentBlock::Text { text: s.to_owned() }]
+    }
+
+    fn tool_call(id: &str, name: &str, input: Value) -> Vec<ContentBlock> {
+        vec![ContentBlock::tool_use(id, name, input)]
+    }
+}
+
+impl Provider for ScriptedProvider {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        messages: &'a [Message],
+        system: &'a str,
+        _: &'a Value,
+        _: &'a UnboundedSender<ProviderEvent>,
+        _: RequestOptions,
+        _: Option<&'a SessionRef>,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        self.seen_messages.lock().unwrap().push(messages.to_vec());
+        self.seen_systems.lock().unwrap().push(system.to_owned());
+        let content = self.turns.lock().unwrap().remove(0);
+        let stop = if content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
+        {
+            StopReason::ToolUse
+        } else {
+            StopReason::EndTurn
+        };
+        Box::pin(async move {
+            Ok(StreamResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content,
+                    ..Default::default()
+                },
+                usage: TokenUsage::default(),
+                stop_reason: Some(stop),
+                input_transformations: Vec::new(),
+            })
+        })
+    }
+
+    fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+#[test]
+fn task_inspect_lists_running_tasks_and_peeks_transcript() {
+    let mut host = Host::task(Arc::new(ToolRegistry::new()));
+    let chat = Chat::live();
+    let parked = Parked::new(RESULT);
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx, _events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    ctx.provider = Arc::clone(&parked.provider);
+
+    let (empty, failed) = inspect(&host, chat.id, json!({}));
+    assert!(!failed && empty.contains("No running background tasks"), "{empty}");
+
+    assert!(exec(&host.reg, TASK_TOOL, task_input(), &ctx).backgrounded);
+    parked.wait_started();
+
+    let (list_out, list_err) = inspect(&host, chat.id, json!({}));
+    assert!(!list_err, "{list_out}");
+    assert!(list_out.contains(CALL_ID), "{list_out}");
+    assert!(list_out.contains(NAME), "{list_out}");
+
+    let (peek_out, peek_err) = inspect(&host, chat.id, json!({ "id": CALL_ID, "last": 4 }));
+    assert!(!peek_err, "{peek_out}");
+    assert!(peek_out.contains(PROMPT), "{peek_out}");
+
+    parked.release.send(()).unwrap();
+    assert_eq!(done_text(&host.task_done()), (RESULT.to_owned(), false));
+}
+
+#[test]
+fn task_resume_continues_finished_subagent_history_and_rejects_overrides() {
+    let host = Host::task(Arc::new(ToolRegistry::new()));
+    let chat = Chat::live();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::text("first turn answer"),
+        ScriptedProvider::text("resumed turn answer"),
+    ]);
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx1, _ev1) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    ctx1.provider = Arc::clone(&provider) as Arc<dyn Provider>;
+
+    let first = exec(
+        &host.reg,
+        TASK_TOOL,
+        json!({ "description": NAME, "prompt": "step 1" }),
+        &ctx1,
+    );
+    assert_eq!(done_text(&first), ("first turn answer".to_owned(), false));
+
+    // Verify non-interactive execution environment notice was injected in system prompt.
+    {
+        let systems = provider.seen_systems.lock().unwrap();
+        assert!(
+            systems[0].contains("outside any user-facing terminal or prompt"),
+            "expected non-interactive prompt notice, got:\n{}",
+            systems[0]
+        );
+    }
+
+    // Rejects overriding model or thinking on resume.
+    let (mut ctx_bad, _ev_bad) = call_ctx(&host.reg, chat.id, &run_token, "toolu_bad_resume");
+    ctx_bad.provider = Arc::clone(&provider) as Arc<dyn Provider>;
+    let bad = exec(
+        &host.reg,
+        TASK_TOOL,
+        json!({ "description": "continue", "prompt": "step 2", "resume": CALL_ID, "thinking": "high" }),
+        &ctx_bad,
+    );
+    let (bad_text, bad_err) = done_text(&bad);
+    assert!(bad_err && bad_text.contains("cannot override thinking"), "{bad_text}");
+
+    // Resuming replays the prior conversation history into the second turn.
+    let (mut ctx2, _ev2) = call_ctx(&host.reg, chat.id, &run_token, SECOND_CALL_ID);
+    ctx2.provider = Arc::clone(&provider) as Arc<dyn Provider>;
+    let second = exec(
+        &host.reg,
+        TASK_TOOL,
+        json!({ "description": "continue", "prompt": "step 2", "resume": CALL_ID }),
+        &ctx2,
+    );
+    assert_eq!(done_text(&second), ("resumed turn answer".to_owned(), false));
+
+    let requests = provider.seen_messages.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1].len() >= 3,
+        "resumed turn must carry prior user + assistant + new user messages, got {}",
+        requests[1].len()
+    );
+    assert_eq!(requests[1][0].first_text_content(), Some("step 1"));
+    assert_eq!(requests[1][1].first_text_content(), Some("first turn answer"));
+    assert_eq!(requests[1][2].first_text_content(), Some("step 2"));
+}
+
+#[test]
+fn ask_parent_in_foreground_returns_immediately_without_blocking() {
+    let host = Host::task(Arc::new(ToolRegistry::new()));
+    let chat = Chat::live();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::tool_call("toolu_ask_fg", "ask_parent", json!({ "question": "A or B?" })),
+        ScriptedProvider::text("finished with question"),
+    ]);
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx, _ev) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    ctx.provider = Arc::clone(&provider) as Arc<dyn Provider>;
+
+    let result = exec(
+        &host.reg,
+        TASK_TOOL,
+        json!({ "description": NAME, "prompt": PROMPT }),
+        &ctx,
+    );
+    assert_eq!(done_text(&result), ("finished with question".to_owned(), false));
+
+    let requests = provider.seen_messages.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let tool_reply = requests[1]
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(|b| match b {
+            ContentBlock::ToolResult { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .expect("ask_parent tool result missing");
+    assert!(
+        tool_reply.contains("waiting synchronously") && tool_reply.contains("resume"),
+        "{tool_reply}"
+    );
+}
+
+#[test]
+fn ask_parent_wakes_parent_shows_in_inspect_and_resumes_on_task_message() {
+    let mut host = Host::task(Arc::new(ToolRegistry::new()));
+    let chat = Chat::live();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::tool_call(
+            "toolu_ask_bg",
+            "ask_parent",
+            json!({ "question": "Use postgres or sqlite?" }),
+        ),
+        ScriptedProvider::text("configured postgres"),
+    ]);
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx, _ev) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    ctx.provider = Arc::clone(&provider) as Arc<dyn Provider>;
+
+    assert!(exec(&host.reg, TASK_TOOL, task_input(), &ctx).backgrounded);
+
+    // Wait for the wake notification from ask_parent to hit the parent mailbox.
+    let notices = poll_until("ask_parent never woke the parent mailbox", || {
+        Some(chat.mailbox.claim_wake()).filter(|n| !n.is_empty())
+    });
+    let ask_notice = notices[0].first_text_content().unwrap();
+    assert!(
+        ask_notice.contains(CALL_ID)
+            && ask_notice.contains("Use postgres or sqlite?")
+            && ask_notice.contains("task_message"),
+        "{ask_notice}"
+    );
+
+    // task_inspect should report status waiting_for_parent + the pending question.
+    let (list_out, list_err) = inspect(&host, chat.id, json!({}));
+    assert!(!list_err, "{list_out}");
+    assert!(
+        list_out.contains("waiting_for_parent") && list_out.contains("Use postgres or sqlite?"),
+        "{list_out}"
+    );
+
+    // Answering via task_message resolves ask_parent and unblocks the subagent.
+    let (_run2, run_token2) = CancelToken::new();
+    let (reply_ctx, _ev2) = call_ctx(&host.reg, chat.id, &run_token2, MESSAGE_CALL_ID);
+    let (reply_out, reply_err) = done_text(&exec(
+        &host.reg,
+        MESSAGE_TOOL,
+        json!({ "id": CALL_ID, "message": "Use postgres." }),
+        &reply_ctx,
+    ));
+    assert!(!reply_err && reply_out.contains("Answered"), "{reply_out}");
+
+    assert_eq!(
+        done_text(&host.task_done()),
+        ("configured postgres".to_owned(), false)
+    );
+
+    let requests = provider.seen_messages.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let delivered = requests[1]
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(|b| match b {
+            ContentBlock::ToolResult { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .expect("ask_parent answer missing");
+    assert_eq!(delivered, "Use postgres.");
+}
+
+#[test]
+fn ask_parent_stopped_by_parent_unblocks_and_clears_pending_question() {
+    let mut host = Host::task(Arc::new(ToolRegistry::new()));
+    let chat = Chat::live();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::tool_call(
+            "toolu_ask_stop",
+            "ask_parent",
+            json!({ "question": "Should I proceed?" }),
+        ),
+        ScriptedProvider::text("unreachable"),
+    ]);
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx, _ev) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    ctx.provider = Arc::clone(&provider) as Arc<dyn Provider>;
+
+    assert!(exec(&host.reg, TASK_TOOL, task_input(), &ctx).backgrounded);
+
+    let _notices = poll_until("ask_parent never woke parent", || {
+        Some(chat.mailbox.claim_wake()).filter(|n| !n.is_empty())
+    });
+
+    // Stopping the waiting task should unblock ask_parent cleanly.
+    let mut agent = chat.seed.tool_context(CancelToken::none());
+    agent.mailbox = Some(chat.mailbox.clone());
+    let (stop_out, stop_err) = done_text(&exec(&host.reg, STOP_TOOL, json!({ "id": CALL_ID }), &agent));
+    assert!(!stop_err, "{stop_out}");
+
+    // Ensure task_done arrives and no ghost pending question remains in task_inspect.
+    let _done = host.task_done();
+    let (list_out, list_err) = inspect(&host, chat.id, json!({}));
+    assert!(!list_err && list_out.contains("No running background tasks"), "{list_out}");
+}
+
+#[test]
+fn ask_parent_timeout_proceeds_and_late_task_message_reports_timed_out_steering() {
+    let reg = Arc::new(ToolRegistry::new());
+    let plugin_host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    plugin_host
+        .load_source_with_opts(
+            PLUGIN,
+            &task_source(),
+            serde_json::Map::from_iter([
+                ("allow_background".into(), json!(true)),
+                ("ask_timeout_ms".into(), json!(1000)),
+            ]),
+        )
+        .unwrap();
+    let mut host = Host::attached(reg, plugin_host);
+    let chat = Chat::live();
+    let parked = Parked::new("done after timeout");
+
+    // First turn calls ask_parent; second turn parks so we can send a late task_message.
+    struct AskThenPark {
+        first_done: Mutex<bool>,
+        parked: Arc<dyn Provider>,
+    }
+    impl Provider for AskThenPark {
+        fn stream_message<'a>(
+            &'a self,
+            model: &'a Model,
+            messages: &'a [Message],
+            system: &'a str,
+            tools: &'a Value,
+            events: &'a UnboundedSender<ProviderEvent>,
+            opts: RequestOptions,
+            session_id: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            let mut first = self.first_done.lock().unwrap();
+            if !*first {
+                *first = true;
+                return Box::pin(async move {
+                    Ok(StreamResponse {
+                        message: Message {
+                            role: Role::Assistant,
+                            content: ScriptedProvider::tool_call(
+                                "toolu_ask_to",
+                                "ask_parent",
+                                json!({ "question": "Quick question?" }),
+                            ),
+                            ..Default::default()
+                        },
+                        usage: TokenUsage::default(),
+                        stop_reason: Some(StopReason::ToolUse),
+                        input_transformations: Vec::new(),
+                    })
+                });
+            }
+            drop(first);
+            self.parked
+                .stream_message(model, messages, system, tools, events, opts, session_id)
+        }
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    let provider = Arc::new(AskThenPark {
+        first_done: Mutex::new(false),
+        parked: Arc::clone(&parked.provider),
+    });
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx, _ev) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    ctx.provider = provider;
+
+    assert!(exec(&host.reg, TASK_TOOL, task_input(), &ctx).backgrounded);
+
+    // Wait for ask_parent to time out (~1s) and the second turn to start.
+    parked.wait_started();
+
+    // Late task_message should note that the question timed out and deliver as steering.
+    let (_run2, run_token2) = CancelToken::new();
+    let (reply_ctx, _ev2) = call_ctx(&host.reg, chat.id, &run_token2, MESSAGE_CALL_ID);
+    let (reply_out, reply_err) = done_text(&exec(
+        &host.reg,
+        MESSAGE_TOOL,
+        json!({ "id": CALL_ID, "message": "Late answer" }),
+        &reply_ctx,
+    ));
+    assert!(
+        !reply_err && reply_out.contains("Question had already timed out"),
+        "{reply_out}"
+    );
+
+    drop(parked);
+    let _ = host.task_done();
+}
+
+#[test]
+fn concurrent_ask_parent_reports_remaining_waiting_tasks() {
+    let mut host = Host::task(Arc::new(ToolRegistry::new()));
+    let chat = Chat::live();
+    let p1 = ScriptedProvider::new(vec![
+        ScriptedProvider::tool_call("toolu_a1", "ask_parent", json!({ "question": "Q1?" })),
+        ScriptedProvider::text("A1 done"),
+    ]);
+    let p2 = ScriptedProvider::new(vec![
+        ScriptedProvider::tool_call("toolu_a2", "ask_parent", json!({ "question": "Q2?" })),
+        ScriptedProvider::text("A2 done"),
+    ]);
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx1, _e1) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    ctx1.provider = p1;
+    let (mut ctx2, _e2) = call_ctx(&host.reg, chat.id, &run_token, SECOND_CALL_ID);
+    ctx2.provider = p2;
+
+    assert!(exec(&host.reg, TASK_TOOL, task_input(), &ctx1).backgrounded);
+    assert!(
+        exec(
+            &host.reg,
+            TASK_TOOL,
+            json!({ "description": SECOND_NAME, "prompt": PROMPT, "background": true }),
+            &ctx2,
+        )
+        .backgrounded
+    );
+
+    // Wait until both tasks show waiting_for_parent in task_inspect.
+    poll_until("both tasks never entered waiting_for_parent", || {
+        let (out, err) = inspect(&host, chat.id, json!({}));
+        (!err && out.contains("Q1?") && out.contains("Q2?")).then_some(())
+    });
+
+    // Answering the first should remind the parent that the second is still waiting.
+    let (_r, rt) = CancelToken::new();
+    let (mctx1, _) = call_ctx(&host.reg, chat.id, &rt, "toolu_m1");
+    let (out1, err1) = done_text(&exec(
+        &host.reg,
+        MESSAGE_TOOL,
+        json!({ "id": CALL_ID, "message": "ans1" }),
+        &mctx1,
+    ));
+    assert!(
+        !err1 && out1.contains("Answered") && out1.contains("Still waiting for reply") && out1.contains(SECOND_CALL_ID),
+        "{out1}"
+    );
+
+    let (mctx2, _) = call_ctx(&host.reg, chat.id, &rt, "toolu_m2");
+    let (out2, err2) = done_text(&exec(
+        &host.reg,
+        MESSAGE_TOOL,
+        json!({ "id": SECOND_CALL_ID, "message": "ans2" }),
+        &mctx2,
+    ));
+    assert!(
+        !err2 && out2.contains("Answered") && !out2.contains("Still waiting"),
+        "{out2}"
+    );
+
+    let dones = host.task_dones(&[CALL_ID, SECOND_CALL_ID]);
+    assert_eq!(done_text(&dones[0]), ("A1 done".to_owned(), false));
+    assert_eq!(done_text(&dones[1]), ("A2 done".to_owned(), false));
 }

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::join_all;
@@ -311,6 +311,97 @@ async fn sleep(lua: Lua, ms: i64) -> LuaResult<()> {
     Ok(())
 }
 
+/// Cancel-aware single-value channel for coordinating between coroutines
+/// (e.g. a background subagent waiting on a parent's reply).
+struct LuaOneshot {
+    tx: Mutex<Option<tokio::sync::oneshot::Sender<String>>>,
+    rx: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<String>>>>,
+}
+
+/// Deliver a string value to a waiting `:wait()` caller. Returns `true` if
+/// delivered, or `false` if already sent, timed out, or dropped.
+///
+/// @param value string Value to deliver.
+/// @return (boolean) true if delivered, false otherwise.
+#[lua_fn]
+fn send(_lua: &Lua, this: &LuaOneshot, value: String) -> LuaResult<bool> {
+    let tx = this
+        .tx
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    Ok(tx.is_some_and(|tx| tx.send(value).is_ok()))
+}
+
+/// Suspend until `:send(value)` delivers a value, `timeout_ms` elapses, or
+/// the calling task is cancelled.
+///
+/// @param timeout_ms integer? Optional timeout in milliseconds.
+/// @return (string|nil, string|nil) The delivered string, or `(nil, "timeout" | "cancelled" | "closed")`.
+#[lua_fn]
+async fn wait(
+    lua: Lua,
+    this: mlua::UserDataRef<LuaOneshot>,
+    timeout_ms: Option<i64>,
+) -> LuaResult<(Option<String>, Option<&'static str>)> {
+    if let Some(ms) = timeout_ms
+        && ms < 0
+    {
+        return Err(mlua::Error::runtime(
+            "maki.async.Oneshot:wait: timeout_ms must be >= 0",
+        ));
+    }
+    let rx_slot = Arc::clone(&this.rx);
+    drop(this);
+    let rx = rx_slot.lock().await.take();
+    let Some(rx) = rx else {
+        return Ok((None, Some("closed")));
+    };
+    let cancel = lua
+        .app_data_ref::<TaskHandle>()
+        .map(|h| lock_cell(&h).cancel.clone())
+        .unwrap_or_else(CancelToken::none);
+    let fut = async {
+        match timeout_ms {
+            Some(ms) => match tokio::time::timeout(Duration::from_millis(ms as u64), rx).await {
+                Ok(Ok(val)) => (Some(val), None),
+                Ok(Err(_)) => (None, Some("closed")),
+                Err(_) => (None, Some("timeout")),
+            },
+            None => match rx.await {
+                Ok(val) => (Some(val), None),
+                Err(_) => (None, Some("closed")),
+            },
+        }
+    };
+    match cancel.race(fut).await {
+        Ok(res) => Ok(res),
+        Err(_) => Ok((None, Some("cancelled"))),
+    }
+}
+
+lua_class! {
+    /// A single-value, cancel-aware rendezvous channel created by
+    /// `maki.async.oneshot()`.
+    "maki.async.Oneshot" => LuaOneshot, ONESHOT_DOCS [send, wait]
+}
+
+/// Create a cancel-aware single-value channel for coordinating between tasks.
+///
+/// @return (maki.async.Oneshot) A new oneshot handle with `:send(value)` and `:wait(timeout_ms?)`.
+/// @example
+/// local ch = maki.async.oneshot()
+/// maki.async.run(function() ch:send("done") end)
+/// local val, err = ch:wait(5000)
+#[lua_fn]
+fn oneshot(_lua: &Lua) -> LuaResult<LuaOneshot> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    Ok(LuaOneshot {
+        tx: Mutex::new(Some(tx)),
+        rx: Arc::new(tokio::sync::Mutex::new(Some(rx))),
+    })
+}
+
 /// Create a counting semaphore that allows at most {n} concurrent permits.
 /// Use this to limit how many tasks hit a resource at the same time.
 ///
@@ -421,7 +512,7 @@ lua_table! {
     /// })
     /// ```
     extend "maki.async" => pub(crate) fn add_async_fns(plugin: Arc<str>), DOCS [
-        run(plugin), spawn(plugin), sleep, manual r#await, manual wrap, manual join, gather, semaphore, on_cancel,
+        run(plugin), spawn(plugin), sleep, manual r#await, manual wrap, manual join, gather, semaphore, oneshot, on_cancel,
     ]
 }
 
