@@ -3,10 +3,11 @@ use std::env;
 
 use jiff::ZonedDateTime;
 
+pub const DEFAULT_SHELL: &str = if cfg!(windows) { "pwsh" } else { "bash" };
+
 /// What every prompt states about where it runs, the main one and subagents'
 /// alike, so none of them can drift out of step.
-const ENVIRONMENT: &str =
-    "Environment:\n- Working directory: {cwd}\n- Platform: {platform}\n- Date: {date}";
+const ENVIRONMENT: &str = "Environment:\n- Working directory: {cwd}\n- Platform: {platform}\n- Shell: {shell}\n- Date: {date}";
 
 /// `{environment}` goes first, so the placeholders it brings in are filled by
 /// the vars after it.
@@ -19,6 +20,7 @@ pub fn env_vars() -> Vars {
         .set("{environment}", ENVIRONMENT)
         .set("{cwd}", cwd)
         .set("{platform}", env::consts::OS)
+        .set("{shell}", DEFAULT_SHELL)
         .set("{date}", date)
 }
 

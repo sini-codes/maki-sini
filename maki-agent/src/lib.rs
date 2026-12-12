@@ -42,6 +42,8 @@ pub use session_loop::{CutShort, TurnHost, run_turns};
 pub mod command;
 pub mod diff;
 pub mod prompt;
+pub mod shell;
+pub use shell::{SHELL_HIGHLIGHT_LANG, SHELL_TOOL_NAME, shell_command};
 pub mod template;
 pub mod tools;
 pub use tools::ToolFilter;

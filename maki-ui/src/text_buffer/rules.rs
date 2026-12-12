@@ -12,13 +12,13 @@ use std::iter::repeat_with;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
-use maki_agent::SpanStyle;
+use maki_agent::{SHELL_HIGHLIGHT_LANG, SpanStyle};
 use maki_lua::{Decoration, InputRule, PatternRule, SyntaxRule};
 
 use super::marks::Placed;
 use crate::app::shell::parse_shell_prefix;
 
-const SHELL_LANG: &str = "bash";
+const SHELL_LANG: &str = SHELL_HIGHLIGHT_LANG;
 const SHELL_PREFIX_STYLE: &str = "shell_prefix";
 const SHELL_COMMAND_RANK: usize = 0;
 const SHELL_PREFIX_RANK: usize = 1;

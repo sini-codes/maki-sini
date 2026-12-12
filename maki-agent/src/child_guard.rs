@@ -60,7 +60,20 @@ impl ChildGuard {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn signal_kill(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &self.pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = child.start_kill();
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn signal_kill(&mut self) {
         if let Some(child) = &mut self.child {
             let _ = child.start_kill();

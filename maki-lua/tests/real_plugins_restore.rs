@@ -19,6 +19,7 @@ use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;
 
 const BASH_SRC: &str = include_str!("../../plugins/bash/init.lua");
+const PWSH_SRC: &str = include_str!("../../plugins/pwsh/init.lua");
 const FILE_TOOL_NOTE: &str = "[Use dedicated tools for files, not bash: the read tool instead of cat. The command still ran.]";
 const GREP_SRC: &str = include_str!("../../plugins/grep/init.lua");
 /// The bash restore cases all run `echo`, and their output `hi` does not contain it.
@@ -744,4 +745,40 @@ fn batch_child_restore_sees_the_chat_and_reason() {
             r.body
         );
     }
+}
+
+#[test_case(
+    json!({ "command": "Write-Output hi", "description": "say hi" }),
+    "say hi",
+    "Write-Output hi"
+    ; "described"
+)]
+#[test_case(
+    json!({ "command": "Set-Location src && cargo test" }),
+    "in src",
+    "cargo test"
+    ; "set_location_hint"
+)]
+#[test_case(
+    json!({ "command": r#"cd "C:\work\proj"; git status"#, "description": "check git" }),
+    r#"check git in C:\work\proj"#,
+    "git status"
+    ; "quoted_cd_semicolon_hint"
+)]
+fn pwsh_restore_titles_a_call_and_shows_its_command(
+    input: Value,
+    expected_header: &str,
+    expected_command: &str,
+) {
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source("pwsh", PWSH_SRC).unwrap();
+
+    let r = run_restore(&host, restore_item("pwsh", input, "hi", None, Vec::new()));
+    assert_eq!(r.header, expected_header);
+    assert!(
+        r.body.contains(expected_command),
+        "expected {expected_command:?} in: {}",
+        r.body
+    );
 }

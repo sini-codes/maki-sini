@@ -13,7 +13,7 @@ local READ_INPUT_SLOTS = { "tool.read.input", "tool.*.input" }
 local LIST_INPUT_SLOTS = { "tool.list.input", "tool.*.input" }
 local OPEN_READ_HOOKED_ERR = "open() cannot read while a plugin hooks the read tool, call read() instead"
 local INSPECT_HOOKED_ERR = "os and pathlib cannot look at files while a plugin hooks the list tool, call list() instead"
-local MKDIR_BASH_HINT = ", create the directory with the bash tool instead"
+local MKDIR_SHELL_HINT = ", create the directory with the %s tool instead"
 local OPEN_APPEND_UNSUPPORTED_ERR = "open() cannot append because the write tool has no append option"
 local NO_OUTPUT = "(no output)"
 local CANCELLED_ERR = "cancelled"
@@ -35,7 +35,7 @@ local EXCEPTION_LINE = "\n(%S[^\n]*)"
 local TOOLS_MODULE_HINT = "\n\nHint: tools are globals, call them directly. There is no `tools` module."
 local ASYNCIO_HINT = "\n\nHint: asyncio here has only `gather`, `run` and `sleep`."
 local MISSING_MODULE_HINT =
-  "\n\nHint: the sandbox has only part of the stdlib, and what is there can lack arguments. For more, run Python through bash."
+  "\n\nHint: the sandbox has only part of the stdlib, and what is there can lack arguments. For more, run Python through %s."
 -- Monty only knows a built-in method as part of a call (pydantic/monty#1107),
 -- so `key=d.get` fails as if the method were missing. A method the script does
 -- call is a real mistake, like `.get()` on a tool result, which is a string.
@@ -76,9 +76,18 @@ local function passed_as_value(exception, code)
   return false
 end
 
+local function shell_tool_name()
+  return maki.api.get_tool("pwsh") and "pwsh" or "bash"
+end
+
 local ERROR_HINTS = {
   { "^ModuleNotFoundError: No module named 'tools'", TOOLS_MODULE_HINT },
-  { "^ModuleNotFoundError: No module named", MISSING_MODULE_HINT },
+  {
+    "^ModuleNotFoundError: No module named",
+    function()
+      return MISSING_MODULE_HINT:format(shell_tool_name())
+    end,
+  },
   { "^NameError: name 'tools' is not defined", TOOLS_MODULE_HINT },
   { "^AttributeError: module 'asyncio' has no attribute", ASYNCIO_HINT },
   { "^ImportError: cannot import name '[^']*' from 'asyncio'", ASYNCIO_HINT },
@@ -380,7 +389,7 @@ local function file_access(tools, schemas, ctx)
     files.mkdir = function(path, parents)
       local _, err = ctx:can_write(path)
       if err then
-        return nil, err .. MKDIR_BASH_HINT
+        return nil, err .. MKDIR_SHELL_HINT:format(shell_tool_name())
       end
       return maki.fs.mkdir(path, { parents = parents })
     end
@@ -486,7 +495,8 @@ local function handler(input, ctx)
     local exception = err:match(EXCEPTION_LINE) or ""
     for _, entry in ipairs(ERROR_HINTS) do
       if exception:find(entry[1]) and (not entry.when or entry.when(exception, input.code)) then
-        hint = hint .. entry[2]
+        local text = type(entry[2]) == "function" and entry[2]() or entry[2]
+        hint = hint .. text
         break
       end
     end

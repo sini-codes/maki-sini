@@ -87,6 +87,7 @@ pub const MIN_STREAM_TIMEOUT_SECS: u64 = 10;
 pub const MIN_RETRY_BASE_MS: u64 = 1;
 pub const MIN_RETRY_MAX_MS: u64 = 1;
 
+#[cfg(not(windows))]
 pub const DEFAULT_BUILTINS: &[&str] = &[
     "bash",
     "batch",
@@ -101,6 +102,38 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "memory",
     "mistral",
     "openrouter",
+    "question",
+    "read",
+    "regolo",
+    "requesty",
+    "sessions",
+    "skill",
+    "synthetic",
+    "task",
+    "tensorx",
+    "thinking",
+    "todo_write",
+    "view_image",
+    "webfetch",
+    "websearch",
+    "write",
+];
+
+#[cfg(windows)]
+pub const DEFAULT_BUILTINS: &[&str] = &[
+    "batch",
+    "code_execution",
+    "completion",
+    "deepseek",
+    "edit",
+    "glob",
+    "grep",
+    "index",
+    "list",
+    "memory",
+    "mistral",
+    "openrouter",
+    "pwsh",
     "question",
     "read",
     "regolo",
@@ -1074,7 +1107,7 @@ tool_output_lines! {
 impl ToolOutputLines {
     pub fn field_for(tool: &str) -> &'static str {
         match tool {
-            "bash" => "bash",
+            "bash" | "pwsh" => "bash",
             "code_execution" => "code_execution",
             "task" => "task",
             "index" => "index",
@@ -1153,7 +1186,7 @@ pub struct AgentConfig {
         default = ShellPreference::Auto,
         ty = "string",
         default_doc = "auto",
-        desc = "Shell for string commands on Windows (`jobstart`, UI `!`): `auto` (Git Bash if installed, else `cmd.exe`), `cmd`, or a path to an executable"
+        desc = "Shell for string commands on Windows (`jobstart`, UI `!`): `auto` (PowerShell 7+ `pwsh.exe`) or a path to a `pwsh.exe` executable"
     )]
     pub shell: ShellPreference,
 

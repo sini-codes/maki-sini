@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 use std::os::unix::process::CommandExt;
 
 use maki_agent::{
-    AgentConfig, CancelToken, CancelTrigger, ToolDoneEvent, ToolInput, ToolOutput, ToolStartEvent,
+    AgentConfig, CancelToken, CancelTrigger, SHELL_HIGHLIGHT_LANG, SHELL_TOOL_NAME, ToolDoneEvent,
+    ToolInput, ToolOutput, ToolStartEvent, shell_command,
 };
 use maki_config::ShellPreference;
-use maki_providers::{Message, shell_command, strip_provider_keys};
+use maki_providers::{Message, strip_provider_keys};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -121,11 +122,11 @@ impl App {
             ShellEvent::Start { id, command } => {
                 self.main_chat().shell_tool_start(ToolStartEvent {
                     id,
-                    tool: "bash".into(),
+                    tool: SHELL_TOOL_NAME.into(),
                     summary: command.clone(),
                     annotation: None,
                     input: Some(ToolInput::Code {
-                        language: "bash".into(),
+                        language: SHELL_HIGHLIGHT_LANG.into(),
                         code: command,
                     }),
                     raw_input: None,
@@ -154,7 +155,7 @@ impl App {
                 self.main_chat().shell_tool_done(ToolDoneEvent {
                     call: None,
                     id: id.clone(),
-                    tool: "bash".into(),
+                    tool: SHELL_TOOL_NAME.into(),
                     output: Arc::new(ToolOutput::Plain(output.into())),
                     is_error,
                     annotation: None,
@@ -219,7 +220,7 @@ async fn run_command(
     max_output_bytes: usize,
     shell: &ShellPreference,
 ) -> Result<String, String> {
-    let mut std_cmd = shell_command(command, shell);
+    let mut std_cmd = shell_command(command, shell)?;
     strip_provider_keys(&mut std_cmd).env("GIT_TERMINAL_PROMPT", "0");
 
     #[cfg(unix)]

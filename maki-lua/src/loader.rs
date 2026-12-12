@@ -119,9 +119,15 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
         name: "websearch",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/websearch"),
     },
+    #[cfg(not(windows))]
     BundledPlugin {
         name: "bash",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/bash"),
+    },
+    #[cfg(windows)]
+    BundledPlugin {
+        name: "pwsh",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/pwsh"),
     },
     BundledPlugin {
         name: "batch",

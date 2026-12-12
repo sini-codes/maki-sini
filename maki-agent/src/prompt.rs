@@ -22,6 +22,9 @@ pub const GENERAL_PROMPT: &str = include_str!("prompts/general.md");
 pub const COMPACTION_SYSTEM: &str = include_str!("prompts/compaction.md");
 pub const COMPACTION_USER: &str = include_str!("prompts/compaction_user.md");
 pub const DEFAULT_IDENTITY: &str = include_str!("prompts/system_identity.md");
+#[cfg(windows)]
+pub const DEFAULT_TONE: &str = include_str!("prompts/system_tone_windows.md");
+#[cfg(not(windows))]
 pub const DEFAULT_TONE: &str = include_str!("prompts/system_tone.md");
 
 const DEFAULT_EFFICIENT_TOOLS: &str = include_str!("prompts/efficient_tools.md");
@@ -597,7 +600,10 @@ mod tests {
         assert!(out.contains("- Extra rule"));
     }
 
+    #[cfg(not(windows))]
     #[test_case(PromptId::System, include_str!("prompts/tests/system.md") ; "system")]
+    #[cfg(windows)]
+    #[test_case(PromptId::System, include_str!("prompts/tests/system_windows.md") ; "system")]
     #[test_case(PromptId::Research, include_str!("prompts/tests/research.md") ; "research")]
     #[test_case(PromptId::General, include_str!("prompts/tests/general.md") ; "general")]
     fn defaults_preserve_pre_catalogue_bytes(id: PromptId, expected: &str) {

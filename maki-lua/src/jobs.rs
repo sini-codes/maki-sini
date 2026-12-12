@@ -9,8 +9,9 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
+use maki_agent::shell_command;
 use maki_config::ShellPreference;
-use maki_providers::{shell_command, strip_provider_keys};
+use maki_providers::strip_provider_keys;
 use maki_storage::id::MakiId;
 use mlua::{Function, Lua, RegistryKey, Result as LuaResult};
 use shell_words::join as shell_join;
@@ -135,13 +136,13 @@ impl From<&str> for JobCommand {
 }
 
 impl JobCommand {
-    fn build(&self) -> Command {
+    fn build(&self) -> Result<Command, String> {
         match self {
             Self::Shell(cmd) => shell_command(cmd, &SHELL.load()),
             Self::Argv(argv) => {
                 let mut command = Command::new(&argv[0]);
                 command.args(&argv[1..]);
-                command
+                Ok(command)
             }
         }
     }
@@ -420,7 +421,7 @@ impl JobStore {
             ceiling,
             max_line_bytes,
         } = spec;
-        let mut command = cmd.build();
+        let mut command = cmd.build()?;
         strip_provider_keys(&mut command)
             .stdout(stdout.stdio()?)
             .stderr(stderr.stdio()?)

@@ -40,7 +40,7 @@ const SOURCE_NATIVE: &str = "native";
 const SOURCE_LOCAL: &str = "local";
 const SOURCE_MCP: &str = "mcp";
 const SOURCE_UNKNOWN: &str = "unknown";
-const BASH_TOOL: &str = "bash";
+const SHELL_TOOLS: &[&str] = &["bash", "pwsh"];
 const BASH_COMMAND_FIELD: &str = "command";
 const GIT_COMMIT: &str = "git commit";
 const GH_PR_CREATE: &str = "gh pr create";
@@ -921,7 +921,7 @@ fn changed_lines(before: &str, after: &str) -> (u64, u64) {
 /// The same heuristic Claude Code uses: look at what the shell was asked to
 /// do, not at what it printed.
 fn git_activity(name: &str, input: &Value) {
-    if name != BASH_TOOL {
+    if !SHELL_TOOLS.contains(&name) {
         return;
     }
     let Some(command) = input.get(BASH_COMMAND_FIELD).and_then(Value::as_str) else {
