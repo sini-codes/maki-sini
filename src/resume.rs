@@ -8,6 +8,7 @@ use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use maki_agent::session::{Resumed, StoredSession};
 use maki_storage::StateDir;
+use maki_storage::history_store::SessionHistoryStore;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::{SessionClaim, SessionError};
 use maki_ui::OpenSession;
@@ -42,6 +43,8 @@ pub struct Resolved {
     /// session itself when the run continues it in place, or the copy a fork or
     /// a redirecting `--session-id` already wrote under the new id.
     session: Option<StoredSession>,
+    initial_v4: maki_ui::InitialV4Meta,
+    preopened_store: Option<Box<SessionHistoryStore>>,
 }
 
 impl Resolved {
@@ -55,6 +58,8 @@ impl Resolved {
             start_type: maki_otel::emit::START_FRESH,
             claim,
             session: None,
+            initial_v4: maki_ui::InitialV4Meta::fresh(),
+            preopened_store: None,
         }
     }
 
@@ -80,6 +85,8 @@ impl Resolved {
         OpenSession {
             session,
             claim: self.claim,
+            initial_v4: self.initial_v4,
+            preopened_store: self.preopened_store,
         }
     }
 }
@@ -110,6 +117,7 @@ impl Source {
         match StoredSession::latest_id(cwd, storage) {
             Ok(Some(id)) => return Ok(Some(Self::Latest(id))),
             Ok(None) => tracing::info!(NO_PREVIOUS_SESSION),
+            Err(e @ SessionError::NewerLogFormat { .. }) => return Err(e.into()),
             Err(e) => tracing::warn!(error = %e, "{LATEST_UNREADABLE}"),
         }
         Ok(None)
@@ -136,7 +144,13 @@ impl Source {
     /// has to open or fail loudly.
     fn unreadable(&self, e: SessionError) -> Result<()> {
         match self {
-            Self::Latest(_) if !e.is_busy() => {
+            Self::Latest(_)
+                if !e.is_busy()
+                    && !matches!(
+                        e,
+                        SessionError::NewerLogFormat { .. } | SessionError::History(_)
+                    ) =>
+            {
                 tracing::warn!(error = %e, "{LATEST_UNREADABLE}");
                 Ok(())
             }
@@ -170,14 +184,22 @@ pub fn resolve(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Resolved> {
         return unwritten(id, cli.fork_session, storage);
     };
     if continues_in_place(in_place.as_ref(), &id) {
-        match StoredSession::claim_and_load(id.id(), storage) {
-            Ok((mut session, claim)) => {
+        // Claimed reads project v4 at the committed cursor in a single pass.
+        match OpenSession::load(id.id(), storage) {
+            Ok(OpenSession {
+                mut session,
+                claim,
+                initial_v4,
+                preopened_store,
+            }) => {
                 session.set_cwd(cwd.to_owned());
                 return Ok(Resolved {
                     id,
                     start_type: source.start_type(),
                     claim,
                     session: Some(session),
+                    initial_v4,
+                    preopened_store,
                 });
             }
             Err(e) => source.unreadable(e)?,
@@ -195,11 +217,18 @@ pub fn resolve(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Resolved> {
             None
         }
     };
+    let initial_v4 = if session.is_some() {
+        maki_ui::InitialV4Meta::load(id.id(), storage)
+    } else {
+        maki_ui::InitialV4Meta::fresh()
+    };
     Ok(Resolved {
         id,
         start_type: maki_otel::emit::START_FRESH,
         claim,
         session,
+        initial_v4,
+        preopened_store: None,
     })
 }
 
@@ -220,6 +249,8 @@ fn unwritten(id: SessionRef, forking: bool, storage: &StateDir) -> Result<Resolv
         start_type: maki_otel::emit::START_FRESH,
         claim,
         session: None,
+        initial_v4: maki_ui::InitialV4Meta::fresh(),
+        preopened_store: None,
     })
 }
 
@@ -287,6 +318,9 @@ mod tests {
 
     use clap::Parser;
     use maki_providers::{Message, TokenUsage};
+    use maki_storage::frame::StoredFrame;
+    use maki_storage::history_store::SessionHistoryStore;
+    use maki_storage::journal::JOURNAL_VERSION;
     use maki_storage::sessions::SESSIONS_DIR;
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
@@ -466,6 +500,39 @@ mod tests {
 
         assert_eq!(resolved.start_type, maki_otel::emit::START_FRESH);
         assert!(resolved.session.is_none());
+    }
+
+    #[test]
+    fn continue_projects_the_committed_cursor_and_frame() {
+        let (_dir, storage, cwd, id) = storage_with_stored_session();
+        let dir = storage.path().join(SESSIONS_DIR);
+        let (mut session, claim) = StoredSession::claim_and_load(id, &storage).unwrap();
+        let frame = StoredFrame::new("system".into(), "fingerprint".into(), None, vec![]);
+        session.set_frame(Some(frame.clone().into()));
+        session.push_message(Message::user(DECOY_MESSAGE.to_owned()));
+        session.save(&claim, &storage).unwrap();
+        let mut store = SessionHistoryStore::open_existing(&dir, claim).unwrap();
+        store
+            .checkout(store.commit_info().active_branch, 1)
+            .unwrap();
+        drop(store);
+        let resolved = resolve(&cli(&["-c"], id), &cwd, &storage).unwrap();
+        assert_eq!(user_texts(&resolved), vec![STORED_MESSAGE]);
+        let (resumed, _) = resolved.into_resumed();
+        assert_eq!(resumed.frame.as_deref(), Some(&frame));
+        assert_eq!(resumed.context_size, CONTEXT_SIZE);
+    }
+
+    #[test]
+    fn continue_rejects_a_newer_format() {
+        let (_dir, storage, cwd, id) = storage_with_stored_session();
+        let path = storage
+            .path()
+            .join(SESSIONS_DIR)
+            .join(format!("{id}.jsonl"));
+        let header = serde_json::json!({"t":"header","v":JOURNAL_VERSION + 1,"id":id,"cwd":cwd,"model":STORED_SPEC,"created_at":1});
+        fs::write(&path, header.to_string()).unwrap();
+        assert!(resolve(&cli(&["-c"], id), &cwd, &storage).is_err());
     }
 
     /// A fork is the transcript under a new id, so the original is still there

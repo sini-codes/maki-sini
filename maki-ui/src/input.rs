@@ -25,6 +25,11 @@ impl InputReader {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn paused_for_test() -> Self {
+        Self { stream: None }
+    }
+
     /// The next event, or `None` once terminal input ends or fails. Never
     /// ready while paused.
     pub(crate) async fn next(&mut self) -> Option<Event> {

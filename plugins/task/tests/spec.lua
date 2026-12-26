@@ -472,4 +472,116 @@ case("oneshot_times_out_when_unanswered", function()
   eq(ch:send("late"), false)
 end)
 
+--- Bounded reports & store helpers -------------------------------------------
+
+local Store = require("store")
+
+case("claim_alias_synchronously_blocks_concurrent_duplicate_and_releases_on_exit", function()
+  local sid = "sess_claim_alias_1"
+  local tok1 = {}
+  local tok2 = {}
+  eq(Store.claim_alias(sid, "main", "reviewer", tok1), true)
+  -- Same token is idempotent.
+  eq(Store.claim_alias(sid, "main", "reviewer", tok1), true)
+  -- Different concurrent token for the same (sid, owner, alias) is rejected immediately.
+  eq(Store.claim_alias(sid, "main", "reviewer", tok2), false)
+  -- alias_exists sees the reservation for tok2, but not as a conflict for tok1 itself.
+  eq(Store.alias_exists(sid, "reviewer", "main", tok2), true)
+  eq(Store.alias_exists(sid, "reviewer", "main", tok1), false)
+  -- Different owner in the same session can claim the same alias independently.
+  eq(Store.claim_alias(sid, "sub_1", "reviewer", tok2), true)
+  -- Releasing tok1 frees the reservation for main without disturbing sub_1.
+  Store.release_token(tok1)
+  eq(Store.is_alias_claimed(sid, "main", "reviewer"), false)
+  eq(Store.is_alias_claimed(sid, "sub_1", "reviewer"), true)
+  eq(Store.claim_alias(sid, "main", "reviewer", tok2), true)
+  Store.release_token(tok2)
+  eq(Store.is_alias_claimed(sid, "main", "reviewer"), false)
+  eq(Store.is_alias_claimed(sid, "sub_1", "reviewer"), false)
+end)
+
+case("bound_prose_includes_prefix_inside_max_bytes_budget", function()
+  local prefix = "[Could not start in the background (no chat). Ran in the foreground.]\n\n"
+  local footer = Store.agent_footer("toolu_fg", "fg-worker")
+  local body = string.rep("a", 900)
+  local bounded, truncated = Store.bound_prose(body, 512, {
+    sid = nil,
+    canonical_id = "toolu_fg",
+    turn = 1,
+    prefix = prefix,
+    footer = footer,
+  })
+  eq(truncated, true)
+  assert(#bounded <= 512, "bounded output with prefix must fit within 512 bytes, got " .. #bounded)
+  assert(bounded:sub(1, #prefix) == prefix, "foreground prefix must stay at the start")
+  assert(bounded:find("%[agent: fg%-worker %(toolu_fg%)%]") ~= nil, "footer must remain intact")
+  assert(bounded:find("Report truncated") ~= nil, "truncation notice must be present")
+end)
+
+case("utf8_prefix_never_splits_multibyte_codepoints", function()
+  -- 3-byte UTF-8 chars ("中") repeated 4 times = 12 bytes
+  local s = "中中中中"
+  eq(#s, 12)
+  eq(Store.utf8_prefix(s, 0), "")
+  eq(Store.utf8_prefix(s, 1), "")
+  eq(Store.utf8_prefix(s, 2), "")
+  eq(Store.utf8_prefix(s, 3), "中")
+  eq(Store.utf8_prefix(s, 4), "中")
+  eq(Store.utf8_prefix(s, 5), "中")
+  eq(Store.utf8_prefix(s, 6), "中中")
+  eq(Store.utf8_prefix(s, 12), s)
+  -- 4-byte emoji ("🚀")
+  local e = "a🚀b"
+  eq(Store.utf8_prefix(e, 1), "a")
+  eq(Store.utf8_prefix(e, 2), "a")
+  eq(Store.utf8_prefix(e, 4), "a")
+  eq(Store.utf8_prefix(e, 5), "a🚀")
+  eq(Store.utf8_prefix(e, 6), "a🚀b")
+  assert(utf8.len(Store.utf8_prefix(e, 3)) ~= nil, "truncated prefix must remain valid UTF-8")
+end)
+
+case("resolve_report_limit_clamps_and_validates", function()
+  local ceiling = Runner.max_report_bytes
+  eq(Runner.resolve_report_limit(nil), ceiling)
+  eq(Runner.resolve_report_limit(512), 512)
+  eq(Runner.resolve_report_limit(2048), 2048)
+  eq(Runner.resolve_report_limit(ceiling + 99999), ceiling)
+  local v1, e1 = Runner.resolve_report_limit(511)
+  eq(v1, nil)
+  assert(e1 ~= nil and e1:find("512"), "must reject < 512")
+  local v2, e2 = Runner.resolve_report_limit(1000.5)
+  eq(v2, nil)
+  assert(e2 ~= nil, "must reject non-integer")
+end)
+
+case("validate_alias_enforces_pattern_and_length", function()
+  eq(Store.validate_alias("auth-reviewer_1"), "auth-reviewer_1")
+  local v1, e1 = Store.validate_alias("")
+  eq(v1, nil)
+  assert(e1 ~= nil)
+  local v2, e2 = Store.validate_alias("../evil")
+  eq(v2, nil)
+  assert(e2 ~= nil)
+  local v3, e3 = Store.validate_alias(string.rep("a", 65))
+  eq(v3, nil)
+  assert(e3 ~= nil)
+  eq(Store.validate_alias(string.rep("a", 64)), string.rep("a", 64))
+end)
+
+case("bound_prose_respects_budget_and_preserves_utf8", function()
+  local footer = Store.agent_footer("toolu_x", "reviewer")
+  local body = string.rep("中", 400) -- 1200 UTF-8 bytes
+  local bounded, truncated = Store.bound_prose(body, 600, {
+    sid = nil,
+    canonical_id = "toolu_x",
+    turn = 1,
+    footer = footer,
+  })
+  eq(truncated, true)
+  assert(#bounded <= 600, "bounded output must fit within 600 bytes, got " .. #bounded)
+  assert(utf8.len(bounded) ~= nil, "bounded output must remain valid UTF-8")
+  assert(bounded:find("%[agent: reviewer %(toolu_x%)%]") ~= nil, "footer must remain intact")
+  assert(bounded:find("Report truncated") ~= nil, "truncation notice must be present")
+end)
+
 th.report()

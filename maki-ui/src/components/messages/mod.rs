@@ -72,6 +72,8 @@ pub enum ClickOutcome {
     OpenTask(String),
     /// A running row's hint: move only this call.
     MoveCall(String),
+    /// A compaction divider notice: open the read-only pre-compaction history viewer.
+    OpenHistory,
 }
 
 #[derive(Clone, Copy)]
@@ -134,6 +136,7 @@ pub struct MessagesPanel {
     /// Where the streaming segments start. `view` drops and rebuilds them
     /// every frame, so they always sit at the end of the cache.
     live_start: usize,
+    scroll_owner: ScrollOwner,
 }
 
 impl MessagesPanel {
@@ -185,7 +188,13 @@ impl MessagesPanel {
             session_id: None,
             task_id: None,
             live_start: 0,
+            scroll_owner: ScrollOwner::Messages,
         }
+    }
+
+    pub fn with_scroll_owner(mut self, owner: ScrollOwner) -> Self {
+        self.scroll_owner = owner;
+        self
     }
 
     pub fn set_restore_channel(&mut self, event_tx: Option<EventSender>) {
@@ -846,6 +855,12 @@ impl MessagesPanel {
             return None;
         }
         let seg = self.cache.get(pos.seg)?;
+        if seg.tool_id.is_none()
+            && let Some(msg) = seg.msg_index.and_then(|i| self.messages.get(i))
+            && msg.compaction_boundary
+        {
+            return Some(ClickOutcome::OpenHistory);
+        }
         let tool_id = seg.tool_id.as_deref()?;
         let msg = self.find_tool_msg(tool_id)?;
         if let Some(badge) = &msg.background {
@@ -1170,7 +1185,7 @@ impl MessagesPanel {
                 render_vertical_scrollbar(
                     frame,
                     area,
-                    ScrollOwner::Messages,
+                    self.scroll_owner.clone(),
                     total_rows,
                     layout.doc_row(self.scroll),
                 );

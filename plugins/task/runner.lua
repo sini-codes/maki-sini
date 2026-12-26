@@ -16,6 +16,10 @@ local STRUCTURED_OUTPUT_NAME = "structured_output"
 local STRUCTURED_OUTPUT_DESCRIPTION = "Report your final result. Call it exactly once when your task is complete."
 local STRUCTURED_OUTPUT_ACK = "Output recorded."
 local STRUCTURED_OUTPUT_PROMPT_SUFFIX = "\n\nWhen finished, call the structured_output tool with your final result."
+local REPORT_BUDGET_SUFFIX = "\n\n[Report limit: keep your final response under %d bytes.]"
+local MIN_REPORT_BYTES = 512
+local DEFAULT_MAX_REPORT_BYTES = 8192
+local MAX_ASK_PARENT_BYTES = 4096
 local ASK_PARENT_NAME = "ask_parent"
 local ASK_PARENT_DESCRIPTION =
   "Ask your parent agent a blocking question when you hit a genuine ambiguity or decision you cannot resolve from the codebase or task instructions. Use sparingly; prefer making reasonable progress autonomously."
@@ -68,7 +72,12 @@ local opts = maki.api.register_options({
   keep_days = {
     default = 7,
     min = -1,
-    desc = "Days to keep the saved conversation of a failed or interrupted subagent, so it can be resumed. -1 keeps it forever.",
+    desc = "Days to keep saved subagent checkpoints and spilled reports so agents can be resumed. -1 keeps them forever.",
+  },
+  max_report_bytes = {
+    default = DEFAULT_MAX_REPORT_BYTES,
+    min = MIN_REPORT_BYTES,
+    desc = "Max UTF-8 bytes a subagent's final report may put into the parent context. Oversized prose spills to a file; oversized structured output is rejected inline for condensation.",
   },
   live = { default = true, desc = "Show what the subagent is doing on the task row while it runs." },
   live_lines = {
@@ -78,7 +87,7 @@ local opts = maki.api.register_options({
   },
   allow_background = {
     default = true,
-    desc = "Expose a `background` input and background control tools (`task_inspect`, `task_message`, `ask_parent`).",
+    desc = "Expose a `background` input and background control tools (`task_message`, `ask_parent`).",
   },
   allow_model = {
     default = true,
@@ -107,20 +116,32 @@ local tier_when_omitted = opts.default_tier and string.format('the "%s" tier', o
 
 local schema = {
   type = "object",
-  required = { "description", "prompt" },
+  required = { "prompt" },
   additionalProperties = false,
   properties = {
     description = {
       type = "string",
-      description = "Short description (3-5 words). Ignored on resume.",
+      description = "Short description (3-5 words). Required for new tasks; optional on resume.",
     },
     prompt = {
       type = "string",
       description = "Detailed task prompt for the agent, or new instructions on resume.",
     },
+    agent = {
+      type = "string",
+      description = "Optional reusable name for this subagent in this chat (e.g. 'auth-reviewer'; letters, digits, '_', '-', max 64 chars). Pass it to `resume` later to continue with its full context.",
+    },
     resume = {
       type = "string",
-      description = "Finished, failed or interrupted task id from this chat. Reuses the conversation, tool results, model and thinking.",
+      description = "Persistent agent name or task id from this chat. Continues its saved conversation, tool results, model and thinking across turns and restarts.",
+    },
+    max_report_bytes = {
+      type = "integer",
+      description = string.format(
+        "Optional per-task UTF-8 byte cap on the subagent's final report (e.g. 2048 for parallel fan-outs; clamped to [%d, %d]).",
+        MIN_REPORT_BYTES,
+        opts.max_report_bytes
+      ),
     },
     thinking = {
       description = 'Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Defaults to "medium" (uncapped by parent; clamped only to target model).',
@@ -162,9 +183,32 @@ end
 Runner.allow_background = opts.allow_background
 Runner.allow_model_tier = opts.allow_model_tier
 Runner.keep_days = opts.keep_days
+Runner.max_report_bytes = opts.max_report_bytes
+Runner.min_report_bytes = MIN_REPORT_BYTES
 Runner.live = opts.live
 Runner.live_lines = opts.live_lines
 Runner.schema = schema
+Runner.PARTIAL_LABEL = PARTIAL_LABEL
+
+function Runner.resolve_report_limit(requested)
+  if requested == nil then
+    return opts.max_report_bytes
+  end
+  if type(requested) ~= "number" or math.floor(requested) ~= requested then
+    return nil, string.format("max_report_bytes must be an integer >= %d", MIN_REPORT_BYTES)
+  end
+  if requested < MIN_REPORT_BYTES then
+    return nil, string.format("max_report_bytes must be >= %d (got %d)", MIN_REPORT_BYTES, requested)
+  end
+  if requested > opts.max_report_bytes then
+    return opts.max_report_bytes
+  end
+  return requested
+end
+
+function Runner.append_budget_note(msg, max_bytes)
+  return msg .. string.format(REPORT_BUDGET_SUFFIX, max_bytes)
+end
 
 local slots = maki.async.semaphore(opts.max_concurrent)
 
@@ -229,6 +273,9 @@ local function make_ask_parent_tool(ctx, task_name, state)
       if type(question) ~= "string" or question:match("^%s*$") then
         return nil, "question must be a non-empty string"
       end
+      if #question > MAX_ASK_PARENT_BYTES then
+        return nil, string.format("question exceeds %d-byte limit; keep it concise", MAX_ASK_PARENT_BYTES)
+      end
       if not ctx:backgrounded() then
         return ASK_PARENT_FOREGROUND_REPLY
       end
@@ -292,7 +339,14 @@ local function make_ask_parent_tool(ctx, task_name, state)
   }
 end
 
-function Runner.prepare(input, ctx, previous)
+function Runner.prepare(input, ctx, previous, max_report_bytes)
+  local effective_limit, limit_err = Runner.resolve_report_limit(
+    max_report_bytes ~= nil and max_report_bytes or input.max_report_bytes
+  )
+  if limit_err then
+    return nil, limit_err
+  end
+
   -- Compile early: a bad schema costs zero tokens. Models often leave out
   -- the root type, and tool inputs are always objects, so fill it in
   -- instead of bouncing the call.
@@ -380,7 +434,20 @@ function Runner.prepare(input, ctx, previous)
           capture.last_errors = bounded_errors(errs)
           return nil, INVALID_INPUT_PREFIX .. capture.last_errors
         end
+        local encoded, encode_err = maki.json.encode(value)
+        if encode_err then
+          return nil, "failed to encode structured_output: " .. tostring(encode_err)
+        end
+        if #encoded > effective_limit then
+          capture.last_errors = string.format(
+            "Structured output is %d bytes (limit %d bytes). Condense fields and call structured_output again.",
+            #encoded,
+            effective_limit
+          )
+          return nil, capture.last_errors
+        end
         capture.value = value
+        capture.encoded = encoded
         return STRUCTURED_OUTPUT_ACK
       end,
     }
@@ -394,6 +461,7 @@ function Runner.prepare(input, ctx, previous)
 
   local thinking = saved_meta and saved_meta.thinking or input.thinking or DEFAULT_THINKING
 
+  local base_message = input.prompt .. (validator and STRUCTURED_OUTPUT_PROMPT_SUFFIX or "")
   return {
     options = {
       model_spec = model.spec,
@@ -407,7 +475,9 @@ function Runner.prepare(input, ctx, previous)
       fast = saved_meta and saved_meta.fast,
       resume_from = resume_id,
     },
-    message = input.prompt .. (validator and STRUCTURED_OUTPUT_PROMPT_SUFFIX or ""),
+    message = Runner.append_budget_note(base_message, effective_limit),
+    has_structured_output = validator ~= nil,
+    max_report_bytes = effective_limit,
     capture = capture,
     ask_state = ask_state,
     model_spec = model.spec,
@@ -449,18 +519,24 @@ function Runner.run(sess, prepared, card)
     end
     -- A result alongside the error means the run was cut short after
     -- streaming some text, and half a transcript beats a bare error.
-    local reply = result and reason .. PARTIAL_LABEL .. result.text or reason
-    return { llm_output = reply, reason = reason, is_error = true }
+    local partial_text = result and result.text or nil
+    local reply = partial_text and reason .. PARTIAL_LABEL .. partial_text or reason
+    return { llm_output = reply, reason = reason, partial_text = partial_text, is_error = true }
   end
   if capture and not capture.value then
     local msg = capture.last_errors and (STRUCTURED_INVALID_ERROR .. ":\n" .. capture.last_errors)
       or STRUCTURED_MISSING_ERROR
-    return { llm_output = msg, is_error = true }
+    return { llm_output = msg, reason = msg, is_error = true }
   end
   if not capture and result.text == "" then
-    return { llm_output = SUMMARY_MISSING_ERROR, is_error = true }
+    return { llm_output = SUMMARY_MISSING_ERROR, reason = SUMMARY_MISSING_ERROR, is_error = true }
   end
-  return { llm_output = capture and maki.json.encode(capture.value) or result.text, format = "markdown" },
+  local encoded = capture and (capture.encoded or maki.json.encode(capture.value)) or nil
+  return {
+    llm_output = encoded or result.text,
+    is_structured = capture ~= nil,
+    format = "markdown",
+  },
     Runner.live and result.stats or nil
 end
 

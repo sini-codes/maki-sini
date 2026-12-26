@@ -37,6 +37,9 @@ pub(crate) const DONE_TEXT: &str = "Done!";
 pub(crate) const ERROR_TEXT: &str = "Error";
 pub(crate) const CANCELLED_TEXT: &str = "Cancelled";
 const COMPACTING_TEXT: &str = "Compacting...";
+pub(crate) const COMPACT_DIVIDER_CLICK_HINT: &str = "click to view earlier history";
+pub(crate) const COMPACT_UNAVAILABLE_DIVIDER: &str =
+    "── Earlier transcript unavailable · summary only ──";
 pub(crate) const LOST_TEXT: &str = "Lost";
 /// One notice per streak: a wedged model can spend twenty nudges, and twenty
 /// identical bubbles bury the conversation they are about.
@@ -278,15 +281,12 @@ impl Chat {
             } => {
                 self.messages_panel.flush();
                 let source = plugin.map(|name| format!(" ({name})")).unwrap_or_default();
-                self.messages_panel.push(DisplayMessage::new(
-                    DisplayRole::Notice,
-                    format!(
-                        "Compacted in {:.1}s{source} · context {} → {} tokens",
-                        Duration::from_millis(duration_ms).as_secs_f64(),
-                        format_tokens(context_size_before),
-                        format_tokens(context_size_after),
-                    ),
-                ));
+                self.messages_panel.push(DisplayMessage::compaction_divider(format!(
+                    "── Compacted in {:.1}s{source} · {} → {} · {COMPACT_DIVIDER_CLICK_HINT} ──",
+                    Duration::from_millis(duration_ms).as_secs_f64(),
+                    format_tokens(context_size_before),
+                    format_tokens(context_size_after),
+                )));
             }
             // The App takes these before they reach a chat.
             AgentEvent::QueueItemConsumed { .. }
@@ -941,6 +941,7 @@ pub fn history_to_display(
                                 detail: None,
                                 detail_expanded: false,
                                 task_end: None,
+                                compaction_boundary: false,
                             });
                         }
                         _ => {}
@@ -1100,11 +1101,13 @@ mod tests {
     const COMPACTION_SUMMARY: &str = "summary";
     const COMPACTION_THINKING: &str = "thinking";
     const COMPACTION_ERROR: &str = "compaction failed";
-    const COMPACTED_ZERO: &str = "Compacted in 0.0s · context 0 → 0 tokens";
-    const COMPACTED_CONTEXT: &str = "Compacted in 12.4s · context 148.0k → 23.0k tokens";
+    const COMPACTED_ZERO: &str =
+        "── Compacted in 0.0s · 0 → 0 · click to view earlier history ──";
+    const COMPACTED_CONTEXT: &str =
+        "── Compacted in 12.4s · 148.0k → 23.0k · click to view earlier history ──";
     const COMPACTION_PLUGIN: &str = "compaction";
     const COMPACTED_BY_PLUGIN: &str =
-        "Compacted in 12.4s (compaction) · context 148.0k → 23.0k tokens";
+        "── Compacted in 12.4s (compaction) · 148.0k → 23.0k · click to view earlier history ──";
 
     fn image() -> ImageSource {
         ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))

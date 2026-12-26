@@ -37,6 +37,16 @@ const SECOND_CALL_ID: &str = "toolu_background_task_second";
 const NAME: &str = "find the answer";
 const PROMPT: &str = "Find the answer";
 const RESULT: &str = "background answer";
+const DEFAULT_BUDGET_SUFFIX: &str =
+    "\n\n[Report limit: keep your final response under 8192 bytes.]";
+
+fn with_agent(body: &str, id: &str) -> String {
+    format!("{body}\n\n[agent: {id}]")
+}
+
+fn with_budget(prompt: &str) -> String {
+    format!("{prompt}{DEFAULT_BUDGET_SUFFIX}")
+}
 const MOVED_RECEIPT: &str = "Subagent find the answer";
 const MOVER_RECEIPT: &str = "mover moved";
 const MOVER_FINAL: &str = "true: nil";
@@ -235,7 +245,7 @@ fn a_background_task_returns_a_receipt_and_its_reply_arrives_as_the_notice() {
 
     parked.wait_started();
     parked.release.send(()).unwrap();
-    assert_eq!(done_text(&host.task_done()), (RESULT.to_owned(), false));
+    assert_eq!(done_text(&host.task_done()), (with_agent(RESULT, CALL_ID), false));
     let notices = chat.mailbox.drain();
     assert_eq!(notices.len(), 1);
     let notice = notices[0].first_text_content().unwrap();
@@ -278,8 +288,8 @@ fn a_background_task_waiting_for_a_slot_returns_its_receipt_at_once() {
 
     parked.release.send(()).unwrap();
     parked.release.send(()).unwrap();
-    for done in host.task_dones(&[CALL_ID, SECOND_CALL_ID]) {
-        assert_eq!(done_text(&done), (RESULT.to_owned(), false));
+    for (done, id) in host.task_dones(&[CALL_ID, SECOND_CALL_ID]).iter().zip([CALL_ID, SECOND_CALL_ID]) {
+        assert_eq!(done_text(done), (with_agent(RESULT, id), false));
     }
 }
 
@@ -399,7 +409,7 @@ fn a_message_reaches_a_running_background_task_at_its_next_turn() {
     let (receipt, _) = done_text(&exec(&host.reg, TASK_TOOL, task_input(), &ctx));
     assert!(receipt.contains(CALL_ID), "{receipt}");
     parked.wait_started();
-    assert_eq!(parked.user_turns.recv().unwrap(), [PROMPT]);
+    assert_eq!(parked.user_turns.recv().unwrap(), [with_budget(PROMPT)]);
 
     assert_eq!(
         message(&host, chat.id, CALL_ID, false),
@@ -415,7 +425,7 @@ fn a_message_reaches_a_running_background_task_at_its_next_turn() {
         "{interrupt}"
     );
     parked.release.send(()).unwrap();
-    assert_eq!(done_text(&host.task_done()), (RESULT.to_owned(), false));
+    assert_eq!(done_text(&host.task_done()), (with_agent(RESULT, CALL_ID), false));
     assert_refused(&host, chat.id, CALL_ID);
 }
 
@@ -445,7 +455,10 @@ fn a_message_to_a_task_waiting_for_a_slot_rides_with_its_first_prompt() {
     parked.wait_started();
     parked.release.send(()).unwrap();
     let turns: Vec<_> = parked.user_turns.try_iter().collect();
-    assert_eq!(turns, [vec![PROMPT], vec![MESSAGE, PROMPT]]);
+    assert_eq!(
+        turns,
+        [vec![with_budget(PROMPT)], vec![MESSAGE.to_owned(), with_budget(PROMPT)]]
+    );
     host.task_dones(&[CALL_ID, SECOND_CALL_ID]);
 }
 
@@ -462,7 +475,7 @@ fn an_interrupt_cuts_a_background_tasks_turn_and_it_goes_on() {
 
     assert!(exec(&host.reg, TASK_TOOL, task_input(), &ctx).backgrounded);
     parked.wait_started();
-    assert_eq!(parked.user_turns.recv().unwrap(), [PROMPT]);
+    assert_eq!(parked.user_turns.recv().unwrap(), [with_budget(PROMPT)]);
 
     assert_eq!(
         message(&host, chat.id, CALL_ID, true),
@@ -476,7 +489,7 @@ fn an_interrupt_cuts_a_background_tasks_turn_and_it_goes_on() {
         "{interrupt}"
     );
     parked.release.send(()).unwrap();
-    assert_eq!(done_text(&host.task_done()), (RESULT.to_owned(), false));
+    assert_eq!(done_text(&host.task_done()), (with_agent(RESULT, CALL_ID), false));
 }
 
 /// A user stop does not wait for the task to end, and the message must not
@@ -551,7 +564,7 @@ fn a_task_moved_without_allow_background_has_no_message_tool_and_still_reports()
     assert!(done_text(&result).0.starts_with(MOVED_RECEIPT));
 
     parked.release.send(()).unwrap();
-    assert_eq!(done_text(&host.task_done()), (RESULT.to_owned(), false));
+    assert_eq!(done_text(&host.task_done()), (with_agent(RESULT, CALL_ID), false));
 }
 
 /// The model sent its background tasks out in one batch, and the batch moved
@@ -730,7 +743,7 @@ fn task_inspect_lists_running_tasks_and_peeks_transcript() {
     assert!(peek_out.contains(PROMPT), "{peek_out}");
 
     parked.release.send(()).unwrap();
-    assert_eq!(done_text(&host.task_done()), (RESULT.to_owned(), false));
+    assert_eq!(done_text(&host.task_done()), (with_agent(RESULT, CALL_ID), false));
 }
 
 #[test]
@@ -751,7 +764,10 @@ fn task_resume_continues_finished_subagent_history_and_rejects_overrides() {
         json!({ "description": NAME, "prompt": "step 1" }),
         &ctx1,
     );
-    assert_eq!(done_text(&first), ("first turn answer".to_owned(), false));
+    assert_eq!(
+        done_text(&first),
+        (with_agent("first turn answer", CALL_ID), false)
+    );
 
     // Verify non-interactive execution environment notice was injected in system prompt.
     {
@@ -774,7 +790,7 @@ fn task_resume_continues_finished_subagent_history_and_rejects_overrides() {
     );
     let (bad_text, bad_err) = done_text(&bad);
     assert!(
-        bad_err && bad_text.contains("cannot override thinking"),
+        bad_err && bad_text.contains("A resumed task only accepts"),
         "{bad_text}"
     );
 
@@ -784,12 +800,12 @@ fn task_resume_continues_finished_subagent_history_and_rejects_overrides() {
     let second = exec(
         &host.reg,
         TASK_TOOL,
-        json!({ "description": "continue", "prompt": "step 2", "resume": CALL_ID }),
+        json!({ "prompt": "step 2", "resume": CALL_ID }),
         &ctx2,
     );
     assert_eq!(
         done_text(&second),
-        ("resumed turn answer".to_owned(), false)
+        (with_agent("resumed turn answer", CALL_ID), false)
     );
 
     let requests = provider.seen_messages.lock().unwrap();
@@ -799,12 +815,18 @@ fn task_resume_continues_finished_subagent_history_and_rejects_overrides() {
         "resumed turn must carry prior user + assistant + new user messages, got {}",
         requests[1].len()
     );
-    assert_eq!(requests[1][0].first_text_content(), Some("step 1"));
+    assert_eq!(
+        requests[1][0].first_text_content(),
+        Some(with_budget("step 1").as_str())
+    );
     assert_eq!(
         requests[1][1].first_text_content(),
         Some("first turn answer")
     );
-    assert_eq!(requests[1][2].first_text_content(), Some("step 2"));
+    assert_eq!(
+        requests[1][2].first_text_content(),
+        Some(with_budget("step 2").as_str())
+    );
 }
 
 #[test]
@@ -831,7 +853,7 @@ fn ask_parent_in_foreground_returns_immediately_without_blocking() {
     );
     assert_eq!(
         done_text(&result),
-        ("finished with question".to_owned(), false)
+        (with_agent("finished with question", CALL_ID), false)
     );
 
     let requests = provider.seen_messages.lock().unwrap();
@@ -901,7 +923,7 @@ fn ask_parent_wakes_parent_shows_in_inspect_and_resumes_on_task_message() {
 
     assert_eq!(
         done_text(&host.task_done()),
-        ("configured postgres".to_owned(), false)
+        (with_agent("configured postgres", CALL_ID), false)
     );
 
     let requests = provider.seen_messages.lock().unwrap();
@@ -1121,8 +1143,11 @@ fn concurrent_ask_parent_reports_remaining_waiting_tasks() {
     );
 
     let dones = host.task_dones(&[CALL_ID, SECOND_CALL_ID]);
-    assert_eq!(done_text(&dones[0]), ("A1 done".to_owned(), false));
-    assert_eq!(done_text(&dones[1]), ("A2 done".to_owned(), false));
+    assert_eq!(done_text(&dones[0]), (with_agent("A1 done", CALL_ID), false));
+    assert_eq!(
+        done_text(&dones[1]),
+        (with_agent("A2 done", SECOND_CALL_ID), false)
+    );
 }
 
 /// Every envelope of the chat's stream up to the moved task's transcript,
@@ -1234,4 +1259,199 @@ fn a_headless_background_task_stops_through_its_reported_control() {
 
     assert_reported_as_a_task(&until_history(&mut events));
     assert!(control.ended().is_some());
+}
+
+#[test]
+fn background_task_oversized_prose_spills_and_bounds_notice() {
+    let mut host = Host::task(Arc::new(ToolRegistry::new()));
+    let chat = Chat::live();
+    let huge = "b".repeat(2000);
+    let provider = ScriptedProvider::new(vec![ScriptedProvider::text(&huge)]);
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx, _events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    ctx.provider = Arc::clone(&provider) as Arc<dyn Provider>;
+
+    let receipt = exec(
+        &host.reg,
+        TASK_TOOL,
+        json!({
+            "description": NAME,
+            "prompt": PROMPT,
+            "background": true,
+            "agent": "bg-bounded",
+            "max_report_bytes": 600,
+        }),
+        &ctx,
+    );
+    assert!(receipt.backgrounded);
+
+    let (done_out, failed) = done_text(&host.task_done());
+    assert!(!failed, "{done_out}");
+    assert!(
+        done_out.len() <= 600,
+        "background done output exceeded 600 bytes ({}): {done_out}",
+        done_out.len()
+    );
+    assert!(done_out.contains("[Report truncated (2000 -> "), "{done_out}");
+    assert!(
+        done_out.contains(&format!("[agent: bg-bounded ({CALL_ID})]")),
+        "{done_out}"
+    );
+
+    let notices = chat.mailbox.drain();
+    assert_eq!(notices.len(), 1);
+    let notice = notices[0].first_text_content().unwrap();
+    assert!(notice.contains("[Report truncated (2000 -> "), "{notice}");
+    assert!(!notice.contains(&huge), "full oversized prose must not enter parent mailbox");
+}
+
+#[test]
+fn ask_parent_rejects_oversized_question_over_4096_bytes() {
+    let host = Host::task(Arc::new(ToolRegistry::new()));
+    let chat = Chat::live();
+    let oversized_q = "q".repeat(5000);
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::tool_call("toolu_big_q", "ask_parent", json!({ "question": oversized_q })),
+        ScriptedProvider::text("handled oversized question error"),
+    ]);
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx, _ev) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    ctx.provider = Arc::clone(&provider) as Arc<dyn Provider>;
+
+    let result = exec(
+        &host.reg,
+        TASK_TOOL,
+        json!({ "description": NAME, "prompt": PROMPT }),
+        &ctx,
+    );
+    assert_eq!(
+        done_text(&result),
+        (with_agent("handled oversized question error", CALL_ID), false)
+    );
+
+    let requests = provider.seen_messages.lock().unwrap();
+    let tool_err = requests[1]
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(|b| match b {
+            ContentBlock::ToolResult {
+                content,
+                is_error: true,
+                ..
+            } => Some(content.as_str()),
+            _ => None,
+        })
+        .expect("expected inline error for oversized ask_parent question");
+    assert!(
+        tool_err.contains("4096-byte limit"),
+        "unexpected error: {tool_err}"
+    );
+}
+
+#[test]
+fn task_inspect_lists_running_and_resumable_agents_owner_filtered_and_peeks_saved_by_alias() {
+    let mut host = Host::task(Arc::new(ToolRegistry::new()));
+    let chat = Chat::live();
+    let (_run, run_token) = CancelToken::new();
+
+    // 1. Run a foreground named agent that completes and persists on disk.
+    let provider_done = ScriptedProvider::new(vec![ScriptedProvider::text("saved agent summary")]);
+    let (mut ctx_done, _) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    ctx_done.provider = Arc::clone(&provider_done) as Arc<dyn Provider>;
+    let done = exec(
+        &host.reg,
+        TASK_TOOL,
+        json!({
+            "description": "audit db queries",
+            "prompt": "inspect sql",
+            "agent": "db-auditor",
+        }),
+        &ctx_done,
+    );
+    assert!(!done.is_error, "{}", done.output.as_text());
+
+    // 2. Also create an agent owned by a different task_id (subagent owner) to verify owner filtering.
+    let provider_other = ScriptedProvider::new(vec![ScriptedProvider::text("other owner result")]);
+    let (mut ctx_other, _) = call_ctx(&host.reg, chat.id, &run_token, "toolu_other_owner");
+    ctx_other.task_id = Some(Arc::from("subagent_owner_99"));
+    ctx_other.provider = Arc::clone(&provider_other) as Arc<dyn Provider>;
+    let other_done = exec(
+        &host.reg,
+        TASK_TOOL,
+        json!({
+            "description": "secret subagent work",
+            "prompt": "do private work",
+            "agent": "private-agent",
+        }),
+        &ctx_other,
+    );
+    assert!(!other_done.is_error, "{}", other_done.output.as_text());
+
+    // 3. Start a running background agent alongside the saved one.
+    let parked = Parked::new("live done");
+    let (mut ctx_bg, _) = call_ctx(&host.reg, chat.id, &run_token, SECOND_CALL_ID);
+    ctx_bg.provider = Arc::clone(&parked.provider);
+    assert!(
+        exec(
+            &host.reg,
+            TASK_TOOL,
+            json!({
+                "description": SECOND_NAME,
+                "prompt": PROMPT,
+                "background": true,
+                "agent": "live-watcher",
+            }),
+            &ctx_bg,
+        )
+        .backgrounded
+    );
+    parked.wait_started();
+
+    // 4. task_inspect() with no args lists BOTH running tasks AND owner-filtered resumable agents.
+    let (list_out, list_err) = inspect(&host, chat.id, json!({}));
+    assert!(!list_err, "{list_out}");
+    assert!(
+        list_out.contains(SECOND_CALL_ID) && list_out.contains("live-watcher"),
+        "expected running agent in inspect list: {list_out}"
+    );
+    assert!(
+        list_out.contains("Resumable agents:")
+            && list_out.contains("db-auditor")
+            && list_out.contains(CALL_ID)
+            && list_out.contains("audit db queries"),
+        "expected saved resumable agent in inspect list: {list_out}"
+    );
+    assert!(
+        !list_out.contains("private-agent"),
+        "other owner's agent must be filtered out: {list_out}"
+    );
+
+    // 5. task_inspect(id = "live-watcher") resolves running alias to live transcript.
+    let (live_peek, live_err) = inspect(&host, chat.id, json!({ "id": "live-watcher" }));
+    assert!(!live_err && live_peek.contains(PROMPT), "{live_peek}");
+
+    // 6. task_inspect(id = "db-auditor") inspects finished saved agent from disk!
+    let (saved_peek, saved_err) = inspect(&host, chat.id, json!({ "id": "db-auditor", "last": 4 }));
+    assert!(!saved_err, "{saved_peek}");
+    assert!(
+        saved_peek.contains("Saved agent: db-auditor")
+            && saved_peek.contains("inspect sql")
+            && saved_peek.contains("saved agent summary"),
+        "unexpected saved peek: {saved_peek}"
+    );
+
+    // 7. Also works when allow_background is false (task_inspect unconditionally loaded).
+    let host_no_bg = Host::task_with_opts(Arc::new(ToolRegistry::new()), false, DEFAULT_SLOTS);
+    assert!(
+        host_no_bg.reg.get(INSPECT_TOOL).is_some(),
+        "task_inspect must stay registered even with allow_background = false"
+    );
+    let (no_bg_peek, no_bg_err) = inspect(&host_no_bg, chat.id, json!({ "id": "db-auditor" }));
+    assert!(
+        !no_bg_err && no_bg_peek.contains("saved agent summary"),
+        "{no_bg_peek}"
+    );
+
+    parked.release.send(()).unwrap();
+    let _ = host.task_dones(&[SECOND_CALL_ID]);
 }

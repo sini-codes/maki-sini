@@ -8,7 +8,7 @@
 //! it wakes the moment any of them has something and never blocks a worker:
 //! it runs under `block_on` on the main thread.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::{pending, ready};
 use std::mem;
 use std::sync::{Arc, Weak};
@@ -24,12 +24,15 @@ use crossterm::event::{
 };
 use futures::future::{LocalBoxFuture, select_all};
 use futures::stream::{FuturesUnordered, StreamExt};
-use maki_agent::agent::SessionExport;
+use maki_agent::agent::{
+    BranchSummaryDraft as AgentBranchSummaryDraft, BranchSummaryRequest, BranchSummaryScope,
+    History, HistoryOp, SessionExport, commit_branch_summary, generate_branch_summary,
+};
 use maki_agent::command::CustomCommand;
 use maki_agent::session::Resumed;
 use maki_agent::{
-    AgentConfig, AgentEvent, CancelToken, CompactTrigger, Envelope, HostPrompt, McpCommand,
-    McpConfigErrors, McpHandle, SessionMailbox, Transcript, UiWaker, mcp,
+    AgentConfig, AgentEvent, CancelToken, CancelTrigger, CompactTrigger, Envelope, HostPrompt,
+    McpCommand, McpConfigErrors, McpHandle, RunLedger, SessionMailbox, Transcript, UiWaker, mcp,
 };
 use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults, UiConfig};
@@ -50,9 +53,23 @@ use maki_providers::provider::{Provider, from_model};
 use maki_providers::{Message, Model, ModelTier};
 use maki_storage::StateDir;
 use maki_storage::blocking;
+use maki_storage::catalog::{
+    CatalogEntry, QueryContext, SessionCatalog, catalog_path, detect_repo_root,
+};
+use maki_storage::history_store::{
+    SessionHistoryStore, TaskLaunch, detect_wakeup_message, extract_task_ids_from_text,
+    is_journal, load_node_payload_at_offset, load_subagent_transcript_from_dir, message_details,
+    normalize_batch_entry, walk_message_tool_calls,
+};
 use maki_storage::id::{MakiId, MakiIdParseError, SessionRef};
+use maki_storage::journal::{
+    BranchId, EventId, LabelTarget, MAIN_BRANCH_ID, NodeRole, ROOT_EVENT_ID,
+};
 use maki_storage::model::{persist_model, push_recent, read_expanded_providers, read_recents};
-use maki_storage::sessions::{SESSIONS_DIR, normalize_title};
+use maki_storage::now_epoch;
+use maki_storage::search::{DeepSearchRequest, SearchBackend, SearchUpdate, StreamingDeepSearch};
+use maki_storage::sessions::{SESSIONS_DIR, SessionClaim, normalize_title};
+use maki_storage::tree_index::TreeIndex;
 use ratatui::layout::Rect;
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -60,6 +77,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::coop::unconstrained;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{debug, info, warn};
 
@@ -79,19 +97,32 @@ use crate::app::{
 use crate::appearance::{self, Background};
 use crate::backend::Tui;
 use crate::color_compat;
-use crate::components::command::ParsedCommand;
+use crate::components::history_overlay::{
+    HistoryEpochSource, HistoryEpochSummary, HistoryOverlayAction,
+};
 use crate::components::input::Submission;
 use crate::components::keybindings::key;
 use crate::components::model_picker::PickerMemory;
+use crate::components::rewind_picker::RewindEntry;
+use crate::components::session_search_modal::{
+    LiveSessionInfo, LiveSessionStatus, SessionSearchAction,
+};
+use crate::components::tree_navigator::{
+    BRANCH_NAME_KEY, BranchSummaryDraft as UiBranchSummaryDraft, COMPACTION_SUMMARY_QUESTION,
+    PreviewContent, PreviewTarget, SubagentStepItem, TreeViewData,
+};
 use crate::components::usage_modal::{ProviderQuota, UsageFetchState};
-use crate::components::{Action, ExitRequest};
+use crate::components::{Action, ExitRequest, Status};
 use crate::decor_worker;
 use crate::input::InputReader;
 use crate::present::{Caret, present};
 use crate::repaint::{Dirty, FRAME_BUDGET, IDLE_POLL};
 use crate::{AppSession, OpenSession};
 
-use crate::storage_writer::StorageWriter;
+use crate::storage_writer::{
+    StorageWriter, V4LaneSpec, checkout_and_commit_summary_in_store, checkout_branch_in_store,
+    repair_dangling_tool_calls, resolve_checkout_branch,
+};
 use crate::terminal::{
     self, BlockedKind, ProgramResumeReporter, ProgramState, ProgramStatusReporter, cursor_style,
 };
@@ -102,9 +133,6 @@ const DRAIN_BUDGET: usize = 256;
 const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const DELETE_FOCUSED_ERR: &str = "cannot delete the focused session";
 const NOT_LIVE_ERR: &str = "session not live";
-const SESSIONS_COMMAND: &str = "/sessions";
-/// Read by `plugins/sessions`.
-const SESSIONS_ON_LATEST: &str = "latest";
 const PACK_PREPARING: &str = "Checking packages...";
 const PACK_BUSY_ERR: &str = "a package command is already running";
 const UNKNOWN_MODE_ERR: &str = "unknown mode; expected \"build\"";
@@ -115,6 +143,11 @@ const CWD_GONE_FLASH: &str = "current directory no longer exists. /cd to move el
 /// A `/reload` cannot ask the terminal: its input reader owns the tty.
 const RESTART_FOR_BACKGROUND: &str =
     "ui.theme: restart Maki to detect the terminal background, using dark until then";
+const TREE_BUSY_FLASH: &str = "Wait for the current turn to finish before switching branches";
+const TREE_EMPTY_FLASH: &str = "No history tree yet";
+const TREE_TASKS_CONFIRM_PREFIX: &str = "Incompatible background tasks running — confirm jump again to stop: ";
+const TREE_SUMMARY_STALE_ERR: &str = "Branch cursor moved while reviewing summary; reopen /tree";
+const HISTORY_NO_EPOCHS_FLASH: &str = "No earlier compaction history for this session";
 
 /// Tabs carry their in-memory sessions so `/reload` reopens them without a
 /// disk round-trip; `session_has_content` tells which ones were saved.
@@ -122,6 +155,7 @@ pub(crate) struct ShutdownReport {
     pub exit: ExitRequest,
     pub tabs: Vec<OpenSession>,
     pub focused: usize,
+    pub focused_has_durable_history: bool,
     /// Sessions whose transcript never reached disk. The caller prints them
     /// after dropping the terminal guard, so the line is not lost with the
     /// alternate screen.
@@ -312,7 +346,7 @@ fn live_entry(app: &App, focused: bool) -> serde_json::Value {
         "title": session.title,
         "status": status.as_str(),
         "attention": status.attention().map(Attention::message),
-        "resumable": session_has_content(session),
+        "resumable": app.has_durable_content(),
         "updated_at": session.updated_at,
         "focused": focused,
     })
@@ -351,14 +385,17 @@ fn blocked_kind(attention: &Attention) -> BlockedKind {
 /// The terminal brings back a single session, and opening an empty tab should
 /// not make it forget the one next to it.
 fn select_program_resume<'a>(
-    mut tabs: impl Iterator<Item = &'a AppSession> + Clone,
+    mut tabs: impl Iterator<Item = (&'a AppSession, bool)> + Clone,
     focused: usize,
 ) -> Option<&'a AppSession> {
-    let has_content = |session: &&AppSession| session_has_content(session);
+    let has_content = |&(session, durable): &(&'a AppSession, bool)| {
+        durable || session_has_content(session)
+    };
     tabs.clone()
         .nth(focused)
         .filter(has_content)
         .or_else(|| tabs.find(has_content))
+        .map(|(session, _)| session)
 }
 
 fn program_state_rank(state: ProgramState) -> u8 {
@@ -536,9 +573,36 @@ struct SpawnCtx {
 }
 
 impl SpawnCtx {
-    fn spawn_runtime(&self, open: OpenSession, slot: Arc<ModelSlot>) -> SessionRuntime {
+    fn spawn_runtime(&self, mut open: OpenSession, slot: Arc<ModelSlot>) -> SessionRuntime {
+        let preopened_store = open.preopened_store.take();
         let session = &open.session;
-        let resumed = !session.messages().is_empty();
+        let initial_v4 = &open.initial_v4;
+        let sessions_dir = self.storage.path().join(SESSIONS_DIR);
+        let has_durable_history = !session.messages().is_empty() || initial_v4.has_nodes;
+        let resumed = has_durable_history;
+        let active_branch = initial_v4.active_branch;
+        let active_cursor = initial_v4.active_cursor;
+        let active_branch_name = initial_v4.branch_name.clone();
+
+        let seed_session = (!session.messages().is_empty() && !initial_v4.exists_on_disk)
+            .then(|| Arc::new(session.clone()));
+        let initial_subagent_counts = session
+            .subagent_messages()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.len()))
+            .collect();
+        let v4_lane = self.storage_writer.open_v4_lane(V4LaneSpec {
+            id: session.id,
+            claim: open.claim.clone(),
+            cwd: session.cwd.clone(),
+            model: session.model.clone(),
+            created_at: session.created_at,
+            seed_session,
+            preopened_store,
+            initial_subagent_counts,
+        });
+        let history_sink = v4_lane.sink();
+
         let cell = Arc::new(ArcSwap::from(capped_slot(
             &slot,
             session.meta.context_window,
@@ -565,10 +629,12 @@ impl SpawnCtx {
                 model_policy: Arc::clone(&self.model_policy),
                 host_prompt: Arc::clone(&self.host_prompt),
                 usage: Some(UsageSite {
-                    sessions_dir: self.storage.path().join(SESSIONS_DIR),
+                    sessions_dir,
                     cwd: Arc::new(ArcSwap::from_pointee(session.cwd.clone())),
                 }),
             },
+            Some(history_sink),
+            Some(active_branch),
         );
         let mut app = App::new(
             &slot.model,
@@ -589,10 +655,16 @@ impl SpawnCtx {
             Arc::clone(&self.custom_commands),
             self.lua_event_handle.clone(),
         );
+        app.v4_lane = Some(v4_lane);
+        app.state.active_branch = active_branch;
+        app.state.active_cursor = active_cursor;
+        app.state.active_branch_name = active_branch_name;
+        app.state.has_durable_history = has_durable_history;
         app.trust = self.trust.clone();
         handles.apply_to_app(&mut app);
         if resumed {
             app.restore_resumed_session();
+            app.seed_last_sent();
         }
         let (shell_tx, shell_rx) = unbounded_channel::<ShellEvent>();
         let last_title = app.state.session.title.clone();
@@ -714,7 +786,138 @@ pub(crate) struct EventLoop<'t> {
     stored_writes: TaskTracker,
     /// Whether the cwd was gone last frame, so the flash shows once per loss.
     cwd_lost: bool,
+    /// Async completions from `/tree`, preview loading, branch checkouts,
+    /// branch summaries, forks, and non-destructive rewind.
+    tree_tx: UnboundedSender<TreeWorkResult>,
+    tree_rx: UnboundedReceiver<TreeWorkResult>,
+    /// Cancel trigger for the currently in-flight branch summary generation.
+    summary_cancel: Option<CancelTrigger>,
+    /// Agent-side `BranchSummaryDraft` currently under review, keyed by session id.
+    pending_summary_draft: Option<(MakiId, AgentBranchSummaryDraft)>,
+    /// Active Tier 2 deep search cancellation token + generation.
+    deep_search_cancel: Option<(u64, CancellationToken)>,
+    /// Monotonic generation for async `SessionSearchModal` catalog opens.
+    session_search_open_gen: u64,
     _model_fetch_task: AbortOnDropHandle<()>,
+}
+
+enum PendingCheckoutRequest {
+    Jump {
+        target: EventId,
+        preferred_branch: BranchId,
+        restore_prompt_from: Option<EventId>,
+    },
+    Summary(Box<PendingSummaryCheckout>),
+    Rewind {
+        entry: RewindEntry,
+        target: EventId,
+    },
+}
+
+struct PendingSummaryCheckout {
+    ui_draft: UiBranchSummaryDraft,
+    from_id: EventId,
+    lca_id: EventId,
+    destination: EventId,
+    model: String,
+    summary_text: String,
+    message: Message,
+    files: Vec<String>,
+}
+
+enum TreeWorkResult {
+    TreeReady {
+        owner_session_id: MakiId,
+        target_session_id: MakiId,
+        generation: u64,
+        target_event: Option<EventId>,
+        read_only: bool,
+        full_preview: bool,
+        result: Result<(TreeViewData, BranchId, EventId, Option<String>), String>,
+    },
+    PreviewReady {
+        owner_session_id: MakiId,
+        generation: u64,
+        target: PreviewTarget,
+        result: Result<PreviewContent, String>,
+    },
+    SubagentStepsReady {
+        owner_session_id: MakiId,
+        generation: u64,
+        launch_event_id: EventId,
+        result: Result<Vec<SubagentStepItem>, String>,
+    },
+    /// Pre-flight destination branch resolution completed: now check task
+    /// compatibility / confirmation on the UI thread before committing!
+    CheckoutPrepared {
+        session_id: MakiId,
+        checkout_gen: u64,
+        force_stop_tasks: bool,
+        result: Result<(PendingCheckoutRequest, BranchId, bool), String>,
+    },
+    CheckoutDone {
+        session_id: MakiId,
+        checkout_gen: u64,
+        result: Result<MaterializedCheckout, String>,
+    },
+    SummaryReady {
+        session_id: MakiId,
+        generation: u64,
+        target: EventId,
+        branch_id: BranchId,
+        lca: Option<EventId>,
+        instructions: Option<String>,
+        restore_prompt_from: Option<EventId>,
+        result: Result<AgentBranchSummaryDraft, String>,
+    },
+    ForkReady {
+        source_session_id: MakiId,
+        restore_prompt: Option<String>,
+        result: Result<OpenSession, String>,
+    },
+    RewindIdsReady {
+        session_id: MakiId,
+        result: Result<Vec<Option<EventId>>, String>,
+    },
+    SessionCatalogReady {
+        owner_session_id: MakiId,
+        open_gen: u64,
+        select_latest_stored: bool,
+        query_ctx: QueryContext,
+        result: Result<SessionCatalog, String>,
+    },
+    DeepSearchUpdate {
+        owner_session_id: MakiId,
+        generation: u64,
+        update: SearchUpdate,
+    },
+    HistoryEpochsReady {
+        owner_session_id: MakiId,
+        target_session_id: MakiId,
+        initial_index: Option<usize>,
+        epochs: Vec<HistoryEpochSummary>,
+    },
+    HistoryEpochLoaded {
+        owner_session_id: MakiId,
+        generation: u64,
+        result: Result<AppSession, String>,
+    },
+    Flash {
+        session_id: MakiId,
+        message: String,
+    },
+}
+
+struct MaterializedCheckout {
+    session: AppSession,
+    branch_id: BranchId,
+    cursor: EventId,
+    branch_name: Option<String>,
+    has_compaction_history: bool,
+    diverged: bool,
+    edit_prompt: Option<String>,
+    stopped_tasks: HashSet<Arc<str>>,
+    summary_applied: bool,
 }
 
 /// A focus that reads a stored session.
@@ -858,6 +1061,7 @@ enum Wake {
     SessionOpened(Option<Box<OpenedSession>>),
     ModelsDiscovered,
     SlotBuilt(Landed),
+    TreeWork(Box<TreeWorkResult>),
 }
 
 /// A value from the channel, or never, once it is closed: a closed channel
@@ -1113,12 +1317,9 @@ impl<'t> EventLoop<'t> {
         if needs_login {
             app.login_picker.open(app.storage.clone());
         } else if pick_session {
-            let command = ParsedCommand {
-                name: SESSIONS_COMMAND.into(),
-                args: SESSIONS_ON_LATEST.into(),
-                bang: false,
-            };
-            app.execute_command(command, 0);
+            app.pending_actions.push(Action::OpenSessionSearch {
+                select_latest_stored: true,
+            });
         }
         if !ctx.mcp_config_errors.is_empty() {
             let msg = format!("MCP config error: {}", ctx.mcp_config_errors);
@@ -1134,6 +1335,7 @@ impl<'t> EventLoop<'t> {
             app.open_alert(alert);
         }
 
+        let (tree_tx, tree_rx) = unbounded_channel::<TreeWorkResult>();
         Ok(Self {
             terminal,
             sessions: runtimes,
@@ -1158,6 +1360,12 @@ impl<'t> EventLoop<'t> {
             waiting: SlotWaiters::default(),
             stored_writes: TaskTracker::new(),
             cwd_lost: false,
+            tree_tx,
+            tree_rx,
+            summary_cancel: None,
+            pending_summary_draft: None,
+            deep_search_cancel: None,
+            session_search_open_gen: 0,
             _model_fetch_task: bg.task,
         })
     }
@@ -1310,6 +1518,7 @@ impl<'t> EventLoop<'t> {
             preparation = pack_done(&mut self.pack) => Wake::Pack(Box::new(preparation)),
             answer = answered(&mut self.opening) => Wake::SessionOpened(answer),
             Some(landed) = self.slots.next_built() => Wake::SlotBuilt(landed),
+            Some(work) = self.tree_rx.recv() => Wake::TreeWork(Box::new(work)),
             () = self.models_fetched.notified() => Wake::ModelsDiscovered,
             wake = session_wake(&mut self.sessions) => wake,
         }
@@ -1328,6 +1537,7 @@ impl<'t> EventLoop<'t> {
             Wake::SessionOpened(answer) => self.finish_open(answer),
             Wake::ModelsDiscovered => self.rebuild_models(),
             Wake::SlotBuilt(landed) => self.land_slot(landed),
+            Wake::TreeWork(work) => self.handle_tree_work(*work),
         }
         Ok(())
     }
@@ -1749,7 +1959,10 @@ impl<'t> EventLoop<'t> {
 
     fn emit_program_resume(&mut self) {
         if let Some(reporter) = &mut self.program_resume {
-            let tabs = self.sessions.iter().map(|rt| &*rt.app.state.session);
+            let tabs = self
+                .sessions
+                .iter()
+                .map(|rt| (&*rt.app.state.session, rt.app.has_durable_content()));
             let session = select_program_resume(tabs, self.focused);
             // `/cd` moves the whole process, but `session.cwd` only of its tab.
             let cwd = std::env::current_dir().ok();
@@ -1953,12 +2166,66 @@ impl<'t> EventLoop<'t> {
                 let storage = self.ctx.storage.clone();
                 self.stored_writes.spawn_blocking(move || {
                     let reply = OpenSession::load(id, &storage)
-                        .and_then(|OpenSession { mut session, claim }| {
+                        .and_then(|OpenSession { mut session, claim, .. }| {
                             session.set_title(title);
                             claim.persist(&session)
                         })
                         .map(|()| json!(true))
                         .map_err(|e| e.to_string());
+                    let _ = reply_tx.send(reply);
+                });
+            }
+            SessionRequest::SetLabel {
+                id,
+                target,
+                key,
+                value,
+            } => {
+                if key.trim().is_empty() {
+                    let _ = reply_tx.send(Err("empty label key".into()));
+                    return;
+                }
+                if let Some(i) = self.position(id) {
+                    let rt = &mut self.sessions[i];
+                    if let LabelTarget::Branch(b) = target
+                        && b == rt.app.state.active_branch
+                        && key == BRANCH_NAME_KEY
+                    {
+                        rt.app.state.active_branch_name = value.clone();
+                    }
+                    rt.app
+                        .tree_navigator
+                        .apply_label(target.clone(), key.clone(), value.clone());
+                    if let Some(ref lane) = rt.app.v4_lane {
+                        let lane = lane.clone();
+                        self.stored_writes.spawn(async move {
+                            let res = lane
+                                .run_store(move |store| {
+                                    store
+                                        .set_label(target, key, value)
+                                        .map(|_| json!(true))
+                                        .map_err(|e| e.to_string())
+                                })
+                                .await;
+                            let _ = reply_tx.send(res);
+                        });
+                        return;
+                    }
+                    let _ = reply_tx.send(Err("session has no v4 history lane".into()));
+                    return;
+                }
+                let dir = self.ctx.storage.path().join(SESSIONS_DIR);
+                self.stored_writes.spawn_blocking(move || {
+                    let reply = SessionClaim::acquire_in(id, &dir)
+                        .map_err(|e| e.to_string())
+                        .and_then(|claim| {
+                            let mut store = SessionHistoryStore::open_existing(&dir, claim)
+                                .map_err(|e| e.to_string())?;
+                            store
+                                .set_label(target, key, value)
+                                .map(|_| json!(true))
+                                .map_err(|e| e.to_string())
+                        });
                     let _ = reply_tx.send(reply);
                 });
             }
@@ -2351,7 +2618,7 @@ impl<'t> EventLoop<'t> {
     /// request, since the read and the build may have taken a while.
     fn show_opened(
         &mut self,
-        open: OpenSession,
+        mut open: OpenSession,
         focus: PendingFocus,
         slot: Arc<ModelSlot>,
         fallback: Option<String>,
@@ -2362,11 +2629,14 @@ impl<'t> EventLoop<'t> {
             && focused.app.is_blank()
         {
             let idx = self.focused;
+            let preopened_store = open.preopened_store.take();
             let history = self.sessions[idx]
                 .app
                 .apply_loaded_session(open, &slot.model);
+            self.reattach_v4_lane(idx, preopened_store);
             self.apply_model(idx, slot);
             self.respawn_agent(idx, history, Respawn::Load);
+            self.sessions[idx].app.seed_last_sent();
         } else {
             let idx = self.push_runtime(self.ctx.spawn_runtime(open, slot));
             self.set_focused(idx);
@@ -2563,6 +2833,9 @@ impl<'t> EventLoop<'t> {
     }
 
     fn respawn_agent(&mut self, idx: usize, history: Vec<Message>, reason: Respawn) {
+        if self.sessions[idx].app.v4_lane.is_none() {
+            self.reattach_v4_lane(idx, None);
+        }
         let rt = &mut self.sessions[idx];
         rt.reset_run_notifications();
         rt.handles.respawn(
@@ -2573,6 +2846,36 @@ impl<'t> EventLoop<'t> {
             &mut rt.app,
             reason,
         );
+    }
+
+    fn reattach_v4_lane(
+        &mut self,
+        idx: usize,
+        preopened_store: Option<Box<SessionHistoryStore>>,
+    ) {
+        let rt = &mut self.sessions[idx];
+        let session = &rt.app.state.session;
+        // Never synchronously scan disk on the UI thread: `SessionState` already
+        // carries the pre-loaded `exists_on_disk` / `active_branch` / `active_cursor`
+        // metadata from `OpenSession::load_async` (or fresh defaults for new tabs).
+        let seed_session = (!session.messages().is_empty() && !rt.app.state.exists_on_disk)
+            .then(|| Arc::clone(session));
+        let initial_subagent_counts = session
+            .subagent_messages()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.len()))
+            .collect();
+        let lane = self.ctx.storage_writer.open_v4_lane(V4LaneSpec {
+            id: session.id,
+            claim: rt.app.state.claim.clone(),
+            cwd: session.cwd.clone(),
+            model: session.model.clone(),
+            created_at: session.created_at,
+            seed_session,
+            preopened_store,
+            initial_subagent_counts,
+        });
+        rt.app.v4_lane = Some(lane);
     }
 
     /// The fork runs on the model of the session it came from, whose slot is
@@ -2619,6 +2922,71 @@ impl<'t> EventLoop<'t> {
             }
             Action::RestartAgent(history) => self.respawn_agent(idx, history, Respawn::Restart),
             Action::OpenFork(open) => self.open_fork(idx, *open),
+            Action::OpenTree => self.start_open_tree(idx),
+            Action::OpenSessionSearch {
+                select_latest_stored,
+            } => self.start_open_session_search(idx, select_latest_stored),
+            Action::SessionSearch(action) => self.handle_session_search_action(idx, action),
+            Action::OpenHistoryOverlay { epoch_index } => {
+                self.start_open_history_overlay(idx, epoch_index)
+            }
+            Action::LoadHistoryEpoch {
+                generation,
+                session_id,
+                source,
+            } => self.start_load_history_epoch(idx, generation, session_id, source),
+            Action::OpenTreeForSession {
+                session_id,
+                event_id,
+                read_only,
+                full_preview,
+            } => self.start_open_tree_for_session(
+                idx,
+                session_id,
+                event_id,
+                read_only,
+                full_preview,
+            ),
+            Action::LoadTreePreview { generation, target } => {
+                self.start_load_tree_preview(idx, generation, target)
+            }
+            Action::LoadSubagentSteps {
+                generation,
+                launch_event_id,
+                parent_tool_id,
+            } => self.start_load_subagent_steps(idx, generation, launch_event_id, parent_tool_id),
+            Action::TreeCheckout {
+                target,
+                branch_id,
+                restore_prompt_from,
+                force_stop_tasks,
+            } => self.start_tree_checkout(
+                idx,
+                target,
+                branch_id,
+                restore_prompt_from,
+                force_stop_tasks,
+            ),
+            Action::RequestBranchSummary {
+                from,
+                target,
+                lca,
+                instructions,
+                restore_prompt_from,
+            } => self.start_branch_summary(idx, from, target, lca, instructions, restore_prompt_from),
+            Action::CancelBranchSummary => self.cancel_branch_summary(),
+            Action::AcceptBranchSummary {
+                draft,
+                force_stop_tasks,
+            } => self.accept_branch_summary(idx, draft, force_stop_tasks),
+            Action::TreeFork {
+                target,
+                branch_id,
+                restore_prompt_from,
+            } => self.start_tree_fork(idx, target, branch_id, restore_prompt_from),
+            Action::SetLabel { target, key, value } => self.emit_label(idx, target, key, value),
+            Action::OpenRewindPicker => self.start_open_rewind_picker(idx),
+            Action::RewindTo(entry) => self.start_non_destructive_rewind(idx, entry),
             Action::ChangeModel(spec) => self.change_model(spec, PickOrigin::Picker),
             Action::ReapplyModel => self.apply_model(idx, Arc::clone(&self.sessions[idx].base)),
             Action::RebuildModel => self.rebuild_models(),
@@ -2793,6 +3161,1646 @@ impl<'t> EventLoop<'t> {
         self.dispatch(self.focused, actions);
     }
 
+    fn start_open_tree(&mut self, idx: usize) {
+        let session_id = self.sessions[idx].id();
+        self.start_open_tree_for_session(idx, session_id, None, false, false);
+    }
+
+    fn start_open_tree_for_session(
+        &mut self,
+        idx: usize,
+        target_session_id: MakiId,
+        target_event: Option<EventId>,
+        read_only: bool,
+        full_preview: bool,
+    ) {
+        let owner_session_id = self.sessions[idx].id();
+        let effective_read_only = read_only || target_session_id != owner_session_id;
+        let lane = if target_session_id == owner_session_id {
+            self.sessions[idx].app.v4_lane.clone()
+        } else {
+            self.position(target_session_id)
+                .and_then(|pos| self.sessions[pos].app.v4_lane.clone())
+        };
+        let rt = &mut self.sessions[idx];
+        rt.app.tree_generation = rt.app.tree_generation.wrapping_add(1);
+        let generation = rt.app.tree_generation;
+        rt.app.tree_target_session = Some(target_session_id);
+        let sessions_dir = self.ctx.storage.path().join(SESSIONS_DIR);
+        let tx = self.tree_tx.clone();
+        tokio::spawn(async move {
+            if let Some(ref lane) = lane
+                && let Err(e) = lane.flush().await
+            {
+                let _ = tx.send(TreeWorkResult::TreeReady {
+                    owner_session_id,
+                    target_session_id,
+                    generation,
+                    target_event,
+                    read_only: effective_read_only,
+                    full_preview,
+                    result: Err(e),
+                });
+                return;
+            }
+            let sessions_dir_check = sessions_dir.clone();
+            let is_v4 = spawn_blocking(move || {
+                is_journal(&sessions_dir_check, target_session_id).unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+
+            let result = if is_v4 && let Some(ref lane) = lane {
+                // Focused / live v4 session: serve directly from the already-open
+                // in-memory `SessionHistoryStore` (zero journal replay!).
+                lane.run_store(move |store| {
+                    let info = store.commit_info();
+                    let index = store.open_tree_index().map_err(|e| e.to_string())?;
+                    let data = TreeViewData::from_tree_index(
+                        &index,
+                        info.active_cursor,
+                        info.active_branch,
+                        now_epoch(),
+                    );
+                    Ok((
+                        data,
+                        info.active_branch,
+                        info.active_cursor,
+                        store.active_branch_name(),
+                    ))
+                })
+                .await
+            } else if is_v4 {
+                // Non-live v4 session: O(1) warm `.idx` hit or single-pass build.
+                spawn_blocking(move || {
+                    let (index, info) =
+                        TreeIndex::open_or_build_fast(&sessions_dir, target_session_id, false)
+                            .map_err(|e| e.to_string())?;
+                    let branch_name =
+                        active_branch_name_from_index(&index, info.active_branch);
+                    let data = TreeViewData::from_tree_index(
+                        &index,
+                        info.active_cursor,
+                        info.active_branch,
+                        now_epoch(),
+                    );
+                    Ok((data, info.active_branch, info.active_cursor, branch_name))
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r)
+            } else {
+                // Unmigrated legacy v3 session fallback.
+                spawn_blocking(move || {
+                    let store = SessionHistoryStore::read_only_inspect(
+                        &sessions_dir,
+                        target_session_id,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let info = store.commit_info();
+                    let index = store.open_tree_index().map_err(|e| e.to_string())?;
+                    let data = TreeViewData::from_tree_index(
+                        &index,
+                        info.active_cursor,
+                        info.active_branch,
+                        now_epoch(),
+                    );
+                    Ok((
+                        data,
+                        info.active_branch,
+                        info.active_cursor,
+                        store.active_branch_name(),
+                    ))
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r)
+            };
+            let _ = tx.send(TreeWorkResult::TreeReady {
+                owner_session_id,
+                target_session_id,
+                generation,
+                target_event,
+                read_only: effective_read_only,
+                full_preview,
+                result,
+            });
+        });
+    }
+
+    fn start_load_tree_preview(
+        &mut self,
+        idx: usize,
+        generation: u64,
+        target: PreviewTarget,
+    ) {
+        let owner_session_id = self.sessions[idx].id();
+        let target_session_id = self.sessions[idx]
+            .app
+            .tree_target_session
+            .unwrap_or(owner_session_id);
+        let nav = &self.sessions[idx].app.tree_navigator;
+        let single_span = nav.journal_span(target.primary_event_id());
+        let summary_span = match &target {
+            PreviewTarget::Compaction {
+                summary_id: Some(sid),
+                ..
+            } => nav.journal_span(*sid),
+            _ => None,
+        };
+        let turn_spans = match &target {
+            PreviewTarget::Turn { start, tip } => nav.turn_step_spans(*start, *tip),
+            _ => Vec::new(),
+        };
+        let lane = if target_session_id == owner_session_id {
+            self.sessions[idx].app.v4_lane.clone()
+        } else {
+            self.position(target_session_id)
+                .and_then(|pos| self.sessions[pos].app.v4_lane.clone())
+        };
+        let sessions_dir = self.ctx.storage.path().join(SESSIONS_DIR);
+        let tx = self.tree_tx.clone();
+        tokio::spawn(async move {
+            let result = match target.clone() {
+                PreviewTarget::Node(event_id) => {
+                    load_node_preview(
+                        sessions_dir,
+                        target_session_id,
+                        event_id,
+                        single_span,
+                        lane,
+                    )
+                    .await
+                }
+                PreviewTarget::Turn { start, tip } => {
+                    load_turn_preview(
+                        sessions_dir,
+                        target_session_id,
+                        start,
+                        tip,
+                        turn_spans,
+                        lane,
+                    )
+                    .await
+                }
+                PreviewTarget::Compaction { id, summary_id } => {
+                    load_compaction_preview(
+                        sessions_dir,
+                        target_session_id,
+                        id,
+                        summary_id,
+                        single_span,
+                        summary_span,
+                        lane,
+                    )
+                    .await
+                }
+                PreviewTarget::Subagent {
+                    launch_event_id,
+                    tool_use_id,
+                    label,
+                } => {
+                    load_subagent_preview(
+                        sessions_dir,
+                        target_session_id,
+                        launch_event_id,
+                        tool_use_id,
+                        label,
+                        lane,
+                    )
+                    .await
+                }
+                PreviewTarget::SubagentStep {
+                    launch_event_id,
+                    parent_tool_id,
+                    step_index,
+                } => {
+                    load_subagent_step_preview(
+                        sessions_dir,
+                        target_session_id,
+                        launch_event_id,
+                        parent_tool_id,
+                        step_index,
+                        lane,
+                    )
+                    .await
+                }
+            };
+            let _ = tx.send(TreeWorkResult::PreviewReady {
+                owner_session_id,
+                generation,
+                target,
+                result,
+            });
+        });
+    }
+
+    fn start_load_subagent_steps(
+        &mut self,
+        idx: usize,
+        generation: u64,
+        launch_event_id: EventId,
+        parent_tool_id: Option<String>,
+    ) {
+        let owner_session_id = self.sessions[idx].id();
+        let target_session_id = self.sessions[idx]
+            .app
+            .tree_target_session
+            .unwrap_or(owner_session_id);
+        let lane = if target_session_id == owner_session_id {
+            self.sessions[idx].app.v4_lane.clone()
+        } else {
+            self.position(target_session_id)
+                .and_then(|pos| self.sessions[pos].app.v4_lane.clone())
+        };
+        let sessions_dir = self.ctx.storage.path().join(SESSIONS_DIR);
+        let tx = self.tree_tx.clone();
+        tokio::spawn(async move {
+            let result = load_subagent_steps(
+                sessions_dir,
+                target_session_id,
+                launch_event_id,
+                parent_tool_id,
+                lane,
+            )
+            .await;
+            let _ = tx.send(TreeWorkResult::SubagentStepsReady {
+                owner_session_id,
+                generation,
+                launch_event_id,
+                result,
+            });
+        });
+    }
+
+    fn collect_live_session_info(&self) -> Vec<LiveSessionInfo> {
+        self.sessions
+            .iter()
+            .enumerate()
+            .map(|(i, rt)| {
+                let app = &rt.app;
+                let status = match SessionStatus::of(app) {
+                    SessionStatus::NeedsInput(_) => LiveSessionStatus::NeedsInput,
+                    SessionStatus::Working => LiveSessionStatus::Working,
+                    SessionStatus::Idle => LiveSessionStatus::Idle,
+                };
+                LiveSessionInfo {
+                    id: rt.id(),
+                    title: app.state.session.title.clone(),
+                    cwd: app.state.session.cwd.clone(),
+                    status,
+                    focused: i == self.focused,
+                    updated_at: app.state.session.updated_at,
+                }
+            })
+            .collect()
+    }
+
+    fn start_open_session_search(&mut self, idx: usize, select_latest_stored: bool) {
+        let owner_session_id = self.sessions[idx].id();
+        self.session_search_open_gen = self.session_search_open_gen.wrapping_add(1);
+        let open_gen = self.session_search_open_gen;
+        let sessions_dir = self.ctx.storage.path().join(SESSIONS_DIR);
+        let cwd_path = std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from(&self.sessions[idx].app.state.session.cwd));
+        let current_cwd = cwd_path.to_string_lossy().into_owned();
+        let tx = self.tree_tx.clone();
+        tokio::spawn(async move {
+            let (query_ctx, result) = spawn_blocking(move || {
+                let current_repo_root = detect_repo_root(&cwd_path);
+                let query_ctx = QueryContext {
+                    current_cwd: Some(current_cwd),
+                    current_repo_root,
+                    now_secs: now_epoch(),
+                };
+                let catalog_file = catalog_path(&sessions_dir);
+                let res = if catalog_file.exists() {
+                    SessionCatalog::open_or_load(&sessions_dir).map_err(|e| e.to_string())
+                } else {
+                    SessionCatalog::rebuild_from_sessions_dir(&sessions_dir)
+                        .map_err(|e| e.to_string())
+                };
+                (query_ctx, res)
+            })
+            .await
+            .unwrap_or_else(|e| (QueryContext::default(), Err(e.to_string())));
+            let _ = tx.send(TreeWorkResult::SessionCatalogReady {
+                owner_session_id,
+                open_gen,
+                select_latest_stored,
+                query_ctx,
+                result,
+            });
+        });
+    }
+
+    fn cancel_active_deep_search(&mut self, generation: Option<u64>) {
+        if let Some((active_gen, token)) = self.deep_search_cancel.as_ref()
+            && generation.is_none_or(|g| *active_gen == g)
+        {
+            token.cancel();
+            self.deep_search_cancel = None;
+        }
+    }
+
+    fn handle_session_search_action(&mut self, idx: usize, action: SessionSearchAction) {
+        match action {
+            SessionSearchAction::Consumed => {}
+            SessionSearchAction::Close => {
+                self.cancel_active_deep_search(None);
+            }
+            SessionSearchAction::CancelDeepSearch(generation) => {
+                self.cancel_active_deep_search(Some(generation));
+            }
+            SessionSearchAction::StartDeepSearch {
+                generation,
+                query,
+                scope: _scope,
+            } => {
+                self.cancel_active_deep_search(None);
+                let candidates = self.sessions[idx]
+                    .app
+                    .session_search_modal
+                    .deep_search_candidates();
+                let sessions_dir = self.ctx.storage.path().join(SESSIONS_DIR);
+                let cancel = CancellationToken::new();
+                self.deep_search_cancel = Some((generation, cancel.clone()));
+                let owner_session_id = self.sessions[idx].id();
+                let request = DeepSearchRequest::new(candidates, *query, sessions_dir, cancel);
+                let (update_tx, mut update_rx) = unbounded_channel::<SearchUpdate>();
+                let _handle = StreamingDeepSearch::default().start(request, update_tx);
+                let tree_tx = self.tree_tx.clone();
+                tokio::spawn(async move {
+                    while let Some(update) = update_rx.recv().await {
+                        if tree_tx
+                            .send(TreeWorkResult::DeepSearchUpdate {
+                                owner_session_id,
+                                generation,
+                                update,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+            SessionSearchAction::ResumeSession(id) => {
+                self.cancel_active_deep_search(None);
+                let owner_session_id = self.sessions[idx].id();
+                let (reply_tx, reply_rx) = oneshot::channel::<UiReply>();
+                self.focus_session(id, reply_tx);
+                let tree_tx = self.tree_tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(Err(err)) = reply_rx.await {
+                        let _ = tree_tx.send(TreeWorkResult::Flash {
+                            session_id: owner_session_id,
+                            message: err,
+                        });
+                    }
+                });
+            }
+            SessionSearchAction::NewSession => {
+                self.cancel_active_deep_search(None);
+                let (reply_tx, _reply_rx) = oneshot::channel::<UiReply>();
+                self.create_session(Transcript::default(), None, true, reply_tx);
+            }
+            SessionSearchAction::RenameSession { id, title } => {
+                let title = normalize_title(&title);
+                self.sessions[idx]
+                    .app
+                    .session_search_modal
+                    .apply_rename(id, title.clone());
+                let sessions_dir = self.ctx.storage.path().join(SESSIONS_DIR);
+                if let Some(pos) = self.position(id) {
+                    self.sessions[pos]
+                        .app
+                        .state
+                        .session_mut()
+                        .set_title(title.clone());
+                    let storage = self.ctx.storage.clone();
+                    let cwd = self.sessions[pos].app.state.session.cwd.clone();
+                    let updated_at = self.sessions[pos].app.state.session.updated_at;
+                    self.stored_writes.spawn_blocking(move || {
+                        let _ = update_catalog_title(&sessions_dir, id, &title, &cwd, updated_at);
+                        let _ = storage;
+                    });
+                } else {
+                    let owner_session_id = self.sessions[idx].id();
+                    let storage = self.ctx.storage.clone();
+                    let tx = self.tree_tx.clone();
+                    self.stored_writes.spawn_blocking(move || {
+                        let res = OpenSession::load(id, &storage).and_then(
+                            |OpenSession { mut session, claim, .. }| {
+                                session.set_title(title.clone());
+                                let cwd = session.cwd.clone();
+                                let updated_at = session.updated_at;
+                                claim.persist(&session)?;
+                                let _ = update_catalog_title(
+                                    &sessions_dir,
+                                    id,
+                                    &title,
+                                    &cwd,
+                                    updated_at,
+                                );
+                                Ok(())
+                            },
+                        );
+                        if let Err(e) = res {
+                            let _ = tx.send(TreeWorkResult::Flash {
+                                session_id: owner_session_id,
+                                message: format!("Rename failed: {e}"),
+                            });
+                        }
+                    });
+                }
+            }
+            SessionSearchAction::DeleteSession(id) => {
+                let owner_session_id = self.sessions[idx].id();
+                let mut claim = None;
+                if let Some(pos) = self.position(id) {
+                    if pos == self.focused {
+                        self.sessions[idx].app.flash(DELETE_FOCUSED_ERR.to_owned());
+                        return;
+                    }
+                    let rt = self.remove_runtime(pos);
+                    self.ctx
+                        .lua_event_handle
+                        .end_session(rt.id(), SessionEndReason::Delete);
+                    rt.handles.cancel_all();
+                    claim = Some(rt.app.state.claim.clone());
+                }
+                let idx = self.focused;
+                self.sessions[idx].app.session_search_modal.mark_deleted(id);
+                let sessions_dir = self.ctx.storage.path().join(SESSIONS_DIR);
+                let tx = self.tree_tx.clone();
+                self.ctx.storage_writer.delete(id, claim, move |res| {
+                    match res {
+                        Ok(()) => {
+                            let _ = SessionCatalog::delete(&sessions_dir, id);
+                        }
+                        Err(e) if e.is_not_found() => {
+                            let _ = SessionCatalog::delete(&sessions_dir, id);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(TreeWorkResult::Flash {
+                                session_id: owner_session_id,
+                                message: format!("Delete failed: {e}"),
+                            });
+                        }
+                    }
+                });
+            }
+            SessionSearchAction::OpenTreeAt {
+                session_id,
+                event_id,
+            } => {
+                let target_event = (event_id != ROOT_EVENT_ID).then_some(event_id);
+                let read_only = session_id != self.sessions[idx].id();
+                self.start_open_tree_for_session(idx, session_id, target_event, read_only, false);
+            }
+            SessionSearchAction::InspectNode {
+                session_id,
+                event_id,
+                archive_seq,
+            } => {
+                if let Some(seq) = archive_seq {
+                    let epochs = vec![HistoryEpochSummary::from_archive(seq)];
+                    if let Some(HistoryOverlayAction::LoadEpoch {
+                        generation,
+                        session_id,
+                        source,
+                    }) = self.sessions[idx]
+                        .app
+                        .history_overlay
+                        .open(session_id, epochs, Some(0))
+                    {
+                        self.start_load_history_epoch(idx, generation, session_id, source);
+                    }
+                } else {
+                    let target_event = (event_id != ROOT_EVENT_ID).then_some(event_id);
+                    self.start_open_tree_for_session(idx, session_id, target_event, true, true);
+                }
+            }
+        }
+    }
+
+    fn start_open_history_overlay(&mut self, idx: usize, initial_index: Option<usize>) {
+        let owner_session_id = self.sessions[idx].id();
+        let target_session_id = owner_session_id;
+        let lane = self.sessions[idx].app.v4_lane.clone();
+        let storage = self.ctx.storage.clone();
+        let sessions_dir = storage.path().join(SESSIONS_DIR);
+        let tx = self.tree_tx.clone();
+        tokio::spawn(async move {
+            if let Some(ref lane) = lane {
+                let _ = lane.flush().await;
+            }
+            let epochs = spawn_blocking(move || {
+                let mut epochs = Vec::new();
+                if let Ok(store) =
+                    SessionHistoryStore::read_only_inspect(&sessions_dir, target_session_id)
+                {
+                    for (comp_id, source_tip, before, after, _ts) in
+                        store.compaction_epochs(ROOT_EVENT_ID)
+                    {
+                        if source_tip != ROOT_EVENT_ID {
+                            epochs.push(HistoryEpochSummary::from_v4(
+                                comp_id, source_tip, before, after,
+                            ));
+                        }
+                    }
+                }
+                if epochs.is_empty() {
+                    for window in AppSession::archive_windows(target_session_id, &storage) {
+                        epochs.push(HistoryEpochSummary::from_archive(window.seq));
+                    }
+                }
+                epochs
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(TreeWorkResult::HistoryEpochsReady {
+                owner_session_id,
+                target_session_id,
+                initial_index,
+                epochs,
+            });
+        });
+    }
+
+    fn start_load_history_epoch(
+        &mut self,
+        idx: usize,
+        generation: u64,
+        target_session_id: MakiId,
+        source: HistoryEpochSource,
+    ) {
+        let owner_session_id = self.sessions[idx].id();
+        let storage = self.ctx.storage.clone();
+        let sessions_dir = storage.path().join(SESSIONS_DIR);
+        let tx = self.tree_tx.clone();
+        tokio::spawn(async move {
+            let result = spawn_blocking(move || match source {
+                HistoryEpochSource::V4Compaction { source_tip, .. } => {
+                    let store =
+                        SessionHistoryStore::read_only_inspect(&sessions_dir, target_session_id)
+                            .map_err(|e| e.to_string())?;
+                    store.session_at(source_tip).map_err(|e| e.to_string())
+                }
+                HistoryEpochSource::LegacyArchive { seq } => {
+                    AppSession::archive(target_session_id, seq, &storage)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("Archive window #{seq} not found"))
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            let _ = tx.send(TreeWorkResult::HistoryEpochLoaded {
+                owner_session_id,
+                generation,
+                result,
+            });
+        });
+    }
+
+    fn begin_checkout_fence(&mut self, idx: usize) -> Option<u64> {
+        let rt = &mut self.sessions[idx];
+        if rt.app.status == Status::Streaming {
+            rt.app.flash(TREE_BUSY_FLASH.to_owned());
+            return None;
+        }
+        if rt.app.checkout_in_flight {
+            rt.app.flash(crate::app::CHECKOUT_IN_FLIGHT_MSG.to_owned());
+            return None;
+        }
+        rt.app.checkout_in_flight = true;
+        rt.app.checkout_generation = rt.app.checkout_generation.wrapping_add(1);
+        Some(rt.app.checkout_generation)
+    }
+
+    fn start_tree_checkout(
+        &mut self,
+        idx: usize,
+        target: EventId,
+        branch_id: BranchId,
+        restore_prompt_from: Option<EventId>,
+        force_stop_tasks: bool,
+    ) {
+        let Some(checkout_gen) = self.begin_checkout_fence(idx) else {
+            return;
+        };
+        let rt = &mut self.sessions[idx];
+        let Some(lane) = rt.app.v4_lane.clone() else {
+            rt.app.checkout_in_flight = false;
+            rt.app.flash("Session has no v4 history store".to_owned());
+            return;
+        };
+        let session_id = rt.id();
+        let tx = self.tree_tx.clone();
+        tokio::spawn(async move {
+            let result = async {
+                lane.flush().await?;
+                lane.run_store(move |store| {
+                    // Pre-validate materialization BEFORE touching tasks or disk.
+                    let _: AppSession = store.session_at(target).map_err(|e| e.to_string())?;
+                    let info = store.commit_info();
+                    let (dest_branch, allocates_new) =
+                        resolve_checkout_branch(store, branch_id, target)
+                            .map_err(|e| e.to_string())?;
+                    let diverged = allocates_new
+                        || dest_branch != info.active_branch
+                        || target != info.active_cursor;
+                    Ok((
+                        PendingCheckoutRequest::Jump {
+                            target,
+                            preferred_branch: branch_id,
+                            restore_prompt_from,
+                        },
+                        dest_branch,
+                        diverged,
+                    ))
+                })
+                .await
+            }
+            .await;
+            let _ = tx.send(TreeWorkResult::CheckoutPrepared {
+                session_id,
+                checkout_gen,
+                force_stop_tasks,
+                result,
+            });
+        });
+    }
+
+    fn start_branch_summary(
+        &mut self,
+        idx: usize,
+        from: EventId,
+        target: EventId,
+        lca: Option<EventId>,
+        instructions: Option<String>,
+        restore_prompt_from: Option<EventId>,
+    ) {
+        self.cancel_branch_summary();
+        let rt = &self.sessions[idx];
+        let session_id = rt.id();
+        let generation = rt.app.tree_generation;
+        let lane = rt.app.v4_lane.clone();
+        let sessions_dir = self.ctx.storage.path().join(SESSIONS_DIR);
+        let slot = rt.slot.load_full();
+        let config = self.ctx.config.clone();
+        let retry = self.ctx.timeouts.retry;
+        let (trigger, cancel) = CancelToken::new();
+        self.summary_cancel = Some(trigger);
+        let tx = self.tree_tx.clone();
+
+        tokio::spawn(async move {
+            let result = async {
+                if let Some(ref lane) = lane {
+                    lane.flush().await?;
+                }
+                let (messages, resolved_lca, resolved_branch) = spawn_blocking(move || {
+                    let store = SessionHistoryStore::read_only_inspect(&sessions_dir, session_id)
+                        .map_err(|e| e.to_string())?;
+                    let index = store.open_tree_index().map_err(|e| e.to_string())?;
+                    let from_row = index
+                        .row_for_event(from)
+                        .ok_or_else(|| "source node not found".to_owned())?;
+                    let target_row = index.row_for_event(target);
+                    let rows = index.rows();
+                    let departure_rows: Vec<u32> = match target_row {
+                        Some(to_row) => index.path_since_lca(from_row, to_row),
+                        None => {
+                            let mut path = index.ancestors(from_row);
+                            path.reverse();
+                            path.push(from_row);
+                            path
+                        }
+                    };
+                    let lca_id = lca
+                        .or_else(|| {
+                            target_row
+                                .and_then(|to_row| index.lca(from_row, to_row))
+                                .and_then(|r| rows.get(r as usize).map(|row| row.event_id))
+                        })
+                        .unwrap_or(ROOT_EVENT_ID);
+                    let branch_id = target_row
+                        .and_then(|r| rows.get(r as usize).map(|row| row.branch_id))
+                        .unwrap_or(MAIN_BRANCH_ID);
+                    let mut msgs: Vec<Message> = Vec::new();
+                    for row_idx in departure_rows {
+                        let ev_id = rows[row_idx as usize].event_id;
+                        if let Ok(val) = store.load_node_payload(ev_id)
+                            && let Ok(msg) = serde_json::from_value::<Message>(val)
+                        {
+                            msgs.push(msg);
+                        }
+                    }
+                    Ok::<_, String>((msgs, lca_id, branch_id))
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+
+                let request = BranchSummaryRequest {
+                    scope: BranchSummaryScope::SinceLca {
+                        from,
+                        lca: resolved_lca,
+                    },
+                    destination: target,
+                    custom_instructions: instructions.clone(),
+                    messages,
+                    source_tip: from,
+                };
+                let ledger = Arc::new(RunLedger::default());
+                let draft = generate_branch_summary(
+                    request,
+                    &*slot.provider,
+                    &slot.model,
+                    &config,
+                    &cancel,
+                    retry,
+                    &ledger,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                Ok((draft, resolved_branch, Some(resolved_lca)))
+            }
+            .await;
+
+            match result {
+                Ok((draft, resolved_branch, resolved_lca)) => {
+                    let _ = tx.send(TreeWorkResult::SummaryReady {
+                        session_id,
+                        generation,
+                        target,
+                        branch_id: resolved_branch,
+                        lca: resolved_lca,
+                        instructions,
+                        restore_prompt_from,
+                        result: Ok(draft),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(TreeWorkResult::SummaryReady {
+                        session_id,
+                        generation,
+                        target,
+                        branch_id: MAIN_BRANCH_ID,
+                        lca,
+                        instructions,
+                        restore_prompt_from,
+                        result: Err(err),
+                    });
+                }
+            }
+        });
+    }
+
+    fn cancel_branch_summary(&mut self) {
+        if let Some(trigger) = self.summary_cancel.take() {
+            trigger.cancel();
+        }
+        self.pending_summary_draft = None;
+    }
+
+    fn accept_branch_summary(
+        &mut self,
+        idx: usize,
+        ui_draft: UiBranchSummaryDraft,
+        force_stop_tasks: bool,
+    ) {
+        let Some(checkout_gen) = self.begin_checkout_fence(idx) else {
+            return;
+        };
+        let rt = &mut self.sessions[idx];
+        let session_id = rt.id();
+        let Some(lane) = rt.app.v4_lane.clone() else {
+            rt.app.checkout_in_flight = false;
+            rt.app.flash("Session has no v4 history store".to_owned());
+            return;
+        };
+        let mut agent_draft = self
+            .pending_summary_draft
+            .as_ref()
+            .filter(|(id, _)| *id == session_id)
+            .map(|(_, d)| d.clone())
+            .unwrap_or_else(|| AgentBranchSummaryDraft {
+                text: ui_draft.summary.clone(),
+                destination: ui_draft.target,
+                from_id: ui_draft.from,
+                lca_id: ui_draft.lca.unwrap_or(ROOT_EVENT_ID),
+                model: ui_draft.model.clone(),
+                files: ui_draft.files.clone(),
+                usage: Default::default(),
+                cost: None,
+            });
+        // Apply any user edits made in SummaryReview.
+        agent_draft.text = ui_draft.summary.clone();
+
+        // Capture `commit_branch_summary`'s emitted `HistoryOp::BranchSummary` on
+        // a staged history so we persist checkout + summary atomically in ONE
+        // `SessionHistoryStore::apply_ops` transaction.
+        let (cap_tx, mut cap_rx) = unbounded_channel::<HistoryOp>();
+        let mut staged = History::new(Vec::new()).with_sink(maki_agent::HistorySink::new(cap_tx));
+        let _summary_msg = commit_branch_summary(&mut staged, &agent_draft);
+        drop(staged);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "cap_tx was just dropped after synchronous emit, so recv never parks"
+        )]
+        let captured = cap_rx.try_recv().ok();
+        let Some(HistoryOp::BranchSummary {
+            from_id,
+            lca_id,
+            destination,
+            model,
+            summary_text,
+            message,
+            files,
+        }) = captured
+        else {
+            rt.app.checkout_in_flight = false;
+            rt.app
+                .flash("Failed to stage branch summary op".to_owned());
+            return;
+        };
+
+        let expected_from = ui_draft.from;
+        let preferred_branch = ui_draft.branch_id;
+        let tx = self.tree_tx.clone();
+        tokio::spawn(async move {
+            let result = async {
+                lane.flush().await?;
+                lane.run_store(move |store| {
+                    // Revalidate source cursor & materialization BEFORE touching any tasks!
+                    if store.commit_info().active_cursor != expected_from {
+                        return Err(TREE_SUMMARY_STALE_ERR.to_owned());
+                    }
+                    let _: AppSession = store.session_at(destination).map_err(|e| e.to_string())?;
+                    let info = store.commit_info();
+                    let (dest_branch, allocates_new) =
+                        resolve_checkout_branch(store, preferred_branch, destination)
+                            .map_err(|e| e.to_string())?;
+                    let diverged = allocates_new
+                        || dest_branch != info.active_branch
+                        || destination != info.active_cursor;
+                    Ok((
+                        PendingCheckoutRequest::Summary(Box::new(PendingSummaryCheckout {
+                            ui_draft,
+                            from_id,
+                            lca_id,
+                            destination,
+                            model,
+                            summary_text,
+                            message,
+                            files,
+                        })),
+                        dest_branch,
+                        diverged,
+                    ))
+                })
+                .await
+            }
+            .await;
+            let _ = tx.send(TreeWorkResult::CheckoutPrepared {
+                session_id,
+                checkout_gen,
+                force_stop_tasks,
+                result,
+            });
+        });
+    }
+
+    fn start_tree_fork(
+        &mut self,
+        idx: usize,
+        target: EventId,
+        _branch_id: BranchId,
+        restore_prompt_from: Option<EventId>,
+    ) {
+        let rt = &self.sessions[idx];
+        let source_session_id = rt.id();
+        let lane = rt.app.v4_lane.clone();
+        let sessions_dir = self.ctx.storage.path().join(SESSIONS_DIR);
+        let storage = self.ctx.storage.clone();
+        let cwd = rt.app.state.session.cwd.clone();
+        let tx = self.tree_tx.clone();
+        tokio::spawn(async move {
+            let result = async {
+                if let Some(ref lane) = lane {
+                    lane.flush().await?;
+                }
+                spawn_blocking(move || {
+                    let store = SessionHistoryStore::read_only_inspect(
+                        &sessions_dir,
+                        source_session_id,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let restore_prompt = restore_prompt_from.and_then(|ev| {
+                        store
+                            .load_node_payload(ev)
+                            .ok()
+                            .and_then(|val| extract_user_prompt_text(&val))
+                    });
+                    let mut snapshot: AppSession =
+                        store.session_at(target).map_err(|e| e.to_string())?;
+                    repair_dangling_tool_calls(&mut snapshot);
+                    let claim = SessionClaim::fresh(&storage);
+                    let mut forked = snapshot
+                        .fork(claim.id(), &cwd, &storage)
+                        .map_err(|e| e.to_string())?;
+                    forked.update_title_if_default(None);
+                    forked.set_title(format!("fork of {}", forked.title));
+                    Ok((
+                        OpenSession {
+                            session: forked,
+                            claim,
+                            initial_v4: crate::InitialV4Meta::fresh(),
+                            preopened_store: None,
+                        },
+                        restore_prompt,
+                    ))
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            }
+            .await;
+            let (restore_prompt, open_result) = match result {
+                Ok((open, prompt)) => (prompt, Ok(open)),
+                Err(e) => (None, Err(e)),
+            };
+            let _ = tx.send(TreeWorkResult::ForkReady {
+                source_session_id,
+                restore_prompt,
+                result: open_result,
+            });
+        });
+    }
+
+    fn emit_label(&mut self, idx: usize, target: LabelTarget, key: String, value: Option<String>) {
+        let rt = &mut self.sessions[idx];
+        if let Some(sink) = rt.app.history_sink() {
+            sink.emit(HistoryOp::Label { target, key, value });
+        }
+    }
+
+    fn start_open_rewind_picker(&mut self, idx: usize) {
+        let rt = &self.sessions[idx];
+        let session_id = rt.id();
+        let Some(lane) = rt.app.v4_lane.clone() else {
+            let actions = self.sessions[idx].app.open_rewind_picker_with_event_ids(None);
+            self.dispatch(idx, actions);
+            return;
+        };
+        let tx = self.tree_tx.clone();
+        tokio::spawn(async move {
+            let result = async {
+                lane.flush().await?;
+                lane.run_store(|store| {
+                    let cursor = store.commit_info().active_cursor;
+                    store
+                        .projected_event_ids_at(cursor)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+            }
+            .await;
+            let _ = tx.send(TreeWorkResult::RewindIdsReady { session_id, result });
+        });
+    }
+
+    fn start_non_destructive_rewind(&mut self, idx: usize, entry: RewindEntry) {
+        let rt = &mut self.sessions[idx];
+        if rt.app.v4_lane.is_none() {
+            if rt.app.status == Status::Streaming {
+                rt.app.flash(TREE_BUSY_FLASH.to_owned());
+                return;
+            }
+            let actions = rt.app.rewind_to(entry);
+            self.dispatch(idx, actions);
+            return;
+        }
+        // NEVER fall back to destructive legacy `rewind_to` on a v4 session.
+        let Some(turn_event_id) = entry.event_id else {
+            rt.app
+                .flash("Cannot rewind to turn without v4 journal origin".to_owned());
+            return;
+        };
+        let force_stop_tasks = rt
+            .app
+            .pending_rewind_confirm
+            .as_ref()
+            .is_some_and(|pending| pending.event_id == entry.event_id);
+        if force_stop_tasks {
+            rt.app.pending_rewind_confirm = None;
+        }
+        let Some(checkout_gen) = self.begin_checkout_fence(idx) else {
+            return;
+        };
+        let rt = &mut self.sessions[idx];
+        let Some(lane) = rt.app.v4_lane.clone() else {
+            rt.app.checkout_in_flight = false;
+            return;
+        };
+        let session_id = rt.id();
+        let active_branch = rt.app.state.active_branch;
+        let tx = self.tree_tx.clone();
+
+        tokio::spawn(async move {
+            let result = async {
+                lane.flush().await?;
+                lane.run_store(move |store| {
+                    let target = store
+                        .parent_of(turn_event_id)
+                        .map_err(|e| e.to_string())?;
+                    // Pre-validate destination projection BEFORE touching tasks or disk.
+                    let _: AppSession = store.session_at(target).map_err(|e| e.to_string())?;
+                    let info = store.commit_info();
+                    let (dest_branch, allocates_new) =
+                        resolve_checkout_branch(store, active_branch, target)
+                            .map_err(|e| e.to_string())?;
+                    let diverged = allocates_new
+                        || dest_branch != info.active_branch
+                        || target != info.active_cursor;
+                    Ok((
+                        PendingCheckoutRequest::Rewind { entry, target },
+                        dest_branch,
+                        diverged,
+                    ))
+                })
+                .await
+            }
+            .await;
+            let _ = tx.send(TreeWorkResult::CheckoutPrepared {
+                session_id,
+                checkout_gen,
+                force_stop_tasks,
+                result,
+            });
+        });
+    }
+
+    fn finish_prepared_checkout(
+        &mut self,
+        idx: usize,
+        checkout_gen: u64,
+        force_stop_tasks: bool,
+        req: PendingCheckoutRequest,
+        dest_branch: BranchId,
+        diverged: bool,
+    ) {
+        let rt = &mut self.sessions[idx];
+        let incompatible = rt
+            .handles
+            .mailbox()
+            .incompatible_tasks_for_checkout(dest_branch, diverged);
+        if !incompatible.is_empty() && !force_stop_tasks {
+            let names: Vec<&str> = incompatible.iter().map(|(id, _)| id.as_ref()).collect();
+            let notice = format!("{TREE_TASKS_CONFIRM_PREFIX}{}", names.join(", "));
+            rt.app.checkout_in_flight = false;
+            match req {
+                PendingCheckoutRequest::Jump {
+                    target,
+                    preferred_branch,
+                    restore_prompt_from,
+                } => {
+                    rt.app.pending_tree_checkout_confirm =
+                        Some((target, preferred_branch, restore_prompt_from));
+                    rt.app.tree_navigator.set_error_banner(Some(notice.clone()));
+                }
+                PendingCheckoutRequest::Summary(pending) => {
+                    rt.app.pending_summary_confirm = Some(pending.ui_draft);
+                    rt.app.tree_navigator.set_error_banner(Some(notice.clone()));
+                }
+                PendingCheckoutRequest::Rewind { entry, .. } => {
+                    rt.app.pending_rewind_confirm = Some(entry);
+                }
+            }
+            rt.app.flash(notice);
+            return;
+        }
+        if matches!(req, PendingCheckoutRequest::Summary(_)) {
+            self.pending_summary_draft = None;
+            rt.app.tree_navigator.close();
+        }
+
+        // Stop incompatible tasks now that source cursor, destination branch,
+        // materialization, and user confirmation are all validated.
+        let mut stopped_tasks: HashSet<Arc<str>> = HashSet::new();
+        let mut stop_actions = Vec::new();
+        for (task_id, _) in &incompatible {
+            rt.handles.mailbox().forget(task_id);
+            stopped_tasks.insert(Arc::clone(task_id));
+            if let Ok(action) = rt.app.stop_task(task_id) {
+                stop_actions.push(action);
+            }
+        }
+        // For rewind, also stop any task whose receipt lives in the rewound suffix.
+        if let PendingCheckoutRequest::Rewind { ref entry, .. } = req {
+            let messages = rt.app.state.session.messages();
+            if let Some(mailbox) = rt.app.mailbox.as_ref() {
+                for id in mailbox.unsettled() {
+                    if crate::components::rewind_picker::drops_receipt(
+                        messages,
+                        entry.turn_index,
+                        &id,
+                    ) {
+                        mailbox.forget(&id);
+                    }
+                }
+            }
+            let dropped: Vec<Arc<str>> = rt
+                .app
+                .chats
+                .iter()
+                .filter(|chat| {
+                    chat.receipt().is_some_and(|call| {
+                        crate::components::rewind_picker::drops_receipt(
+                            messages,
+                            entry.turn_index,
+                            call,
+                        )
+                    })
+                })
+                .filter_map(crate::chat::Chat::task_id)
+                .cloned()
+                .collect();
+            for id in dropped {
+                if stopped_tasks.insert(Arc::clone(&id))
+                    && let Ok(action) = rt.app.stop_task(&id)
+                {
+                    stop_actions.push(action);
+                }
+            }
+        }
+        self.dispatch(idx, stop_actions);
+
+        let rt = &mut self.sessions[idx];
+        let Some(lane) = rt.app.v4_lane.clone() else {
+            rt.app.checkout_in_flight = false;
+            rt.app.flash("Session has no v4 history store".to_owned());
+            return;
+        };
+        let session_id = rt.id();
+        let active_branch = rt.app.state.active_branch;
+        let storage = self.ctx.storage.clone();
+        let tx = self.tree_tx.clone();
+        tokio::spawn(async move {
+            let result = lane
+                .run_store(move |store| match req {
+                    PendingCheckoutRequest::Jump {
+                        target,
+                        preferred_branch,
+                        restore_prompt_from,
+                    } => {
+                        let edit_prompt = restore_prompt_from.and_then(|ev| {
+                            store
+                                .load_node_payload(ev)
+                                .ok()
+                                .and_then(|val| extract_user_prompt_text(&val))
+                        });
+                        let (info, session) =
+                            checkout_branch_in_store(store, preferred_branch, target)
+                                .map_err(|e| e.to_string())?;
+                        let branch_name = store.active_branch_name();
+                        let has_compaction_history = !store.compaction_epochs(0).is_empty()
+                            || !AppSession::archive_windows(session_id, &storage).is_empty();
+                        Ok(MaterializedCheckout {
+                            session,
+                            branch_id: info.active_branch,
+                            cursor: info.active_cursor,
+                            branch_name,
+                            has_compaction_history,
+                            diverged,
+                            edit_prompt,
+                            stopped_tasks,
+                            summary_applied: false,
+                        })
+                    }
+                    PendingCheckoutRequest::Summary(pending) => {
+                        let PendingSummaryCheckout {
+                            ui_draft,
+                            from_id,
+                            lca_id,
+                            destination,
+                            model,
+                            summary_text,
+                            message,
+                            files,
+                        } = *pending;
+                        if store.commit_info().active_cursor != ui_draft.from {
+                            return Err(TREE_SUMMARY_STALE_ERR.to_owned());
+                        }
+                        let edit_prompt = ui_draft.restore_prompt_from.and_then(|ev| {
+                            store
+                                .load_node_payload(ev)
+                                .ok()
+                                .and_then(|val| extract_user_prompt_text(&val))
+                        });
+                        let (info, session) = checkout_and_commit_summary_in_store(
+                            store,
+                            ui_draft.branch_id,
+                            destination,
+                            from_id,
+                            lca_id,
+                            model,
+                            summary_text,
+                            &message,
+                            files,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let branch_name = store.active_branch_name();
+                        let has_compaction_history = !store.compaction_epochs(0).is_empty()
+                            || !AppSession::archive_windows(session_id, &storage).is_empty();
+                        Ok(MaterializedCheckout {
+                            session,
+                            branch_id: info.active_branch,
+                            cursor: info.active_cursor,
+                            branch_name,
+                            has_compaction_history,
+                            diverged,
+                            edit_prompt,
+                            stopped_tasks,
+                            summary_applied: true,
+                        })
+                    }
+                    PendingCheckoutRequest::Rewind { entry, target } => {
+                        let (info, session) =
+                            checkout_branch_in_store(store, active_branch, target)
+                                .map_err(|e| e.to_string())?;
+                        let branch_name = store.active_branch_name();
+                        let has_compaction_history = !store.compaction_epochs(0).is_empty()
+                            || !AppSession::archive_windows(session_id, &storage).is_empty();
+                        Ok(MaterializedCheckout {
+                            session,
+                            branch_id: info.active_branch,
+                            cursor: info.active_cursor,
+                            branch_name,
+                            has_compaction_history,
+                            diverged,
+                            edit_prompt: Some(entry.prompt_text),
+                            stopped_tasks,
+                            summary_applied: false,
+                        })
+                    }
+                })
+                .await;
+            let _ = tx.send(TreeWorkResult::CheckoutDone {
+                session_id,
+                checkout_gen,
+                result,
+            });
+        });
+    }
+
+    fn handle_tree_work(&mut self, work: TreeWorkResult) {
+        match work {
+            TreeWorkResult::TreeReady {
+                owner_session_id,
+                target_session_id,
+                generation,
+                target_event,
+                read_only,
+                full_preview,
+                result,
+            } => {
+                let Some(idx) = self.position(owner_session_id) else {
+                    return;
+                };
+                let rt = &mut self.sessions[idx];
+                if rt.app.tree_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok((data, active_branch, active_cursor, branch_name)) => {
+                        if target_session_id == owner_session_id && !read_only {
+                            rt.app.state.active_branch = active_branch;
+                            rt.app.state.active_cursor = active_cursor;
+                            rt.app.state.active_branch_name = branch_name;
+                        }
+                        if data.nodes().is_empty() {
+                            rt.app.flash(TREE_EMPTY_FLASH.to_owned());
+                            return;
+                        }
+                        let preview_ev = if read_only {
+                            rt.app
+                                .tree_navigator
+                                .open_read_only(data, target_event, full_preview)
+                        } else if let Some(ev) = target_event {
+                            rt.app.tree_navigator.open_at(data, ev)
+                        } else {
+                            rt.app.tree_navigator.open(data)
+                        };
+                        if let Some(ev) = preview_ev {
+                            self.start_load_tree_preview(idx, generation, ev);
+                        }
+                    }
+                    Err(e) => {
+                        rt.app.tree_target_session = None;
+                        rt.app.flash(format!("Cannot open tree: {e}"));
+                    }
+                }
+            }
+            TreeWorkResult::PreviewReady {
+                owner_session_id,
+                generation,
+                target,
+                result,
+            } => {
+                let Some(idx) = self.position(owner_session_id) else {
+                    return;
+                };
+                let rt = &mut self.sessions[idx];
+                // Discard stale completions from prior opens or closed navigator.
+                if rt.app.tree_generation != generation || !rt.app.tree_navigator.is_open() {
+                    return;
+                }
+                if let Ok(preview) = result
+                    && preview.target == target
+                {
+                    rt.app.tree_navigator.set_preview(preview);
+                }
+            }
+            TreeWorkResult::SubagentStepsReady {
+                owner_session_id,
+                generation,
+                launch_event_id,
+                result,
+            } => {
+                let Some(idx) = self.position(owner_session_id) else {
+                    return;
+                };
+                let rt = &mut self.sessions[idx];
+                if rt.app.tree_generation != generation || !rt.app.tree_navigator.is_open() {
+                    return;
+                }
+                if let Ok(steps) = result {
+                    rt.app
+                        .tree_navigator
+                        .set_subagent_steps(launch_event_id, steps);
+                }
+            }
+            TreeWorkResult::CheckoutPrepared {
+                session_id,
+                checkout_gen,
+                force_stop_tasks,
+                result,
+            } => {
+                let Some(idx) = self.position(session_id) else {
+                    return;
+                };
+                if self.sessions[idx].app.checkout_generation != checkout_gen {
+                    return;
+                }
+                match result {
+                    Ok((req, dest_branch, diverged)) => {
+                        self.finish_prepared_checkout(
+                            idx,
+                            checkout_gen,
+                            force_stop_tasks,
+                            req,
+                            dest_branch,
+                            diverged,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = format!("Checkout failed: {e}");
+                        self.sessions[idx].app.checkout_in_flight = false;
+                        self.sessions[idx]
+                            .app
+                            .tree_navigator
+                            .set_error_banner(Some(msg.clone()));
+                        self.sessions[idx].app.flash(msg);
+                    }
+                }
+            }
+            TreeWorkResult::CheckoutDone {
+                session_id,
+                checkout_gen,
+                result,
+            } => {
+                let Some(idx) = self.position(session_id) else {
+                    return;
+                };
+                if self.sessions[idx].app.checkout_generation != checkout_gen {
+                    return;
+                }
+                self.sessions[idx].app.checkout_in_flight = false;
+                match result {
+                    Ok(mat) => {
+                        self.sessions[idx]
+                            .handles
+                            .mailbox()
+                            .switch_branch_checked(mat.branch_id, mat.diverged);
+                        let history = self.sessions[idx].app.apply_checked_out_session(
+                            mat.session,
+                            mat.branch_id,
+                            mat.cursor,
+                            mat.branch_name,
+                            mat.has_compaction_history,
+                            mat.edit_prompt,
+                            &mat.stopped_tasks,
+                        );
+                        self.respawn_agent(idx, history, Respawn::Restart);
+                        if mat.summary_applied {
+                            self.sessions[idx]
+                                .app
+                                .flash("Switched branch with summary".to_owned());
+                        }
+                    }
+                    Err(e) => {
+                        self.sessions[idx].app.flash(format!("Checkout failed: {e}"));
+                    }
+                }
+            }
+            TreeWorkResult::SummaryReady {
+                session_id,
+                generation,
+                target,
+                branch_id,
+                lca,
+                instructions,
+                restore_prompt_from,
+                result,
+            } => {
+                self.summary_cancel = None;
+                let Some(idx) = self.position(session_id) else {
+                    return;
+                };
+                let rt = &mut self.sessions[idx];
+                if rt.app.tree_generation != generation || !rt.app.tree_navigator.is_open() {
+                    return;
+                }
+                match result {
+                    Ok(agent_draft) => {
+                        let ui_draft = UiBranchSummaryDraft {
+                            from: agent_draft.from_id,
+                            target,
+                            branch_id,
+                            lca,
+                            summary: agent_draft.text.clone(),
+                            files: agent_draft.files.clone(),
+                            model: agent_draft.model.clone(),
+                            instructions,
+                            restore_prompt_from,
+                        };
+                        self.pending_summary_draft = Some((session_id, agent_draft));
+                        rt.app.tree_navigator.set_summary_draft(ui_draft);
+                    }
+                    Err(err) => {
+                        rt.app.tree_navigator.set_summary_error(err);
+                    }
+                }
+            }
+            TreeWorkResult::ForkReady {
+                source_session_id,
+                restore_prompt,
+                result,
+            } => {
+                let Some(idx) = self.position(source_session_id) else {
+                    return;
+                };
+                match result {
+                    Ok(open) => {
+                        self.open_fork(idx, open);
+                        if let Some(prompt) = restore_prompt {
+                            self.focused_app().restore_prompt_text(&prompt);
+                        }
+                    }
+                    Err(e) => self.sessions[idx].app.flash(format!("Fork failed: {e}")),
+                }
+            }
+            TreeWorkResult::RewindIdsReady { session_id, result } => {
+                let Some(idx) = self.position(session_id) else {
+                    return;
+                };
+                match result {
+                    Ok(event_ids) => {
+                        let actions = self.sessions[idx]
+                            .app
+                            .open_rewind_picker_with_event_ids(Some(&event_ids));
+                        self.dispatch(idx, actions);
+                    }
+                    Err(err) => {
+                        // NEVER fall back to destructive legacy rewind on a v4 session.
+                        self.sessions[idx]
+                            .app
+                            .flash(format!("Cannot open rewind picker: {err}"));
+                    }
+                }
+            }
+            TreeWorkResult::SessionCatalogReady {
+                owner_session_id,
+                open_gen,
+                select_latest_stored,
+                query_ctx,
+                result,
+            } => {
+                if self.session_search_open_gen != open_gen {
+                    return;
+                }
+                let Some(idx) = self.position(owner_session_id) else {
+                    return;
+                };
+                match result {
+                    Ok(catalog) => {
+                        let live = self.collect_live_session_info();
+                        self.sessions[idx]
+                            .app
+                            .session_search_modal
+                            .open_with_options(catalog, live, query_ctx, select_latest_stored);
+                    }
+                    Err(e) => {
+                        self.sessions[idx]
+                            .app
+                            .flash(format!("Failed to load sessions: {e}"));
+                    }
+                }
+            }
+            TreeWorkResult::DeepSearchUpdate {
+                owner_session_id,
+                generation,
+                update,
+            } => {
+                let Some(idx) = self.position(owner_session_id) else {
+                    return;
+                };
+                let is_done = matches!(update, SearchUpdate::Done { .. });
+                self.sessions[idx]
+                    .app
+                    .session_search_modal
+                    .apply_search_update(generation, update);
+                if is_done
+                    && self
+                        .deep_search_cancel
+                        .as_ref()
+                        .is_some_and(|(active_gen, _)| *active_gen == generation)
+                {
+                    self.deep_search_cancel = None;
+                }
+            }
+            TreeWorkResult::HistoryEpochsReady {
+                owner_session_id,
+                target_session_id,
+                initial_index,
+                epochs,
+            } => {
+                let Some(idx) = self.position(owner_session_id) else {
+                    return;
+                };
+                if epochs.is_empty() {
+                    self.sessions[idx]
+                        .app
+                        .flash(HISTORY_NO_EPOCHS_FLASH.to_owned());
+                    return;
+                }
+                if let Some(HistoryOverlayAction::LoadEpoch {
+                    generation,
+                    session_id,
+                    source,
+                }) = self.sessions[idx].app.history_overlay.open(
+                    target_session_id,
+                    epochs,
+                    initial_index,
+                ) {
+                    self.start_load_history_epoch(idx, generation, session_id, source);
+                }
+            }
+            TreeWorkResult::HistoryEpochLoaded {
+                owner_session_id,
+                generation,
+                result,
+            } => {
+                let Some(idx) = self.position(owner_session_id) else {
+                    return;
+                };
+                let overlay = &mut self.sessions[idx].app.history_overlay;
+                match result {
+                    Ok(snapshot) => {
+                        overlay.set_epoch_messages(
+                            generation,
+                            snapshot.messages(),
+                            snapshot.tool_outputs(),
+                        );
+                    }
+                    Err(e) => {
+                        overlay.set_epoch_error(generation, e);
+                    }
+                }
+            }
+            TreeWorkResult::Flash {
+                session_id,
+                message,
+            } => {
+                if let Some(idx) = self.position(session_id) {
+                    self.sessions[idx].app.flash(message);
+                }
+            }
+        }
+    }
+
     fn refresh_models(&self) {
         fetch_models(
             Arc::clone(&self.ctx.available_models),
@@ -2878,6 +4886,7 @@ impl<'t> EventLoop<'t> {
             elapsed
         };
         let exit = self.sessions[self.focused].app.exit_request.clone();
+        let focused_has_durable_history = self.sessions[self.focused].app.has_durable_content();
         if !self.sessions[self.focused].app.exits_on_done() {
             self.clear_program_status();
         }
@@ -2925,6 +4934,15 @@ impl<'t> EventLoop<'t> {
             tabs.push(OpenSession {
                 session: Arc::unwrap_or_clone(app.state.session),
                 claim: app.state.claim,
+                initial_v4: crate::InitialV4Meta {
+                    active_branch: app.state.active_branch,
+                    active_cursor: app.state.active_cursor,
+                    branch_name: app.state.active_branch_name,
+                    has_nodes: app.state.has_durable_history,
+                    has_compaction_history: app.state.has_compaction_history,
+                    exists_on_disk: app.state.exists_on_disk,
+                },
+                preopened_store: None,
             });
             mailboxes.push(handles.mailbox().clone());
             agent_tasks.push(handles.into_task());
@@ -2965,10 +4983,1270 @@ impl<'t> EventLoop<'t> {
             exit,
             tabs,
             focused: self.focused,
+            focused_has_durable_history,
             unsaved,
             mailboxes,
         }
     }
+}
+
+fn update_catalog_title(
+    sessions_dir: &std::path::Path,
+    id: MakiId,
+    title: &str,
+    cwd: &str,
+    updated_at: u64,
+) -> Result<(), maki_storage::catalog::CatalogError> {
+    let catalog = SessionCatalog::open_or_load(sessions_dir)?;
+    let mut entry = catalog.get(&id).cloned().unwrap_or_else(|| CatalogEntry {
+        id,
+        cwd: cwd.to_owned(),
+        repo_root: detect_repo_root(std::path::Path::new(cwd)),
+        title: title.to_owned(),
+        first_user_msg: String::new(),
+        last_user_msg: String::new(),
+        created_at: updated_at,
+        updated_at,
+        turn_count: 0,
+        branch_count: 1,
+        branch_names: Vec::new(),
+        labels: Vec::new(),
+        touched_files: Vec::new(),
+        touched_files_truncated: false,
+        format_version: 4,
+        file_size: 0,
+    });
+    entry.title = title.to_owned();
+    entry.updated_at = entry.updated_at.max(updated_at);
+    SessionCatalog::upsert(sessions_dir, entry)
+}
+
+fn active_branch_name_from_index(index: &TreeIndex, branch_id: BranchId) -> Option<String> {
+    if let Some(val) = index
+        .all_labels()
+        .get(&(LabelTarget::Branch(branch_id), "branch_name".to_owned()))
+    {
+        return (!val.trim().is_empty()).then(|| val.clone());
+    }
+    index.branch_name(branch_id).map(str::to_owned)
+}
+
+fn extract_all_text_blocks(payload: &serde_json::Value) -> Vec<String> {
+    let mut parts = Vec::new();
+    if let Some(display) = payload["display_text"].as_str()
+        && !display.is_empty()
+    {
+        parts.push(display.to_owned());
+        return parts;
+    }
+    if let Some(blocks) = payload["content"].as_array() {
+        for block in blocks {
+            if block["type"].as_str() == Some("text")
+                && let Some(t) = block["text"].as_str()
+                && !t.trim().is_empty()
+            {
+                parts.push(t.to_owned());
+            }
+        }
+        if !parts.is_empty() {
+            return parts;
+        }
+    }
+    if let Some(content) = payload["content"].as_str()
+        && !content.is_empty()
+    {
+        parts.push(content.to_owned());
+    } else if let Some(text) = payload["text"].as_str()
+        && !text.is_empty()
+    {
+        parts.push(text.to_owned());
+    }
+    parts
+}
+
+fn extract_user_prompt_text(payload: &serde_json::Value) -> Option<String> {
+    let parts = extract_all_text_blocks(payload);
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+fn collect_payload_files(payload: &serde_json::Value, files: &mut Vec<String>) {
+    let summary = walk_message_tool_calls(payload);
+    for path in summary.files {
+        if !files.iter().any(|existing| existing == &path) {
+            files.push(path);
+        }
+    }
+}
+
+fn collect_payload_tools(payload: &serde_json::Value, counts: &mut BTreeMap<String, usize>) -> usize {
+    let summary = walk_message_tool_calls(payload);
+    let mut total = 0usize;
+    for call in &summary.calls {
+        *counts.entry(call.name.clone()).or_insert(0) += 1;
+        total += 1;
+    }
+    if total == 0
+        && let Some(tools) = payload["tools"].as_array()
+    {
+        for name in tools.iter().filter_map(|v| v.as_str()) {
+            *counts.entry(name.to_owned()).or_insert(0) += 1;
+            total += 1;
+        }
+    }
+    total
+}
+
+fn format_tool_summary(total: usize, counts: &BTreeMap<String, usize>) -> String {
+    let mut entries: Vec<(&String, &usize)> = counts.iter().collect();
+    entries.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+    let noun = if total == 1 { "call" } else { "calls" };
+    let mut parts = vec![format!("{total} {noun}")];
+    for (name, count) in entries {
+        parts.push(format!("{name} ×{count}"));
+    }
+    parts.join(" · ")
+}
+
+fn format_task_bullet(task: &TaskLaunch) -> String {
+    let mut tags = Vec::new();
+    if let Some(ref agent) = task.agent {
+        tags.push(agent.clone());
+    }
+    if let Some(ref model) = task.model {
+        tags.push(model.clone());
+    } else if let Some(ref tier) = task.model_tier {
+        tags.push(tier.clone());
+    }
+    if let Some(ref thinking) = task.thinking {
+        tags.push(format!("thinking={thinking}"));
+    }
+    if task.background {
+        tags.push("bg".to_owned());
+    }
+    if task.resume.is_some() {
+        tags.push("resume".to_owned());
+    }
+    let label = task.label();
+    if tags.is_empty() {
+        format!("⚙ {label}")
+    } else {
+        format!("⚙ {label} [{}]", tags.join(", "))
+    }
+}
+
+fn turn_preview_from_payloads(
+    start: EventId,
+    tip: EventId,
+    payloads: &[(EventId, serde_json::Value)],
+) -> PreviewContent {
+    let target = PreviewTarget::Turn { start, tip };
+    let header = if start == tip {
+        format!("Turn (#{start})")
+    } else {
+        format!("Turn (#{start}..#{tip})")
+    };
+    let mut lines = Vec::new();
+    let mut files = Vec::new();
+    let mut tool_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total_tools = 0usize;
+    let mut subagents: Vec<TaskLaunch> = Vec::new();
+    let mut user_parts: Vec<String> = Vec::new();
+    let mut start_is_wakeup = false;
+    let mut last_assistant_parts: Option<Vec<String>> = None;
+
+    for (ev_id, payload) in payloads {
+        collect_payload_files(payload, &mut files);
+        total_tools += collect_payload_tools(payload, &mut tool_counts);
+        let summary = walk_message_tool_calls(payload);
+        subagents.extend(summary.subagents);
+        let (role, _, _, _) = message_details(payload);
+        if *ev_id == start && (role == NodeRole::User || detect_wakeup_message(payload).is_some()) {
+            start_is_wakeup = detect_wakeup_message(payload).is_some();
+            user_parts = extract_all_text_blocks(payload);
+        } else if role == NodeRole::Assistant {
+            let text_parts = extract_all_text_blocks(payload);
+            if !text_parts.is_empty() {
+                last_assistant_parts = Some(text_parts);
+            }
+        }
+    }
+
+    if !user_parts.is_empty() {
+        lines.push(if start_is_wakeup {
+            "Subagent notification".to_owned()
+        } else {
+            "You".to_owned()
+        });
+        for part in &user_parts {
+            lines.extend(part.lines().map(str::to_owned));
+        }
+    }
+
+    if total_tools > 0 {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("Tools".to_owned());
+        lines.push(format_tool_summary(total_tools, &tool_counts));
+    }
+
+    if !subagents.is_empty() {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("Subagents".to_owned());
+        for task in &subagents {
+            lines.push(format_task_bullet(task));
+        }
+    }
+
+    if !lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines.push("Assistant".to_owned());
+    match last_assistant_parts {
+        Some(parts) => {
+            for (idx, part) in parts.iter().enumerate() {
+                if idx > 0 {
+                    lines.push(String::new());
+                }
+                lines.extend(part.lines().map(str::to_owned));
+            }
+        }
+        None => {
+            lines.push("No final response".to_owned());
+        }
+    }
+
+    PreviewContent {
+        target,
+        event_id: start,
+        header,
+        lines,
+        files,
+    }
+}
+
+fn compaction_preview_from_messages(
+    id: EventId,
+    summary_id: Option<EventId>,
+    messages: &[serde_json::Value],
+) -> PreviewContent {
+    let target = PreviewTarget::Compaction { id, summary_id };
+    let header = format!("Compaction summary (#{id})");
+    let mut lines = Vec::new();
+    let mut files = Vec::new();
+
+    for item in messages {
+        collect_payload_files(item, &mut files);
+        let (role, _, _, _) = message_details(item);
+        let parts = extract_all_text_blocks(item);
+        if parts.is_empty() {
+            continue;
+        }
+        let joined = parts.join("\n");
+        if role == NodeRole::User && joined.trim() == COMPACTION_SUMMARY_QUESTION {
+            continue;
+        }
+        if role == NodeRole::Assistant {
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.extend(joined.lines().map(str::to_owned));
+        }
+    }
+
+    // Fallback: if no assistant summary block was found, display all non-question text items.
+    if lines.is_empty() {
+        for item in messages {
+            let parts = extract_all_text_blocks(item);
+            let joined = parts.join("\n");
+            if joined.trim().is_empty() || joined.trim() == COMPACTION_SUMMARY_QUESTION {
+                continue;
+            }
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.extend(joined.lines().map(str::to_owned));
+        }
+    }
+
+    PreviewContent {
+        target,
+        event_id: id,
+        header,
+        lines,
+        files,
+    }
+}
+
+async fn load_node_preview(
+    sessions_dir: std::path::PathBuf,
+    target_session_id: MakiId,
+    event_id: EventId,
+    span: Option<(u64, u32)>,
+    lane: Option<crate::storage_writer::V4SessionLane>,
+) -> Result<PreviewContent, String> {
+    let sessions_dir_fast = sessions_dir.clone();
+    let fast = spawn_blocking(move || -> Result<Option<PreviewContent>, String> {
+        if !is_journal(&sessions_dir_fast, target_session_id).unwrap_or(false) {
+            return Ok(None);
+        }
+        let Some((offset, len)) = span else {
+            return Ok(None);
+        };
+        match load_node_payload_at_offset(&sessions_dir_fast, target_session_id, offset, len) {
+            Ok(Some(payload)) => Ok(Some(preview_from_payload(event_id, &payload))),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if let Some(preview) = fast {
+        return Ok(preview);
+    }
+
+    let sessions_dir_check = sessions_dir.clone();
+    let is_v4 = spawn_blocking(move || {
+        is_journal(&sessions_dir_check, target_session_id).unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false);
+    if is_v4 && let Some(ref lane) = lane {
+        let payload = lane
+            .run_store(move |store| store.load_node_payload(event_id).map_err(|e| e.to_string()))
+            .await?;
+        return Ok(preview_from_payload(event_id, &payload));
+    }
+
+    spawn_blocking(move || {
+        let store = SessionHistoryStore::read_only_inspect(&sessions_dir, target_session_id)
+            .map_err(|e| e.to_string())?;
+        let payload = store
+            .load_node_payload(event_id)
+            .map_err(|e| e.to_string())?;
+        Ok(preview_from_payload(event_id, &payload))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+async fn load_turn_preview(
+    sessions_dir: std::path::PathBuf,
+    target_session_id: MakiId,
+    start: EventId,
+    tip: EventId,
+    turn_spans: Vec<(EventId, Option<(u64, u32)>)>,
+    lane: Option<crate::storage_writer::V4SessionLane>,
+) -> Result<PreviewContent, String> {
+    let sessions_dir_fast = sessions_dir.clone();
+    let spans_for_fast = turn_spans.clone();
+    let fast = spawn_blocking(move || -> Result<Option<PreviewContent>, String> {
+        if spans_for_fast.is_empty()
+            || !is_journal(&sessions_dir_fast, target_session_id).unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        let mut payloads = Vec::with_capacity(spans_for_fast.len());
+        for (ev_id, span) in spans_for_fast {
+            let Some((offset, len)) = span else {
+                return Ok(None);
+            };
+            match load_node_payload_at_offset(&sessions_dir_fast, target_session_id, offset, len) {
+                Ok(Some(payload)) => payloads.push((ev_id, payload)),
+                Ok(None) => return Ok(None),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(Some(turn_preview_from_payloads(start, tip, &payloads)))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if let Some(preview) = fast {
+        return Ok(preview);
+    }
+
+    let event_ids: Vec<EventId> = if turn_spans.is_empty() {
+        vec![start]
+    } else {
+        turn_spans.iter().map(|(id, _)| *id).collect()
+    };
+
+    let sessions_dir_check = sessions_dir.clone();
+    let is_v4 = spawn_blocking(move || {
+        is_journal(&sessions_dir_check, target_session_id).unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false);
+    if is_v4 && let Some(ref lane) = lane {
+        let ids = event_ids.clone();
+        let payloads = lane
+            .run_store(move |store| {
+                let mut out = Vec::with_capacity(ids.len());
+                for ev_id in ids {
+                    let payload = store
+                        .load_node_payload(ev_id)
+                        .map_err(|e| e.to_string())?;
+                    out.push((ev_id, payload));
+                }
+                Ok(out)
+            })
+            .await?;
+        return Ok(turn_preview_from_payloads(start, tip, &payloads));
+    }
+
+    spawn_blocking(move || {
+        let store = SessionHistoryStore::read_only_inspect(&sessions_dir, target_session_id)
+            .map_err(|e| e.to_string())?;
+        let mut payloads = Vec::with_capacity(event_ids.len());
+        for ev_id in event_ids {
+            let payload = store
+                .load_node_payload(ev_id)
+                .map_err(|e| e.to_string())?;
+            payloads.push((ev_id, payload));
+        }
+        Ok(turn_preview_from_payloads(start, tip, &payloads))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+async fn load_compaction_preview(
+    sessions_dir: std::path::PathBuf,
+    target_session_id: MakiId,
+    id: EventId,
+    summary_id: Option<EventId>,
+    compaction_span: Option<(u64, u32)>,
+    summary_span: Option<(u64, u32)>,
+    lane: Option<crate::storage_writer::V4SessionLane>,
+) -> Result<PreviewContent, String> {
+    // Fast O(1) path: check compaction record directly; if its head/tail is empty and we have
+    // a folded legacy `summary_id`, O(1)-seek `summary_id` directly.
+    let sessions_dir_fast = sessions_dir.clone();
+    let fast = spawn_blocking(move || -> Result<Option<PreviewContent>, String> {
+        if !is_journal(&sessions_dir_fast, target_session_id).unwrap_or(false) {
+            return Ok(None);
+        }
+        if let Some((offset, len)) = compaction_span {
+            match load_node_payload_at_offset(&sessions_dir_fast, target_session_id, offset, len) {
+                Ok(Some(serde_json::Value::Array(arr))) if !arr.is_empty() => {
+                    return Ok(Some(compaction_preview_from_messages(id, summary_id, &arr)));
+                }
+                Ok(Some(_)) => {
+                    // Empty array (legacy-migrated compaction with `head: []`): try O(1) seek of `summary_id`.
+                    if let Some((s_off, s_len)) = summary_span
+                        && let Ok(Some(summary_payload)) = load_node_payload_at_offset(
+                            &sessions_dir_fast,
+                            target_session_id,
+                            s_off,
+                            s_len,
+                        )
+                    {
+                        return Ok(Some(compaction_preview_from_messages(
+                            id,
+                            summary_id,
+                            &[summary_payload],
+                        )));
+                    }
+                }
+                Ok(None) => {
+                    // Contains `ContextItemRef::Existing`; fall through to lane / store resolution.
+                    return Ok(None);
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if let Some(preview) = fast {
+        return Ok(preview);
+    }
+
+    let sessions_dir_check = sessions_dir.clone();
+    let is_v4 = spawn_blocking(move || {
+        is_journal(&sessions_dir_check, target_session_id).unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false);
+    if is_v4 && let Some(ref lane) = lane {
+        let preview = lane
+            .run_store(move |store| {
+                let payload = store.load_node_payload(id).map_err(|e| e.to_string())?;
+                if let serde_json::Value::Array(arr) = &payload
+                    && !arr.is_empty()
+                {
+                    return Ok(compaction_preview_from_messages(id, summary_id, arr));
+                }
+                if let Some(sid) = summary_id {
+                    let summary_payload =
+                        store.load_node_payload(sid).map_err(|e| e.to_string())?;
+                    return Ok(compaction_preview_from_messages(
+                        id,
+                        summary_id,
+                        &[summary_payload],
+                    ));
+                }
+                Ok(compaction_preview_from_messages(id, summary_id, &[]))
+            })
+            .await?;
+        return Ok(preview);
+    }
+
+    spawn_blocking(move || {
+        let store = SessionHistoryStore::read_only_inspect(&sessions_dir, target_session_id)
+            .map_err(|e| e.to_string())?;
+        let payload = store.load_node_payload(id).map_err(|e| e.to_string())?;
+        if let serde_json::Value::Array(arr) = &payload
+            && !arr.is_empty()
+        {
+            return Ok(compaction_preview_from_messages(id, summary_id, arr));
+        }
+        if let Some(sid) = summary_id {
+            let summary_payload = store.load_node_payload(sid).map_err(|e| e.to_string())?;
+            return Ok(compaction_preview_from_messages(
+                id,
+                summary_id,
+                &[summary_payload],
+            ));
+        }
+        Ok(compaction_preview_from_messages(id, summary_id, &[]))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+const BATCH_RESULT_MAX_LINES_PER_SECTION: usize = 12;
+const TOOL_JSON_FALLBACK_MAX_CHARS: usize = 200;
+
+fn clip_preview_str(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    let single = trimmed.replace('\n', " ");
+    if single.chars().count() <= max_chars {
+        single
+    } else {
+        let mut out: String = single.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn non_empty_field<'a>(input: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    input
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Shared formatter for a single tool invocation (used for both standalone `tool_use`
+/// blocks and numbered children inside `batch`).
+fn format_tool_call_lines(name: &str, input: &serde_json::Value) -> Vec<String> {
+    let canonical = name.strip_prefix("functions.").unwrap_or(name);
+    match canonical {
+        "bash" | "pwsh" => {
+            let desc = non_empty_field(input, "description");
+            let cmd = non_empty_field(input, "command");
+            let mut head = match (desc, cmd) {
+                (Some(d), Some(c)) => format!("{canonical} · {d}: {}", clip_preview_str(c, 120)),
+                (Some(d), None) => format!("{canonical} · {d}"),
+                (None, Some(c)) => format!("{canonical} · {}", clip_preview_str(c, 120)),
+                (None, None) => canonical.to_owned(),
+            };
+            let mut meta = Vec::new();
+            if let Some(wd) = non_empty_field(input, "workdir") {
+                meta.push(format!("workdir={wd}"));
+            }
+            if input.get("background").and_then(serde_json::Value::as_bool) == Some(true) {
+                meta.push("bg".to_owned());
+            }
+            if !meta.is_empty() {
+                head.push_str(&format!(" [{}]", meta.join(", ")));
+            }
+            vec![head]
+        }
+        "read" | "index" | "list" => {
+            let path = non_empty_field(input, "path")
+                .or_else(|| non_empty_field(input, "file_path"))
+                .unwrap_or("");
+            let offset = input.get("offset").and_then(serde_json::Value::as_i64);
+            let limit = input.get("limit").and_then(serde_json::Value::as_i64);
+            let range = match (offset, limit) {
+                (Some(off), Some(lim)) if lim > 0 && off >= 0 => {
+                    format!(":{off}-{}", off.saturating_add(lim).saturating_sub(1))
+                }
+                (Some(off), _) => format!(":{off}.."),
+                (None, Some(lim)) if lim > 0 => format!(":1-{lim}"),
+                _ => String::new(),
+            };
+            if path.is_empty() {
+                vec![canonical.to_owned()]
+            } else {
+                vec![format!("{canonical} · {path}{range}")]
+            }
+        }
+        "edit" | "multiedit" | "edit_lines" | "write" => {
+            let path = non_empty_field(input, "path")
+                .or_else(|| non_empty_field(input, "file_path"))
+                .unwrap_or("");
+            let detail = if canonical == "multiedit" {
+                input
+                    .get("edits")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| format!(" ({} edits)", arr.len()))
+                    .unwrap_or_default()
+            } else if canonical == "edit_lines" {
+                match (
+                    input.get("start").and_then(serde_json::Value::as_u64),
+                    input.get("end").and_then(serde_json::Value::as_u64),
+                ) {
+                    (Some(s), Some(e)) => format!(":{s}-{e}"),
+                    _ => String::new(),
+                }
+            } else if let Some(content) = non_empty_field(input, "content") {
+                format!(" ({} lines)", content.lines().count())
+            } else if let Some(new_str) = non_empty_field(input, "new_string") {
+                format!(" ({} lines)", new_str.lines().count())
+            } else {
+                String::new()
+            };
+            if path.is_empty() {
+                vec![format!("{canonical}{detail}")]
+            } else {
+                vec![format!("{canonical} · {path}{detail}")]
+            }
+        }
+        "grep" | "glob" => {
+            let pat = non_empty_field(input, "pattern").unwrap_or("");
+            let mut parts = Vec::new();
+            if !pat.is_empty() {
+                parts.push(clip_preview_str(pat, 80));
+            }
+            if let Some(path) = non_empty_field(input, "path") {
+                parts.push(format!("in {path}"));
+            }
+            if let Some(inc) = non_empty_field(input, "include") {
+                parts.push(format!("({inc})"));
+            }
+            if parts.is_empty() {
+                vec![canonical.to_owned()]
+            } else {
+                vec![format!("{canonical} · {}", parts.join(" "))]
+            }
+        }
+        "task" => {
+            let desc = non_empty_field(input, "description")
+                .or_else(|| non_empty_field(input, "resume"))
+                .or_else(|| non_empty_field(input, "agent"))
+                .unwrap_or("subagent");
+            let mut meta = Vec::new();
+            if let Some(agent) = non_empty_field(input, "agent") {
+                meta.push(format!("agent={agent}"));
+            }
+            if let Some(resume) = non_empty_field(input, "resume") {
+                meta.push(format!("resume={resume}"));
+            }
+            if let Some(model) = non_empty_field(input, "model") {
+                meta.push(model.to_owned());
+            } else if let Some(tier) = non_empty_field(input, "model_tier") {
+                meta.push(tier.to_owned());
+            }
+            if let Some(thinking) = non_empty_field(input, "thinking") {
+                meta.push(format!("thinking={thinking}"));
+            }
+            if input.get("background").and_then(serde_json::Value::as_bool) == Some(true) {
+                meta.push("bg".to_owned());
+            }
+            let head = if meta.is_empty() {
+                format!("⚙ task · {desc}")
+            } else {
+                format!("⚙ task · {desc} [{}]", meta.join(", "))
+            };
+            let mut out = vec![head];
+            if let Some(prompt) = non_empty_field(input, "prompt") {
+                out.push(format!("  prompt: {}", clip_preview_str(prompt, 160)));
+            }
+            out
+        }
+        _ => {
+            if let Some(obj) = input.as_object() {
+                if obj.is_empty() {
+                    return vec![canonical.to_owned()];
+                }
+                let mut kvs = Vec::new();
+                for key in ["description", "query", "url", "path", "command", "pattern", "id"] {
+                    if let Some(val) = non_empty_field(input, key) {
+                        kvs.push(format!("{key}={}", clip_preview_str(val, 60)));
+                    }
+                }
+                if !kvs.is_empty() {
+                    return vec![format!("{canonical} · {}", kvs.join(", "))];
+                }
+                let raw = serde_json::to_string(input).unwrap_or_default();
+                return vec![format!(
+                    "{canonical} · {}",
+                    clip_preview_str(&raw, TOOL_JSON_FALLBACK_MAX_CHARS)
+                )];
+            }
+            vec![canonical.to_owned()]
+        }
+    }
+}
+
+fn format_batch_result_sections(content: &str, lines: &mut Vec<String>) -> bool {
+    let mut sections: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut footer: Option<&str> = None;
+    let mut prev_blank = true;
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if prev_blank && trimmed.starts_with("## ") {
+            sections.push((trimmed.to_owned(), Vec::new()));
+        } else if let Some((_, body)) = sections.last_mut() {
+            body.push(raw_line);
+        } else {
+            return false;
+        }
+        prev_blank = trimmed.is_empty();
+    }
+    if sections.is_empty() {
+        return false;
+    }
+
+    if let Some((_, last_body)) = sections.last_mut() {
+        while last_body.last().is_some_and(|l| l.trim().is_empty()) {
+            last_body.pop();
+        }
+        if let Some(&last_line) = last_body.last() {
+            let t = last_line.trim();
+            if (t.starts_with("All ") && t.ends_with(" tools executed successfully."))
+                || (t.starts_with("Executed ") && t.ends_with(" failed."))
+            {
+                footer = last_body.pop();
+            }
+        }
+    }
+
+    // Only treat as batch multi-section output when there are 2+ sections OR an explicit batch footer.
+    if sections.len() < 2 && footer.is_none() {
+        return false;
+    }
+
+    for (idx, (heading, mut body)) in sections.into_iter().enumerate() {
+        if idx > 0 {
+            lines.push(String::new());
+        }
+        while body.last().is_some_and(|l| l.trim().is_empty()) {
+            body.pop();
+        }
+        lines.push(heading);
+        let total = body.len();
+        for l in body.into_iter().take(BATCH_RESULT_MAX_LINES_PER_SECTION) {
+            lines.push(l.to_owned());
+        }
+        if total > BATCH_RESULT_MAX_LINES_PER_SECTION {
+            lines.push(format!(
+                "… ({} more lines truncated)",
+                total - BATCH_RESULT_MAX_LINES_PER_SECTION
+            ));
+        }
+    }
+    if let Some(f) = footer {
+        lines.push(String::new());
+        lines.push(f.trim().to_owned());
+    }
+    true
+}
+
+fn preview_from_payload(event_id: EventId, payload: &serde_json::Value) -> PreviewContent {
+    let mut header = format!("Event #{event_id}");
+    let mut lines = Vec::new();
+    let mut files = Vec::new();
+
+    if let Some(arr) = payload.as_array() {
+        return compaction_preview_from_messages(event_id, None, arr);
+    }
+
+    if payload["role"].as_str().is_some() {
+        let (resolved_role, _, _, _) = message_details(payload);
+        let role_label = match resolved_role {
+            NodeRole::User => "user",
+            NodeRole::Assistant => "assistant",
+            NodeRole::System => "system",
+            NodeRole::Tool => "tool",
+        };
+        header = format!("{role_label} (#{event_id})");
+    }
+    collect_payload_files(payload, &mut files);
+    let has_display_text = if let Some(display) = payload["display_text"].as_str()
+        && !display.is_empty()
+    {
+        lines.extend(display.lines().map(str::to_owned));
+        true
+    } else {
+        false
+    };
+    if let Some(blocks) = payload["content"].as_array() {
+        let mut saw_text_block = false;
+        for block in blocks {
+            match block["type"].as_str() {
+                Some("text") => {
+                    if !has_display_text
+                        && let Some(t) = block["text"].as_str()
+                    {
+                        if saw_text_block && !t.is_empty() {
+                            lines.push(String::new());
+                        }
+                        lines.extend(t.lines().map(str::to_owned));
+                        saw_text_block = true;
+                    }
+                }
+                Some("tool_use") => {
+                    if let Some(raw_name) = block["name"].as_str() {
+                        let canonical = raw_name.strip_prefix("functions.").unwrap_or(raw_name);
+                        let input = &block["input"];
+                        if canonical == "batch"
+                            && let Some(tool_calls) =
+                                input.get("tool_calls").and_then(serde_json::Value::as_array)
+                        {
+                            if !lines.is_empty() {
+                                lines.push(String::new());
+                            }
+                            lines.push(format!("[tool] batch ({} calls)", tool_calls.len()));
+                            for (idx, entry) in tool_calls.iter().enumerate() {
+                                if let Some((child_name, child_input)) = normalize_batch_entry(entry) {
+                                    let formatted = format_tool_call_lines(&child_name, &child_input);
+                                    for (line_idx, l) in formatted.into_iter().enumerate() {
+                                        if line_idx == 0 {
+                                            lines.push(format!("{}. {l}", idx + 1));
+                                        } else {
+                                            lines.push(format!("   {l}"));
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let formatted = format_tool_call_lines(canonical, input);
+                            for (line_idx, l) in formatted.into_iter().enumerate() {
+                                if line_idx == 0 {
+                                    lines.push(format!("[tool] {l}"));
+                                } else {
+                                    lines.push(l);
+                                }
+                            }
+                        }
+                    }
+                }
+                Some("tool_result") => {
+                    if let Some(content) = block["content"].as_str()
+                        && !format_batch_result_sections(content, &mut lines)
+                    {
+                        for l in content.lines().take(20) {
+                            lines.push(l.to_owned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else if !has_display_text
+        && let Some(content) = payload["content"].as_str()
+    {
+        lines.extend(content.lines().map(str::to_owned));
+    }
+
+    PreviewContent {
+        target: PreviewTarget::Node(event_id),
+        event_id,
+        header,
+        lines,
+        files,
+    }
+}
+
+fn subagent_preview_from_parts(
+    launch_event_id: EventId,
+    tool_use_id: String,
+    label: String,
+    launch: Option<&TaskLaunch>,
+    result_text: Option<&str>,
+    transcript: Option<&[serde_json::Value]>,
+) -> PreviewContent {
+    let target = PreviewTarget::Subagent {
+        launch_event_id,
+        tool_use_id: tool_use_id.clone(),
+        label: label.clone(),
+    };
+    let title = launch.map(TaskLaunch::label).unwrap_or(label);
+    let header = format!("⚙ Subagent · {title} ({tool_use_id})");
+    let mut lines = Vec::new();
+    let mut files = Vec::new();
+
+    if let Some(task) = launch {
+        let mut meta = Vec::new();
+        if let Some(ref agent) = task.agent {
+            meta.push(format!("agent={agent}"));
+        }
+        if let Some(ref resume) = task.resume {
+            meta.push(format!("resume={resume}"));
+        }
+        if let Some(ref model) = task.model {
+            meta.push(format!("model={model}"));
+        } else if let Some(ref tier) = task.model_tier {
+            meta.push(format!("tier={tier}"));
+        }
+        if let Some(ref thinking) = task.thinking {
+            meta.push(format!("thinking={thinking}"));
+        }
+        if task.background {
+            meta.push("background=true".to_owned());
+        }
+        if !meta.is_empty() {
+            lines.push(meta.join(" · "));
+        }
+        if let Some(ref prompt) = task.prompt {
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.push("Prompt".to_owned());
+            for l in prompt.lines().take(12) {
+                lines.push(l.to_owned());
+            }
+        }
+    }
+
+    if let Some(res) = result_text
+        && !res.trim().is_empty()
+    {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("Result".to_owned());
+        for l in res.lines().take(16) {
+            lines.push(l.to_owned());
+        }
+    }
+
+    if let Some(msgs) = transcript {
+        let mut turns = 0usize;
+        let mut tool_calls = 0usize;
+        let mut last_asst: Option<Vec<String>> = None;
+        for msg in msgs {
+            collect_payload_files(msg, &mut files);
+            let summary = walk_message_tool_calls(msg);
+            tool_calls += summary.calls.len();
+            let (role, _, _, _) = message_details(msg);
+            if role == NodeRole::Assistant {
+                turns += 1;
+                let parts = extract_all_text_blocks(msg);
+                if !parts.is_empty() {
+                    last_asst = Some(parts);
+                }
+            }
+        }
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("Transcript".to_owned());
+        let turn_word = if turns == 1 { "turn" } else { "turns" };
+        let call_word = if tool_calls == 1 { "tool call" } else { "tool calls" };
+        lines.push(format!("{turns} {turn_word} · {tool_calls} {call_word}"));
+        if let Some(parts) = last_asst {
+            lines.push(String::new());
+            for part in parts {
+                for l in part.lines().take(24) {
+                    lines.push(l.to_owned());
+                }
+            }
+        }
+    }
+
+    PreviewContent {
+        target,
+        event_id: launch_event_id,
+        header,
+        lines,
+        files,
+    }
+}
+
+fn subagent_step_item_from_message(
+    launch_event_id: EventId,
+    parent_tool_id: &str,
+    step_index: usize,
+    msg: &serde_json::Value,
+) -> SubagentStepItem {
+    let (role, preview, _, _) = message_details(msg);
+    let role_tag = match role {
+        NodeRole::User => "user",
+        NodeRole::Assistant => "asst",
+        NodeRole::Tool => "tool",
+        NodeRole::System => "sys",
+    };
+    let mut content = preview_from_payload(launch_event_id, msg);
+    content.target = PreviewTarget::SubagentStep {
+        launch_event_id,
+        parent_tool_id: parent_tool_id.to_owned(),
+        step_index,
+    };
+    content.header = format!("⚙ [{role_tag}] step #{} ({parent_tool_id})", step_index + 1);
+    let short_preview = preview
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_owned();
+    SubagentStepItem {
+        parent_tool_id: parent_tool_id.to_owned(),
+        step_index,
+        role_tag,
+        preview: short_preview,
+        preview_content: content,
+    }
+}
+
+fn resolve_candidate_subagent_ids_from_store(
+    store: &SessionHistoryStore,
+    launch_event_id: EventId,
+    explicit_id: Option<&str>,
+) -> Vec<String> {
+    if let Some(id) = explicit_id
+        && !id.trim().is_empty()
+    {
+        return vec![id.to_owned()];
+    }
+    let mut candidates = Vec::new();
+    let mut push = |id: String| {
+        if !id.is_empty() && !candidates.iter().any(|existing| existing == &id) {
+            candidates.push(id);
+        }
+    };
+    let mut launch_tool_use_ids: Vec<String> = Vec::new();
+    if let Ok(launch_payload) = store.load_node_payload(launch_event_id) {
+        let summary = walk_message_tool_calls(&launch_payload);
+        for task in &summary.subagents {
+            if let Some(ref tid) = task.tool_use_id {
+                push(tid.clone());
+                launch_tool_use_ids.push(tid.clone());
+            }
+        }
+        // Also collect the parent batch tool_use.id so we can inspect its matching tool_result.
+        for block in launch_payload["content"].as_array().into_iter().flatten() {
+            if block["type"].as_str() == Some("tool_use")
+                && let Some(id) = block["id"].as_str()
+            {
+                launch_tool_use_ids.push(id.to_owned());
+            }
+        }
+    }
+
+    // Inspect the immediate tool_result child(ren) of `launch_event_id` in the tree index
+    // to extract explicit `(task <id>)` / `[agent: ... (<id>)]` / `session-<id>` IDs.
+    let tree = store.tree_index();
+    if let Some(launch_row) = tree.row_for_event(launch_event_id) {
+        for child_row in tree.children(launch_row) {
+            let child_ev = tree.rows()[child_row as usize].event_id;
+            if let Ok(child_payload) = store.load_node_payload(child_ev) {
+                for block in child_payload["content"].as_array().into_iter().flatten() {
+                    if block["type"].as_str() == Some("tool_result")
+                        && block["tool_use_id"]
+                            .as_str()
+                            .is_some_and(|tid| launch_tool_use_ids.iter().any(|l| l == tid))
+                        && let Some(content) = block["content"].as_str()
+                    {
+                        for extracted in extract_task_ids_from_text(content) {
+                            push(extracted);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    candidates
+}
+
+fn load_subagent_steps_from_store(
+    store: &SessionHistoryStore,
+    launch_event_id: EventId,
+    parent_tool_id: Option<&str>,
+) -> Result<Vec<SubagentStepItem>, String> {
+    let candidates =
+        resolve_candidate_subagent_ids_from_store(store, launch_event_id, parent_tool_id);
+    let mut steps = Vec::new();
+    for id in candidates {
+        if let Some(messages) = store
+            .load_subagent_transcript(launch_event_id, &id)
+            .map_err(|e| e.to_string())?
+        {
+            for (step_index, msg) in messages.iter().enumerate() {
+                steps.push(subagent_step_item_from_message(
+                    launch_event_id,
+                    &id,
+                    step_index,
+                    msg,
+                ));
+            }
+        }
+    }
+    Ok(steps)
+}
+
+async fn load_subagent_steps(
+    sessions_dir: std::path::PathBuf,
+    target_session_id: MakiId,
+    launch_event_id: EventId,
+    parent_tool_id: Option<String>,
+    lane: Option<crate::storage_writer::V4SessionLane>,
+) -> Result<Vec<SubagentStepItem>, String> {
+    let sessions_dir_check = sessions_dir.clone();
+    let is_v4 = spawn_blocking(move || {
+        is_journal(&sessions_dir_check, target_session_id).unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false);
+    if is_v4 && let Some(ref lane) = lane {
+        let tid = parent_tool_id.clone();
+        return lane
+            .run_store(move |store| {
+                load_subagent_steps_from_store(store, launch_event_id, tid.as_deref())
+            })
+            .await;
+    }
+
+    spawn_blocking(move || {
+        let store = SessionHistoryStore::read_only_inspect(&sessions_dir, target_session_id)
+            .map_err(|e| e.to_string())?;
+        load_subagent_steps_from_store(&store, launch_event_id, parent_tool_id.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+async fn load_subagent_preview(
+    sessions_dir: std::path::PathBuf,
+    target_session_id: MakiId,
+    launch_event_id: EventId,
+    tool_use_id: String,
+    label: String,
+    lane: Option<crate::storage_writer::V4SessionLane>,
+) -> Result<PreviewContent, String> {
+    let sessions_dir_check = sessions_dir.clone();
+    let is_v4 = spawn_blocking(move || {
+        is_journal(&sessions_dir_check, target_session_id).unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false);
+
+    let build = move |store: &SessionHistoryStore, tid: &str, lbl: &str| -> Result<PreviewContent, String> {
+        let launch_payload = store.load_node_payload(launch_event_id).ok();
+        let launch = launch_payload.as_ref().and_then(|p| {
+            let summary = walk_message_tool_calls(p);
+            summary
+                .subagents
+                .into_iter()
+                .find(|t| t.tool_use_id.as_deref() == Some(tid))
+        });
+        let mut result_text: Option<String> = None;
+        let tree = store.tree_index();
+        if let Some(launch_row) = tree.row_for_event(launch_event_id) {
+            for child_row in tree.children(launch_row) {
+                let child_ev = tree.rows()[child_row as usize].event_id;
+                if let Ok(child_payload) = store.load_node_payload(child_ev) {
+                    for block in child_payload["content"].as_array().into_iter().flatten() {
+                        if block["type"].as_str() == Some("tool_result")
+                            && block["tool_use_id"].as_str() == Some(tid)
+                            && let Some(content) = block["content"].as_str()
+                        {
+                            result_text = Some(content.to_owned());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let transcript = store
+            .load_subagent_transcript(launch_event_id, tid)
+            .map_err(|e| e.to_string())?;
+        Ok(subagent_preview_from_parts(
+            launch_event_id,
+            tid.to_owned(),
+            lbl.to_owned(),
+            launch.as_ref(),
+            result_text.as_deref(),
+            transcript.as_deref(),
+        ))
+    };
+
+    if is_v4 && let Some(ref lane) = lane {
+        let tid = tool_use_id.clone();
+        let lbl = label.clone();
+        return lane
+            .run_store(move |store| build(store, &tid, &lbl))
+            .await;
+    }
+
+    spawn_blocking(move || {
+        let store = SessionHistoryStore::read_only_inspect(&sessions_dir, target_session_id)
+            .map_err(|e| e.to_string())?;
+        build(&store, &tool_use_id, &label)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+async fn load_subagent_step_preview(
+    sessions_dir: std::path::PathBuf,
+    target_session_id: MakiId,
+    launch_event_id: EventId,
+    parent_tool_id: String,
+    step_index: usize,
+    lane: Option<crate::storage_writer::V4SessionLane>,
+) -> Result<PreviewContent, String> {
+    let sessions_dir_check = sessions_dir.clone();
+    let is_v4 = spawn_blocking(move || {
+        is_journal(&sessions_dir_check, target_session_id).unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false);
+
+    let transcript = if is_v4 && let Some(ref lane) = lane {
+        let tid = parent_tool_id.clone();
+        lane.run_store(move |store| {
+            store
+                .load_subagent_transcript(launch_event_id, &tid)
+                .map_err(|e| e.to_string())
+        })
+        .await?
+    } else {
+        let tid = parent_tool_id.clone();
+        spawn_blocking(move || {
+            load_subagent_transcript_from_dir(&sessions_dir, target_session_id, launch_event_id, &tid)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??
+    };
+
+    let msg = transcript
+        .as_deref()
+        .and_then(|msgs| msgs.get(step_index))
+        .ok_or_else(|| "subagent step not found".to_owned())?;
+    Ok(subagent_step_item_from_message(
+        launch_event_id,
+        &parent_tool_id,
+        step_index,
+        msg,
+    )
+    .preview_content)
 }
 
 fn scroll_delta(kind: MouseEventKind, lines: u32) -> i32 {
@@ -2995,6 +6273,7 @@ mod tests {
         TokenUsage, UsageLimit,
     };
     use serde_json::json;
+    use std::collections::HashMap;
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::oneshot;
@@ -3057,7 +6336,11 @@ mod tests {
                 session
             })
             .collect();
-        let selected = select_program_resume(tabs.iter(), focused).map(|session| session.id);
+        let selected = select_program_resume(
+            tabs.iter().map(|s| (s, false)),
+            focused,
+        )
+        .map(|session| session.id);
         assert_eq!(selected, expected.map(|i| tabs[i].id));
     }
 
@@ -3543,5 +6826,1318 @@ mod tests {
     ) {
         let got = normalize_key(KeyEvent::new(code, modifiers));
         assert_eq!((got.code, got.modifiers), (want_code, want_modifiers));
+    }
+
+    #[tokio::test]
+    async fn non_destructive_rewind_preserves_original_branch_and_root_checkout_keeps_session() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let (warn_tx, _warn_rx) = unbounded_channel();
+        let writer = Arc::new(StorageWriter::new(dir.clone(), warn_tx));
+
+        let open = OpenSession::fresh("test-model", "/tmp/rewind", &dir);
+        let id = open.session.id;
+        let lane = writer.open_v4_lane(V4LaneSpec {
+            id,
+            claim: open.claim.clone(),
+            cwd: "/tmp/rewind".into(),
+            model: "test-model".into(),
+            created_at: 1,
+            seed_session: None,
+            preopened_store: None,
+            initial_subagent_counts: HashMap::new(),
+        });
+        let sink = lane.sink();
+        sink.emit(HistoryOp::PushMessage {
+            message: Message::user("turn 1".into()),
+            frame: None,
+            files: vec![],
+            tools: vec![],
+        });
+        sink.emit(HistoryOp::PushMessage {
+            message: Message::user("turn 2".into()),
+            frame: None,
+            files: vec![],
+            tools: vec![],
+        });
+        sink.flush().await.unwrap();
+
+        // Non-destructive rewind before turn 2 (target = parent of event 2 = event 1).
+        let (target_after_t1, branch_t1) = lane
+            .run_store(|store| {
+                let ids = store.projected_event_ids_at(2).unwrap();
+                assert_eq!(ids, vec![Some(1), Some(2)]);
+                let parent = store.parent_of(2).unwrap();
+                assert_eq!(parent, 1);
+                let (info, _) = checkout_branch_in_store(store, MAIN_BRANCH_ID, parent).unwrap();
+                Ok((info.active_cursor, info.active_branch))
+            })
+            .await
+            .unwrap();
+        assert_eq!(target_after_t1, 1);
+        assert_ne!(branch_t1, MAIN_BRANCH_ID);
+
+        // Rewind to virtual root (parent of event 1 = 0): session and original branch stay intact.
+        let root_cursor = lane
+            .run_store(move |store| {
+                let parent = store.parent_of(1).unwrap();
+                assert_eq!(parent, ROOT_EVENT_ID);
+                let (info, at_root) = checkout_branch_in_store(store, branch_t1, parent).unwrap();
+                assert!(at_root.messages().is_empty());
+                assert!(store.has_nodes());
+                Ok(info.active_cursor)
+            })
+            .await
+            .unwrap();
+        assert_eq!(root_cursor, ROOT_EVENT_ID);
+
+        let sessions_dir = dir.path().join(SESSIONS_DIR);
+        let view = SessionHistoryStore::read_only_inspect(&sessions_dir, id).unwrap();
+        let original_future: AppSession = view.session_at(2).unwrap();
+        assert_eq!(original_future.messages().len(), 2);
+
+        drop(lane);
+        let unsaved = Arc::try_unwrap(writer)
+            .ok()
+            .unwrap()
+            .shutdown(Duration::from_secs(10))
+            .await;
+        assert!(unsaved.is_empty());
+    }
+
+    #[tokio::test]
+    async fn branch_checkout_switches_mailbox_isolation_and_atomic_summary_commit() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let (warn_tx, _warn_rx) = unbounded_channel();
+        let writer = Arc::new(StorageWriter::new(dir.clone(), warn_tx));
+
+        let open = OpenSession::fresh("test-model", "/tmp/checkout", &dir);
+        let id = open.session.id;
+        let mailbox = SessionMailbox::register(id);
+        assert!(mailbox.track("task-main-1"));
+        assert!(mailbox.incompatible_tasks_for_branch(MAIN_BRANCH_ID).is_empty());
+        assert_eq!(mailbox.incompatible_tasks_for_branch(2).len(), 1);
+
+        let lane = writer.open_v4_lane(V4LaneSpec {
+            id,
+            claim: open.claim.clone(),
+            cwd: "/tmp/checkout".into(),
+            model: "test-model".into(),
+            created_at: 1,
+            seed_session: None,
+            preopened_store: None,
+            initial_subagent_counts: HashMap::new(),
+        });
+        let sink = lane.sink();
+        sink.emit(HistoryOp::PushMessage {
+            message: Message::user("root prompt".into()),
+            frame: None,
+            files: vec![],
+            tools: vec![],
+        });
+        sink.emit(HistoryOp::PushMessage {
+            message: Message::user("branch a work".into()),
+            frame: None,
+            files: vec![],
+            tools: vec![],
+        });
+        sink.flush().await.unwrap();
+
+        // Stage summary via commit_branch_summary and commit checkout + summary atomically.
+        let draft = AgentBranchSummaryDraft {
+            text: "Branch A findings".into(),
+            destination: 1,
+            from_id: 2,
+            lca_id: 1,
+            model: "test-model".into(),
+            files: vec!["lib.rs".into()],
+            usage: Default::default(),
+            cost: None,
+        };
+        let (cap_tx, mut cap_rx) = unbounded_channel::<HistoryOp>();
+        let mut staged = History::new(Vec::new()).with_sink(maki_agent::HistorySink::new(cap_tx));
+        let _ = commit_branch_summary(&mut staged, &draft);
+        drop(staged);
+        let HistoryOp::BranchSummary {
+            from_id,
+            lca_id,
+            destination,
+            model,
+            summary_text,
+            message,
+            files,
+        } = cap_rx.recv().await.unwrap()
+        else {
+            panic!("expected BranchSummary op");
+        };
+
+        let (commit, materialized) = lane
+            .run_store(move |store| {
+                checkout_and_commit_summary_in_store(
+                    store,
+                    MAIN_BRANCH_ID,
+                    destination,
+                    from_id,
+                    lca_id,
+                    model,
+                    summary_text,
+                    &message,
+                    files,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+
+        let new_branch = commit.active_branch;
+        assert_ne!(new_branch, MAIN_BRANCH_ID);
+        let gen_after = mailbox.switch_branch(new_branch);
+        assert_eq!(mailbox.active_branch(), new_branch);
+        assert_eq!(gen_after, 1);
+
+        let sessions_dir = dir.path().join(SESSIONS_DIR);
+        let view = SessionHistoryStore::read_only_inspect(&sessions_dir, id).unwrap();
+        let projected: AppSession = view.session_at(commit.active_cursor).unwrap();
+        assert_eq!(projected.messages().len(), 2);
+        assert_eq!(materialized.messages(), projected.messages());
+
+        drop(lane);
+        let unsaved = Arc::try_unwrap(writer)
+            .ok()
+            .unwrap()
+            .shutdown(Duration::from_secs(10))
+            .await;
+        assert!(unsaved.is_empty());
+    }
+
+    fn build_test_event_loop<'t>(
+        terminal: &'t mut Tui,
+        storage: StateDir,
+        sessions: Vec<OpenSession>,
+        pick_session: bool,
+    ) -> EventLoop<'t> {
+        let model = Model::from_spec("anthropic/claude-opus-4-6").unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(QuotaProvider { usage: None });
+        let startup_slot = Arc::new(ModelSlot {
+            model: model.clone(),
+            provider,
+        });
+        let model_policy = Arc::new(ModelPolicy::default());
+        let timeouts = Timeouts::default();
+        let mut slots = ModelSlots::new(startup_slot, Arc::clone(&model_policy), timeouts);
+        let (warn_tx, warn_rx) = unbounded_channel::<String>();
+        let storage_writer = Arc::new(StorageWriter::new(storage.clone(), warn_tx.clone()));
+        let (_ui_action_tx, ui_action_rx) = unbounded_channel::<UiAction>();
+        let ui_waker = UiWaker::default();
+        let ctx = SpawnCtx {
+            storage,
+            config: AgentConfig::default(),
+            ui_config: UiConfig::default(),
+            session_defaults: SessionDefaults::default(),
+            input_history_size: 32,
+            timeouts,
+            custom_commands: Arc::from([]),
+            lua_command_reader: LuaCommandReader::empty(),
+            keymap_reader: KeymapReader::empty(),
+            hint_reader: HintReader::empty(),
+            input_rules_reader: InputRulesReader::empty(),
+            lua_event_handle: EventHandle::disconnected_for_test(),
+            mcp_handle: None,
+            mcp_config_errors: McpConfigErrors::new(std::path::PathBuf::from(".")),
+            available_models: Arc::new(ArcSwapOption::empty()),
+            picker_memory: Arc::new(PickerMemory::default()),
+            storage_writer,
+            model_policy,
+            trust: TrustState::Inert,
+            host_prompt: Arc::new(HostPrompt::default()),
+        };
+        let mut runtimes: Vec<SessionRuntime> = sessions
+            .into_iter()
+            .map(|open| {
+                let (slot, _) = slots.get_or_fallback(&open.session.model);
+                ctx.spawn_runtime(open, slot)
+            })
+            .collect();
+        if pick_session {
+            runtimes[0].app.pending_actions.push(Action::OpenSessionSearch {
+                select_latest_stored: true,
+            });
+        }
+        let (tree_tx, tree_rx) = unbounded_channel::<TreeWorkResult>();
+        let models_fetched = Arc::new(Notify::new());
+        let bg_task = AbortOnDropHandle::new(tokio::spawn(async {}));
+        EventLoop {
+            terminal,
+            sessions: runtimes,
+            focused: 0,
+            last_focus: None,
+            last_mode: InputMode::Insert,
+            focus: Focus::default(),
+            notifier: None,
+            program_status: None,
+            program_resume: None,
+            ctx,
+            slots,
+            input: InputReader::paused_for_test(),
+            warn_rx,
+            warn_tx,
+            models_fetched,
+            ui_action_rx,
+            ui_waker,
+            pack: None,
+            opening: None,
+            queued_focus: VecDeque::new(),
+            waiting: SlotWaiters::default(),
+            stored_writes: TaskTracker::new(),
+            cwd_lost: false,
+            tree_tx,
+            tree_rx,
+            summary_cancel: None,
+            pending_summary_draft: None,
+            deep_search_cancel: None,
+            session_search_open_gen: 0,
+            _model_fetch_task: bg_task,
+        }
+    }
+
+    async fn pump_tree_work(el: &mut EventLoop<'_>, mut done: impl FnMut(&EventLoop<'_>) -> bool) {
+        for _ in 0..64 {
+            let _ = el.tick();
+            if done(el) {
+                return;
+            }
+            match timeout(Duration::from_secs(5), el.tree_rx.recv()).await {
+                Ok(Some(work)) => el.handle_tree_work(work),
+                Ok(None) => panic!("tree_rx closed before condition was satisfied"),
+                Err(_) => panic!("timed out waiting for tree work"),
+            }
+        }
+        assert!(done(el), "condition not satisfied within 64 tree_work steps");
+    }
+
+    #[tokio::test]
+    async fn session_search_ctrl_p_deep_search_cancel_and_read_only_inspect() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let sessions_dir = dir.path().join(SESSIONS_DIR);
+        let here = std::env::current_dir().unwrap();
+        let here_str = here.to_string_lossy().into_owned();
+
+        // Create a stored v4 session claimed by "another process" (we keep its claim alive!)
+        // in a DIFFERENT cwd to prove InspectNode & OpenTreeAt stay strictly read-only,
+        // never change process cwd, and never steal another process's SessionClaim.
+        let other_claim = SessionClaim::fresh(&dir);
+        let other_id = other_claim.id();
+        let mut other_store = SessionHistoryStore::open_claimed(
+            &sessions_dir,
+            other_claim.clone(),
+            &here_str,
+            "anthropic/claude-opus-4-6",
+            100,
+        )
+        .unwrap();
+        other_store
+            .apply_ops(|tx| {
+                let msg = serde_json::to_vec(&Message::user("quantum_widget_token".into()))?;
+                let payload = tx.write_payload(&msg)?;
+                tx.append(maki_storage::journal::JournalRecord::Message {
+                    id: 1,
+                    parent_id: ROOT_EVENT_ID,
+                    branch_id: MAIN_BRANCH_ID,
+                    ts: 1000,
+                    role: maki_storage::journal::NodeRole::User,
+                    flags: Default::default(),
+                    frame_id: 0,
+                    preview: "quantum_widget_token".into(),
+                    payload,
+                    files: vec![],
+                    tools: vec![],
+                })
+            })
+            .unwrap();
+        // Hold `other_store` (and its `SessionClaim`) open for the whole test!
+
+        let live_open = OpenSession::fresh("anthropic/claude-opus-4-6", &here_str, &dir);
+        let mut terminal = ratatui::Terminal::new(crate::backend::Vs16SafeBackend(
+            ratatui::backend::CrosstermBackend::new(std::io::stdout()),
+        ))
+        .unwrap();
+        let mut el = build_test_event_loop(&mut terminal, dir.clone(), vec![live_open], false);
+
+        // Press Ctrl+P -> emits OpenSessionSearch -> auto-rebuilds missing catalog.jsonl -> opens modal.
+        let actions = el
+            .focused_app()
+            .update(Msg::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::OpenSessionSearch {
+                select_latest_stored: false
+            }]
+        ));
+        el.dispatch(el.focused, actions);
+        pump_tree_work(&mut el, |el| el.sessions[el.focused].app.session_search_modal.is_open())
+            .await;
+        assert!(catalog_path(&sessions_dir).exists());
+
+        // Type query and press Ctrl+G to trigger streaming deep search.
+        for ch in "quantum_widget_token".chars() {
+            let a = el.focused_app().update(Msg::Key(KeyEvent::from(KeyCode::Char(ch))));
+            el.dispatch(el.focused, a);
+        }
+        let deep_actions = el
+            .focused_app()
+            .update(Msg::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)));
+        el.dispatch(el.focused, deep_actions);
+        assert!(el.deep_search_cancel.is_some());
+
+        // Wait until streaming deep search finishes and delivers hits.
+        pump_tree_work(&mut el, |el| {
+            let m = &el.sessions[el.focused].app.session_search_modal;
+            m.is_deep_search_active() && m.visible_row_count() >= 2 && el.deep_search_cancel.is_none()
+        })
+        .await;
+
+        // Move down from session header (row 0) to hit (row 1) and press Enter -> InspectNode.
+        let down = el.focused_app().update(Msg::Key(KeyEvent::from(KeyCode::Down)));
+        el.dispatch(el.focused, down);
+        let inspect = el.focused_app().update(Msg::Key(KeyEvent::from(KeyCode::Enter)));
+        el.dispatch(el.focused, inspect);
+
+        // TreeNavigator opens in read-only mode on the claimed session WITHOUT changing cwd or closing search modal.
+        pump_tree_work(&mut el, |el| el.sessions[el.focused].app.tree_navigator.is_open()).await;
+        assert!(el.sessions[el.focused].app.tree_navigator.is_read_only());
+        assert!(el.sessions[el.focused].app.session_search_modal.is_open());
+        assert_eq!(std::env::current_dir().unwrap(), here);
+        assert_eq!(el.sessions.len(), 1);
+
+        // Esc closes read-only preview and returns cleanly to preserved SessionSearchModal.
+        // (First Esc exits full_preview, second Esc closes TreeNavigator.)
+        let esc1 = el.focused_app().update(Msg::Key(KeyEvent::from(KeyCode::Esc)));
+        el.dispatch(el.focused, esc1);
+        let esc2 = el.focused_app().update(Msg::Key(KeyEvent::from(KeyCode::Esc)));
+        el.dispatch(el.focused, esc2);
+        assert!(!el.sessions[el.focused].app.tree_navigator.is_open());
+        assert!(el.sessions[el.focused].app.session_search_modal.is_open());
+
+        // Start another deep search and verify Esc cancels the active CancellationToken.
+        let deep2 = el
+            .focused_app()
+            .update(Msg::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)));
+        el.dispatch(el.focused, deep2);
+        let deep3 = el
+            .focused_app()
+            .update(Msg::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)));
+        el.dispatch(el.focused, deep3);
+        let token = el.deep_search_cancel.as_ref().map(|(_, t)| t.clone());
+        let esc_cancel = el.focused_app().update(Msg::Key(KeyEvent::from(KeyCode::Esc)));
+        el.dispatch(el.focused, esc_cancel);
+        if let Some(t) = token {
+            assert!(t.is_cancelled());
+        }
+        assert!(el.deep_search_cancel.is_none());
+
+        drop(other_store);
+        let _ = el.shutdown().await;
+        assert!(other_id != MakiId::generate());
+    }
+
+    #[tokio::test]
+    async fn bare_resume_opens_native_session_search_with_latest_stored_selected() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let here = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+
+        // Save a stored session in current cwd.
+        let stored_open = OpenSession::fresh("anthropic/claude-opus-4-6", &here, &dir);
+        let stored_id = stored_open.session.id;
+        let mut stored = stored_open.session;
+        stored.push_message(Message::user("saved earlier".into()));
+        stored_open.claim.persist(&stored).unwrap();
+        drop(stored_open.claim);
+
+        // Start fresh blank tab with pick_session = true (bare `-r`).
+        let blank = OpenSession::fresh("anthropic/claude-opus-4-6", &here, &dir);
+        let blank_id = blank.session.id;
+        let mut terminal = ratatui::Terminal::new(crate::backend::Vs16SafeBackend(
+            ratatui::backend::CrosstermBackend::new(std::io::stdout()),
+        ))
+        .unwrap();
+        let mut el = build_test_event_loop(&mut terminal, dir, vec![blank], true);
+
+        pump_tree_work(&mut el, |el| el.sessions[el.focused].app.session_search_modal.is_open())
+            .await;
+        assert_ne!(
+            el.sessions[el.focused].app.session_search_modal.selected_session_id(),
+            Some(blank_id)
+        );
+        assert_eq!(
+            el.sessions[el.focused].app.session_search_modal.selected_session_id(),
+            Some(stored_id)
+        );
+        let _ = el.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn compaction_history_overlay_loads_v4_and_legacy_archives_without_mutating_live_history() {
+        use crate::components::history_overlay::HISTORY_BANNER_PREFIX;
+        use maki_storage::frame::StoredFrame;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let here = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+
+        // 1) V4 session with pre-compaction messages + compaction record.
+        let open = OpenSession::fresh("anthropic/claude-opus-4-6", &here, &dir);
+        let mut terminal = ratatui::Terminal::new(crate::backend::Vs16SafeBackend(
+            ratatui::backend::CrosstermBackend::new(std::io::stdout()),
+        ))
+        .unwrap();
+        let mut el = build_test_event_loop(&mut terminal, dir.clone(), vec![open], false);
+
+        let sink = el.focused_app().history_sink().unwrap();
+        sink.emit(HistoryOp::PushMessage {
+            message: Message::user("v4 pre-compaction user turn".into()),
+            frame: None,
+            files: vec![],
+            tools: vec![],
+        });
+        sink.emit(HistoryOp::Compaction {
+            reason: maki_agent::CompactReason::Manual,
+            frame: Arc::new(StoredFrame::new("sys".into(), "fp".into(), None, vec![])),
+            head: vec![maki_agent::ContextRewriteItem {
+                origin_index: None,
+                unchanged: false,
+                message: Message::user("compacted summary".into()),
+            }],
+            tail: vec![],
+            carry_from: 0,
+            lead: 1,
+            tokens_before: 148_000,
+            tokens_after: 23_000,
+        });
+        sink.flush().await.unwrap();
+
+        let live_before = el.focused_app().state.session.messages().to_vec();
+
+        // Trigger `/history` command.
+        let actions = el.focused_app().execute_command(
+            crate::components::command::ParsedCommand {
+                name: "/history".into(),
+                args: String::new(),
+                bang: false,
+            },
+            0,
+        );
+        el.dispatch(el.focused, actions);
+
+        pump_tree_work(&mut el, |el| {
+            let ov = &el.sessions[el.focused].app.history_overlay;
+            ov.is_open() && ov.loaded_message_count() > 0
+        })
+        .await;
+
+        // Render and verify sticky banner + pre-compaction message.
+        let mut test_term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        test_term
+            .draw(|frame| {
+                el.focused_app().view(frame);
+            })
+            .unwrap();
+        let screen: String = test_term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains(HISTORY_BANNER_PREFIX), "{screen}");
+        assert!(screen.contains("v4 pre-compaction user turn"), "{screen}");
+
+        // Esc closes overlay cleanly without mutating live History.
+        let esc = el.focused_app().update(Msg::Key(KeyEvent::from(KeyCode::Esc)));
+        el.dispatch(el.focused, esc);
+        assert!(!el.focused_app().history_overlay.is_open());
+        assert_eq!(el.focused_app().state.session.messages(), live_before.as_slice());
+        let _ = el.shutdown().await;
+
+        // 2) Legacy archived session: create archive window by writing longer transcript then compacting.
+        let legacy_tmp = TempDir::new().unwrap();
+        let legacy_dir = StateDir::from_path(legacy_tmp.path().to_path_buf());
+        let mut legacy_open = OpenSession::fresh("anthropic/claude-opus-4-6", &here, &legacy_dir);
+        legacy_open
+            .session
+            .push_message(Message::user("legacy archived turn 1".into()));
+        legacy_open
+            .session
+            .push_message(Message::user("legacy archived turn 2".into()));
+        legacy_open.claim.persist(&legacy_open.session).unwrap();
+        // Rewrite with fewer messages (simulating compaction rewrite) -> seals archive #1.
+        legacy_open
+            .session
+            .replace_messages(vec![Message::user("legacy summary only".into())]);
+        legacy_open.claim.persist(&legacy_open.session).unwrap();
+
+        let mut terminal2 = ratatui::Terminal::new(crate::backend::Vs16SafeBackend(
+            ratatui::backend::CrosstermBackend::new(std::io::stdout()),
+        ))
+        .unwrap();
+        let mut el2 = build_test_event_loop(&mut terminal2, legacy_dir, vec![legacy_open], false);
+        // Simulate clicking a compaction divider via ClickOutcome::OpenHistory.
+        el2.focused_app()
+            .handle_click_outcome(crate::components::messages::ClickOutcome::OpenHistory);
+        pump_tree_work(&mut el2, |el| {
+            let ov = &el.sessions[el.focused].app.history_overlay;
+            ov.is_open() && ov.loaded_message_count() == 2
+        })
+        .await;
+        assert_eq!(el2.focused_app().state.session.messages().len(), 1);
+        let _ = el2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn summary_confirm_preserves_reviewed_draft_and_esc_cancels() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let here = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+
+        let open = OpenSession::fresh("anthropic/claude-opus-4-6", &here, &dir);
+        let mut terminal = ratatui::Terminal::new(crate::backend::Vs16SafeBackend(
+            ratatui::backend::CrosstermBackend::new(std::io::stdout()),
+        ))
+        .unwrap();
+        let mut el = build_test_event_loop(&mut terminal, dir, vec![open], false);
+
+        let sink = el.focused_app().history_sink().unwrap();
+        sink.emit(HistoryOp::PushMessage {
+            message: Message::user("turn 1".into()),
+            frame: None,
+            files: vec![],
+            tools: vec![],
+        });
+        sink.emit(HistoryOp::PushMessage {
+            message: Message::user("turn 2".into()),
+            frame: None,
+            files: vec![],
+            tools: vec![],
+        });
+        sink.flush().await.unwrap();
+
+        // Track an incompatible background task on the current branch.
+        assert!(el.sessions[el.focused].handles.mailbox().track("bg-task-1"));
+
+        // Open tree navigator and move into SummaryReview with an edited draft.
+        let open_actions = el.focused_app().execute_command(
+            crate::components::command::ParsedCommand {
+                name: "/tree".into(),
+                args: String::new(),
+                bang: false,
+            },
+            0,
+        );
+        el.dispatch(el.focused, open_actions);
+        pump_tree_work(&mut el, |el| el.sessions[el.focused].app.tree_navigator.is_open()).await;
+
+        let nav = &mut el.sessions[el.focused].app.tree_navigator;
+        nav.handle_key(KeyEvent::from(KeyCode::Enter)); // popover
+        nav.handle_key(KeyEvent::from(KeyCode::Down)); // Jump + summary
+        let req = nav.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(
+            req,
+            crate::components::tree_navigator::TreeNavAction::RequestBranchSummary { .. }
+        ));
+        let reviewed = UiBranchSummaryDraft {
+            from: 2,
+            target: 1,
+            branch_id: MAIN_BRANCH_ID,
+            lca: Some(1),
+            summary: "Carefully reviewed summary".to_owned(),
+            files: vec!["src/lib.rs".to_owned()],
+            model: "test-model".to_owned(),
+            instructions: None,
+            restore_prompt_from: None,
+        };
+        nav.set_summary_draft(reviewed.clone());
+
+        // First Enter: triggers confirmation notice, keeps navigator open with reviewed draft.
+        let first_actions = el.focused_app().update(Msg::Key(KeyEvent::from(KeyCode::Enter)));
+        el.dispatch(el.focused, first_actions);
+        pump_tree_work(&mut el, |el| {
+            !el.sessions[el.focused].app.checkout_in_flight
+                && el.sessions[el.focused].app.pending_summary_confirm.is_some()
+        })
+        .await;
+        assert!(el.focused_app().tree_navigator.is_open());
+        assert_eq!(
+            el.focused_app().pending_summary_confirm.as_ref(),
+            Some(&reviewed)
+        );
+
+        // Esc cancels confirmation cleanly without committing.
+        let esc_actions = el.focused_app().update(Msg::Key(KeyEvent::from(KeyCode::Esc)));
+        el.dispatch(el.focused, esc_actions);
+        assert!(el.focused_app().pending_summary_confirm.is_none());
+
+        // Re-enter SummaryReview and confirm twice: second Enter commits the exact reviewed draft!
+        let nav = &mut el.sessions[el.focused].app.tree_navigator;
+        nav.handle_key(KeyEvent::from(KeyCode::Enter));
+        nav.handle_key(KeyEvent::from(KeyCode::Down));
+        nav.handle_key(KeyEvent::from(KeyCode::Enter));
+        nav.set_summary_draft(reviewed.clone());
+
+        let first = el.focused_app().update(Msg::Key(KeyEvent::from(KeyCode::Enter)));
+        el.dispatch(el.focused, first);
+        pump_tree_work(&mut el, |el| {
+            !el.sessions[el.focused].app.checkout_in_flight
+                && el.sessions[el.focused].app.pending_summary_confirm.is_some()
+        })
+        .await;
+
+        let second = el.focused_app().update(Msg::Key(KeyEvent::from(KeyCode::Enter)));
+        el.dispatch(el.focused, second);
+        pump_tree_work(&mut el, |el| {
+            !el.sessions[el.focused].app.checkout_in_flight
+                && el.sessions[el.focused].app.state.active_branch != MAIN_BRANCH_ID
+        })
+        .await;
+
+        assert!(!el.focused_app().tree_navigator.is_open());
+        assert_eq!(el.focused_app().state.session.messages().len(), 2);
+        let summary_text = el.focused_app().state.session.messages()[1]
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                maki_providers::ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(
+            summary_text.contains("Carefully reviewed summary"),
+            "{summary_text}"
+        );
+
+        let _ = el.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tree_fork_repairs_dangling_tool_call_before_seeding() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let here = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+
+        let open = OpenSession::fresh("anthropic/claude-opus-4-6", &here, &dir);
+        let mut terminal = ratatui::Terminal::new(crate::backend::Vs16SafeBackend(
+            ratatui::backend::CrosstermBackend::new(std::io::stdout()),
+        ))
+        .unwrap();
+        let mut el = build_test_event_loop(&mut terminal, dir.clone(), vec![open], false);
+
+        let sink = el.focused_app().history_sink().unwrap();
+        sink.emit(HistoryOp::PushMessage {
+            message: Message::user("run bash".into()),
+            frame: None,
+            files: vec![],
+            tools: vec![],
+        });
+        let dangling_call = Message {
+            role: maki_providers::Role::Assistant,
+            content: vec![maki_providers::ContentBlock::tool_use(
+                "fork_call_1",
+                "bash",
+                serde_json::json!({"cmd": "echo hi"}),
+            )],
+            ..Default::default()
+        };
+        sink.emit(HistoryOp::PushMessage {
+            message: dangling_call,
+            frame: None,
+            files: vec![],
+            tools: vec!["bash".into()],
+        });
+        sink.flush().await.unwrap();
+
+        el.start_tree_fork(el.focused, 2, MAIN_BRANCH_ID, None);
+        pump_tree_work(&mut el, |el| el.sessions.len() == 2).await;
+
+        let forked_app = el.focused_app();
+        let forked_id = forked_app.state.session.id;
+        // In-memory forked session MUST contain the synthetic ToolResult repair.
+        let mem_msgs = forked_app.state.session.messages().to_vec();
+        assert_eq!(mem_msgs.len(), 3);
+        assert!(mem_msgs[2].content.iter().any(|b| matches!(
+            b,
+            maki_providers::ContentBlock::ToolResult { tool_use_id, is_error: true, .. }
+                if tool_use_id == "fork_call_1"
+        )));
+
+        // Flush the seeded v4 journal and verify disk matches memory 100%.
+        forked_app.v4_lane.as_ref().unwrap().flush().await.unwrap();
+        let sessions_dir = dir.path().join(SESSIONS_DIR);
+        let store = SessionHistoryStore::read_only_inspect(&sessions_dir, forked_id).unwrap();
+        let disk_session: AppSession = store
+            .session_at(store.commit_info().active_cursor)
+            .unwrap();
+        assert_eq!(disk_session.messages(), mem_msgs.as_slice());
+
+        let _ = el.shutdown().await;
+    }
+
+    #[test]
+    fn preview_from_payload_uses_resolved_role_header() {
+        let tool_payload = json!({
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "## bash output"}]
+        });
+        let tool_preview = preview_from_payload(2548, &tool_payload);
+        assert_eq!(tool_preview.header, "tool (#2548)");
+
+        let sys_payload = json!({
+            "role": "user",
+            "kind": "context_update",
+            "facts": {},
+            "content": [{"type": "text", "text": "mode updated"}]
+        });
+        let sys_preview = preview_from_payload(2549, &sys_payload);
+        assert_eq!(sys_preview.header, "system (#2549)");
+
+        let user_payload = json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "hello"}]
+        });
+        let user_preview = preview_from_payload(2550, &user_payload);
+        assert_eq!(user_preview.header, "user (#2550)");
+
+        // Multiple text blocks are ALL included (not truncated after the first block).
+        let multi_text = json!({
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "First paragraph"},
+                {"type": "text", "text": "Second paragraph"}
+            ]
+        });
+        let multi_preview = preview_from_payload(2551, &multi_text);
+        let joined = multi_preview.lines.join("\n");
+        assert!(joined.contains("First paragraph"), "{joined}");
+        assert!(joined.contains("Second paragraph"), "{joined}");
+    }
+
+    #[test]
+    fn turn_preview_renders_you_tools_and_final_assistant_or_no_final_response() {
+        let payloads = vec![
+            (
+                10,
+                json!({
+                    "role": "user",
+                    "content": [{"type": "text", "text": "Fix the cache bug\nwith full tests"}]
+                }),
+            ),
+            (
+                11,
+                json!({
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Let me inspect."},
+                        {"type": "tool_use", "id": "t1", "name": "read", "input": {"path": "src/cache.rs"}},
+                        {"type": "tool_use", "id": "t2", "name": "read", "input": {"path": "src/lib.rs"}},
+                        {"type": "tool_use", "id": "t3", "name": "edit", "input": {"file_path": "src/cache.rs"}}
+                    ]
+                }),
+            ),
+            (
+                12,
+                json!({
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]
+                }),
+            ),
+            (
+                13,
+                json!({
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Fixed the cache bug."},
+                        {"type": "text", "text": "All tests pass."}
+                    ]
+                }),
+            ),
+        ];
+        let preview = turn_preview_from_payloads(10, 13, &payloads);
+        assert_eq!(preview.target, PreviewTarget::Turn { start: 10, tip: 13 });
+        assert_eq!(preview.files, vec!["src/cache.rs", "src/lib.rs"]);
+        let body = preview.lines.join("\n");
+        assert!(body.contains("You\nFix the cache bug\nwith full tests"), "{body}");
+        assert!(body.contains("Tools\n3 calls · read ×2 · edit ×1"), "{body}");
+        assert!(
+            body.contains("Assistant\nFixed the cache bug.\n\nAll tests pass."),
+            "{body}"
+        );
+
+        // Interrupted / tool-only turn with no final assistant text renders "No final response".
+        let interrupted = vec![
+            (
+                20,
+                json!({
+                    "role": "user",
+                    "content": [{"type": "text", "text": "Run slow command"}]
+                }),
+            ),
+            (
+                21,
+                json!({
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "t1", "name": "bash", "input": {"cmd": "sleep 99"}}
+                    ]
+                }),
+            ),
+        ];
+        let interrupted_preview = turn_preview_from_payloads(20, 21, &interrupted);
+        let interrupted_body = interrupted_preview.lines.join("\n");
+        assert!(interrupted_body.contains("Tools\n1 call · bash ×1"), "{interrupted_body}");
+        assert!(
+            interrupted_body.contains("Assistant\nNo final response"),
+            "{interrupted_body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_preview_loads_full_summary_for_native_v4_head_and_legacy_empty_head() {
+        use maki_storage::journal::{ContextItemRef, JournalRecord, JournalWriter, NodeFlags};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join(SESSIONS_DIR);
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+
+        // Case 1: Native v4 compaction with non-empty `head` referencing an `Existing` event + Transformed summary.
+        let native_id = MakiId::generate();
+        let mut writer = JournalWriter::open_or_recover(
+            &sessions_dir,
+            native_id,
+            "/tmp/project",
+            "test-model",
+            1_770_000_000,
+        )
+        .unwrap();
+        let mut tx = writer.begin_tx();
+        let p_q = tx
+            .write_payload(
+                &serde_json::to_vec(&json!({
+                    "role": "user",
+                    "content": [{"type": "text", "text": COMPACTION_SUMMARY_QUESTION}]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let p_existing = tx
+            .write_payload(
+                &serde_json::to_vec(&json!({
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Part 1 of native compaction summary"}]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let p_transformed = tx
+            .write_payload(
+                &serde_json::to_vec(&json!({
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Part 2 of native compaction summary (full text)"}]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        tx.append(JournalRecord::Message {
+            id: 1,
+            parent_id: ROOT_EVENT_ID,
+            branch_id: MAIN_BRANCH_ID,
+            ts: 1,
+            role: NodeRole::Assistant,
+            flags: NodeFlags::default(),
+            frame_id: 0,
+            preview: "Part 1".into(),
+            payload: p_existing,
+            files: vec![],
+            tools: vec![],
+        })
+        .unwrap();
+        tx.append(JournalRecord::Compaction {
+            id: 2,
+            parent_id: 1,
+            branch_id: MAIN_BRANCH_ID,
+            ts: 2,
+            source_tip: 1,
+            reason: "manual".into(),
+            frame_id: 0,
+            head: vec![
+                ContextItemRef::Transformed {
+                    origin: None,
+                    payload: p_q,
+                },
+                ContextItemRef::Existing(1),
+                ContextItemRef::Transformed {
+                    origin: None,
+                    payload: p_transformed,
+                },
+            ],
+            tail: vec![],
+            carry_from: 0,
+            lead: 3,
+            tokens_before: 1000,
+            tokens_after: 200,
+            preview: "Compacted".into(),
+        })
+        .unwrap();
+        tx.commit().unwrap();
+
+        let (native_idx, _) = TreeIndex::open_or_build_fast(&sessions_dir, native_id, true).unwrap();
+        let native_data =
+            TreeViewData::from_tree_index(&native_idx, 2, MAIN_BRANCH_ID, 1_770_000_000);
+        let native_preview = load_compaction_preview(
+            sessions_dir.clone(),
+            native_id,
+            2,
+            None,
+            native_data.journal_span(2),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let native_body = native_preview.lines.join("\n");
+        assert!(!native_body.contains(COMPACTION_SUMMARY_QUESTION), "{native_body}");
+        assert!(
+            native_body.contains("Part 1 of native compaction summary"),
+            "{native_body}"
+        );
+        assert!(
+            native_body.contains("Part 2 of native compaction summary (full text)"),
+            "{native_body}"
+        );
+
+        // Case 2: Legacy-migrated compaction with empty `head: []` followed by synthetic Q/A pair.
+        let legacy_id = MakiId::generate();
+        let mut lwriter = JournalWriter::open_or_recover(
+            &sessions_dir,
+            legacy_id,
+            "/tmp/project",
+            "test-model",
+            1_770_000_000,
+        )
+        .unwrap();
+        let mut ltx = lwriter.begin_tx();
+        let lp_q = ltx
+            .write_payload(
+                &serde_json::to_vec(&json!({
+                    "role": "user",
+                    "content": [{"type": "text", "text": COMPACTION_SUMMARY_QUESTION}]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let lp_sum = ltx
+            .write_payload(
+                &serde_json::to_vec(&json!({
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Legacy full summary paragraph 1\nLegacy full summary paragraph 2"}]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        ltx.append(JournalRecord::Compaction {
+            id: 1,
+            parent_id: ROOT_EVENT_ID,
+            branch_id: MAIN_BRANCH_ID,
+            ts: 1,
+            source_tip: ROOT_EVENT_ID,
+            reason: "window".into(),
+            frame_id: 0,
+            head: vec![],
+            tail: vec![],
+            carry_from: 0,
+            lead: 0,
+            tokens_before: 0,
+            tokens_after: 0,
+            preview: "Context window".into(),
+        })
+        .unwrap();
+        ltx.append(JournalRecord::Message {
+            id: 2,
+            parent_id: 1,
+            branch_id: MAIN_BRANCH_ID,
+            ts: 2,
+            role: NodeRole::User,
+            flags: NodeFlags::default(),
+            frame_id: 0,
+            preview: COMPACTION_SUMMARY_QUESTION.into(),
+            payload: lp_q,
+            files: vec![],
+            tools: vec![],
+        })
+        .unwrap();
+        ltx.append(JournalRecord::Message {
+            id: 3,
+            parent_id: 2,
+            branch_id: MAIN_BRANCH_ID,
+            ts: 3,
+            role: NodeRole::Assistant,
+            flags: NodeFlags::default(),
+            frame_id: 0,
+            preview: "Legacy full summary".into(),
+            payload: lp_sum,
+            files: vec![],
+            tools: vec![],
+        })
+        .unwrap();
+        ltx.commit().unwrap();
+
+        let (legacy_idx, _) = TreeIndex::open_or_build_fast(&sessions_dir, legacy_id, true).unwrap();
+        let legacy_data =
+            TreeViewData::from_tree_index(&legacy_idx, 3, MAIN_BRANCH_ID, 1_770_000_000);
+        let legacy_preview = load_compaction_preview(
+            sessions_dir,
+            legacy_id,
+            1,
+            Some(3),
+            legacy_data.journal_span(1),
+            legacy_data.journal_span(3),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            legacy_preview.target,
+            PreviewTarget::Compaction {
+                id: 1,
+                summary_id: Some(3),
+            }
+        );
+        let legacy_body = legacy_preview.lines.join("\n");
+        assert!(
+            legacy_body.contains("Legacy full summary paragraph 1\nLegacy full summary paragraph 2"),
+            "{legacy_body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn before_boundary_restores_full_prompt_for_jump_root_summary_and_fork() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let here = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+
+        let open = OpenSession::fresh("anthropic/claude-opus-4-6", &here, &dir);
+        let mut terminal = ratatui::Terminal::new(crate::backend::Vs16SafeBackend(
+            ratatui::backend::CrosstermBackend::new(std::io::stdout()),
+        ))
+        .unwrap();
+        let mut el = build_test_event_loop(&mut terminal, dir, vec![open], false);
+
+        // Make the first prompt > 300 chars so truncation to 240-char preview would be caught!
+        let long_prompt = format!("First long prompt: {}", "abcdefghij".repeat(35));
+        let second_prompt = format!("Second long prompt: {}", "klmnopqrst".repeat(35));
+        let sink = el.focused_app().history_sink().unwrap();
+        sink.emit(HistoryOp::PushMessage {
+            message: Message::user(long_prompt.clone()),
+            frame: None,
+            files: vec![],
+            tools: vec![],
+        });
+        sink.emit(HistoryOp::PushMessage {
+            message: Message {
+                role: maki_providers::Role::Assistant,
+                content: vec![maki_providers::ContentBlock::Text {
+                    text: "First answer".into(),
+                }],
+                ..Default::default()
+            },
+            frame: None,
+            files: vec![],
+            tools: vec![],
+        });
+        sink.emit(HistoryOp::PushMessage {
+            message: Message::user(second_prompt.clone()),
+            frame: None,
+            files: vec![],
+            tools: vec![],
+        });
+        sink.emit(HistoryOp::PushMessage {
+            message: Message {
+                role: maki_providers::Role::Assistant,
+                content: vec![maki_providers::ContentBlock::Text {
+                    text: "Second answer".into(),
+                }],
+                ..Default::default()
+            },
+            frame: None,
+            files: vec![],
+            tools: vec![],
+        });
+        sink.flush().await.unwrap();
+
+        // 1) Fork Before second turn (#3 -> parent #2) pre-fills full untruncated second_prompt in new tab!
+        el.start_tree_fork(el.focused, 2, MAIN_BRANCH_ID, Some(3));
+        pump_tree_work(&mut el, |el| el.sessions.len() == 2).await;
+        assert_eq!(el.focused_app().input_box.buffer.value(), second_prompt);
+        assert_eq!(el.focused_app().state.session.messages().len(), 2);
+
+        // Return focus to tab 0 for Jump + Summary and JumpClean-to-ROOT tests.
+        el.set_focused(0);
+
+        // 2) AcceptBranchSummary with restore_prompt_from = Some(3) (Before turn 2 -> target #2) restores second_prompt!
+        let draft_before = UiBranchSummaryDraft {
+            from: 4,
+            target: 2,
+            branch_id: MAIN_BRANCH_ID,
+            lca: Some(2),
+            summary: "Summary before turn 2".to_owned(),
+            files: vec![],
+            model: "test-model".to_owned(),
+            instructions: None,
+            restore_prompt_from: Some(3),
+        };
+        el.accept_branch_summary(el.focused, draft_before, true);
+        pump_tree_work(&mut el, |el| !el.sessions[0].app.checkout_in_flight).await;
+        assert_eq!(el.sessions[0].app.input_box.buffer.value(), second_prompt);
+
+        // 3) JumpClean Before the VERY FIRST turn (#1 -> target ROOT_EVENT_ID = 0) checks out empty
+        //    context cleanly without deleting the session and restores full untruncated long_prompt!
+        el.start_tree_checkout(el.focused, ROOT_EVENT_ID, MAIN_BRANCH_ID, Some(1), true);
+        pump_tree_work(&mut el, |el| {
+            !el.sessions[0].app.checkout_in_flight && el.sessions[0].app.state.active_cursor == ROOT_EVENT_ID
+        })
+        .await;
+        assert_eq!(el.sessions[0].app.state.active_cursor, ROOT_EVENT_ID);
+        assert!(el.sessions[0].app.state.session.messages().is_empty());
+        assert_eq!(el.sessions[0].app.input_box.buffer.value(), long_prompt);
+
+        let _ = el.shutdown().await;
+    }
+
+    #[test]
+    fn preview_from_payload_expands_batch_tools_and_truncates_batch_result_sections() {
+        let batch_payload = json!({
+            "role": "assistant",
+            "content": [{
+                "type": "tool_use",
+                "id": "call_b",
+                "name": "batch",
+                "input": {
+                    "tool_calls": [
+                        {"tool": "bash", "parameters": {"description": "Run tests", "command": "cargo test"}},
+                        {"tool": "task", "description": "Investigate decoder", "model": "gpt-6.3-astra", "background": true, "prompt": "Check frames"},
+                        {"tool": "read", "path": "src/foo.rs", "offset": 1, "limit": 80}
+                    ]
+                }
+            }]
+        });
+        let preview = preview_from_payload(42, &batch_payload);
+        let joined = preview.lines.join("\n");
+        assert!(joined.contains("1. bash · Run tests: cargo test"), "{joined}");
+        assert!(
+            joined.contains("2. ⚙ task · Investigate decoder [gpt-6.3-astra, bg]"),
+            "{joined}"
+        );
+        assert!(joined.contains("3. read · src/foo.rs:1-80"), "{joined}");
+        assert!(preview.files.contains(&"src/foo.rs".to_owned()));
+
+        // Standalone tool argument formatting (grep).
+        let grep_payload = json!({
+            "role": "assistant",
+            "content": [{
+                "type": "tool_use",
+                "id": "call_g",
+                "name": "grep",
+                "input": {"pattern": "PreviewTarget", "path": "maki-ui/src", "include": "*.rs"}
+            }]
+        });
+        let grep_preview = preview_from_payload(43, &grep_payload);
+        assert!(
+            grep_preview
+                .lines
+                .iter()
+                .any(|l| l.contains("[tool] grep · PreviewTarget in maki-ui/src (*.rs)")),
+            "{:?}",
+            grep_preview.lines
+        );
+
+        // Batch tool-result keeps every `## <tool>` heading even when the first section is huge.
+        let mut huge_bash = String::from("## bash\n");
+        for i in 1..=30 {
+            huge_bash.push_str(&format!("bash output line {i}\n"));
+        }
+        huge_bash.push_str("\n## read\nsecond section body\n\nAll 2 tools executed successfully.");
+        let result_payload = json!({
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "call_b",
+                "content": huge_bash
+            }]
+        });
+        let res_preview = preview_from_payload(44, &result_payload);
+        let res_joined = res_preview.lines.join("\n");
+        assert!(res_joined.contains("## bash"), "{res_joined}");
+        assert!(res_joined.contains("## read"), "{res_joined}");
+        assert!(res_joined.contains("second section body"), "{res_joined}");
+        assert!(res_joined.contains("more lines truncated"), "{res_joined}");
+        assert!(
+            res_joined.contains("All 2 tools executed successfully."),
+            "{res_joined}"
+        );
+    }
+
+    #[test]
+    fn turn_preview_counts_leaf_tools_lists_subagents_and_labels_wakeup_notification() {
+        let payloads = vec![
+            (
+                100,
+                json!({
+                    "role": "user",
+                    "content": [{"type": "text", "text": "Background batch finished: 3 tools"}]
+                }),
+            ),
+            (
+                101,
+                json!({
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call_b",
+                        "name": "batch",
+                        "input": {
+                            "tool_calls": [
+                                {"tool": "bash", "parameters": {"command": "ls"}},
+                                {"tool": "read", "path": "src/a.rs"},
+                                {"tool": "read", "path": "src/b.rs"},
+                                {"tool": "task", "description": "Investigate decoder", "model": "gpt-6.3-astra"}
+                            ]
+                        }
+                    }]
+                }),
+            ),
+            (
+                102,
+                json!({
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "All checked."}]
+                }),
+            ),
+        ];
+        let preview = turn_preview_from_payloads(100, 102, &payloads);
+        let joined = preview.lines.join("\n");
+        assert!(joined.contains("Subagent notification"), "{joined}");
+        assert!(!preview.lines.iter().any(|l| l == "You"), "{joined}");
+        assert!(
+            joined.contains("4 calls · read ×2 · bash ×1 · task ×1"),
+            "{joined}"
+        );
+        assert!(joined.contains("Subagents"), "{joined}");
+        assert!(
+            joined.contains("⚙ Investigate decoder [gpt-6.3-astra]"),
+            "{joined}"
+        );
+        assert!(preview.files.contains(&"src/a.rs".to_owned()));
+        assert!(preview.files.contains(&"src/b.rs".to_owned()));
     }
 }

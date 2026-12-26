@@ -1311,7 +1311,6 @@ mod tests {
         sync_builder, text_response,
     };
     use super::*;
-    use crate::CompactRequest;
     use crate::agent::Transcript;
     use crate::agent::frame::RunContext;
     use crate::mcp::test_support::stub_session;
@@ -1324,8 +1323,12 @@ mod tests {
         DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError, Tool,
         ToolExecResult, ToolInvocation, ToolRegistry, ToolSource,
     };
+    use crate::{
+        BranchSummaryDraft, CompactRequest, HistoryOp, HistorySink, commit_branch_summary,
+    };
     use crate::{EarlierInput, Envelope, ToolOutput};
 
+    const REVIEWED_SUMMARY: &str = "The alternative failed its integration test.";
     const MOVING_TOOL: &str = "moving_probe";
     const MOVING_RECEIPT: &str = "Moved to the background. End your turn.";
     const QUEUED_MESSAGES: [&str; 3] = ["first", "second", "third"];
@@ -2810,6 +2813,65 @@ mod tests {
                 assert_append_only(&pair[0], &pair[1]);
             }
         }
+    }
+
+    #[test_case(false ; "unchanged_facts")]
+    #[test_case(true ; "changed_facts")]
+    #[tokio::test]
+    async fn checkout_and_branch_summary_only_extend_the_destination(change: bool) {
+        let mut h = Harness::new(Vec::new());
+        h.run(default_input(), vec![thought_response()], |_| {})
+            .await;
+        let destination = h.history.as_slice().to_vec();
+        let frame = h.history.frame().unwrap().as_ref().clone();
+        h.run_turn().await;
+        assert!(h.history.sent_prefix(&h.model).is_some());
+        let (tx, mut rx) = unbounded_channel();
+        let mirror = Arc::new(ArcSwap::from_pointee(h.history.snapshot().clone()));
+        let epoch = mirror.load().epoch;
+        h.history = h
+            .history
+            .with_mirror(Arc::clone(&mirror))
+            .with_sink(HistorySink::new(tx));
+        h.history.checkout(destination.clone(), Some(frame.clone()));
+        assert_ne!(mirror.load().epoch, epoch);
+        assert_eq!(mirror.load().messages.as_slice(), destination);
+        assert!(mirror.load().tools.is_none());
+        assert!(h.history.sent_prefix(&h.model).is_none());
+        let draft = BranchSummaryDraft {
+            text: REVIEWED_SUMMARY.into(),
+            destination: 2,
+            from_id: 4,
+            lca_id: 1,
+            model: h.model.spec(),
+            files: Vec::new(),
+            usage: TokenUsage::default(),
+            cost: None,
+        };
+        let summary = commit_branch_summary(&mut h.history, &draft);
+        assert!(
+            matches!(rx.try_recv().unwrap(), HistoryOp::BranchSummary { message, destination: 2, .. } if message == summary)
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(h.history.sent_prefix(&h.model).is_none());
+        if change {
+            h.world.change(|facts| {
+                facts
+                    .hints
+                    .insert(MEMORY_HINT.into(), REVIEWED_SUMMARY.into());
+            });
+        }
+        h.run_turn().await;
+        assert_eq!(h.history.frame().unwrap().as_ref(), &frame);
+        assert!(h.history.as_slice().starts_with(&destination));
+        assert_eq!(h.history.as_slice()[destination.len()], summary);
+        let mut requests = h.requests.lock().unwrap();
+        let next = requests.pop().unwrap();
+        let mut prefix = requests.pop().unwrap();
+        prefix.messages.truncate(destination.len());
+        assert!(prefix.thinking().iter().any(is_signed));
+        prefix.messages.push(serde_json::to_value(summary).unwrap());
+        assert_append_only(&prefix, &next);
     }
 
     fn updates(history: &History) -> Vec<&str> {
@@ -4404,7 +4466,8 @@ mod tests {
     )]
     #[tokio::test]
     async fn error_emits_tool_done_event(responses: Vec<StreamResponse>, expected_error_id: &str) {
-        let mut history = History::new(Vec::new());
+        let (tx, mut rx) = unbounded_channel();
+        let mut history = History::new(Vec::new()).with_sink(HistorySink::new(tx));
         let (mut agent, mut event_rx) = make_agent(MockProvider::new(responses), &mut history);
         let _ = agent.run(default_input()).await;
         drop(agent);
@@ -4414,6 +4477,13 @@ mod tests {
             e,
             AgentEvent::ToolDone(done) if done.is_error && done.id == expected_error_id
         )));
+        let mut ops = iter::from_fn(|| rx.try_recv().ok());
+        assert!(ops.any(|op| matches!(op, HistoryOp::PushMessage { message, files, tools, .. }
+            if message.tool_uses().any(|(id, _, _)| id == expected_error_id) && files == ["/tmp"] && !tools.is_empty())));
+        assert!(ops.any(|op| matches!(op, HistoryOp::ToolOutput { tool_use_id, is_error: true, .. } if tool_use_id == expected_error_id)));
+        assert!(
+            matches!(ops.next(), Some(HistoryOp::PushMessage { message, .. }) if message.content.iter().any(|b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == expected_error_id)))
+        );
     }
 
     #[test_case(

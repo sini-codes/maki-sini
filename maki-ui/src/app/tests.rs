@@ -2596,25 +2596,20 @@ fn double_esc_cancels_flushes_and_fails_tools() {
 }
 
 #[test]
-fn double_esc_idle_opens_rewind_picker() {
+fn single_esc_idle_flashes_tree_hint() {
     let mut app = test_app();
-    type_and_submit(&mut app, "hello");
-    app.status = Status::Idle;
-    app.run_id = 1;
-    app.state
-        .session_mut()
-        .push_message(Message::user("hello".into()));
-
-    app.last_esc = Some(Instant::now());
-    app.update(Msg::Key(key(KeyCode::Esc)));
-    assert!(app.rewind_picker.is_open());
+    let actions = app.update(Msg::Key(key(KeyCode::Esc)));
+    assert!(actions.is_empty());
+    assert_eq!(app.status_bar.flash_text(), Some(FLASH_TREE));
 }
 
 #[test]
-fn double_esc_idle_no_user_turns_flashes_error() {
+fn double_esc_idle_opens_tree() {
     let mut app = test_app();
     app.last_esc = Some(Instant::now());
-    app.update(Msg::Key(key(KeyCode::Esc)));
+    let actions = app.update(Msg::Key(key(KeyCode::Esc)));
+    assert_eq!(actions.len(), 1);
+    assert!(matches!(actions[0], Action::OpenTree));
     assert!(!app.rewind_picker.is_open());
 }
 
@@ -4469,6 +4464,7 @@ fn rewind_takes_a_nested_task_only_with_its_batch(turn_index: usize, kept: bool)
 
     app.rewind_to(RewindEntry {
         turn_index,
+        event_id: None,
         prompt_preview: String::new(),
         prompt_text: String::new(),
     });
@@ -4866,20 +4862,20 @@ fn run_cmdline_forwards_depth_to_lua_command() {
         dir.clone(),
         Arc::new(test_writer(dir)),
         LuaCommandReader::from_commands(vec![LuaCommandInfo {
-            name: "/Sessions".into(),
-            description: "Browse sessions".into(),
-            plugin: "sessions".into(),
+            name: "/CustomCmd".into(),
+            description: "Custom command".into(),
+            plugin: "custom".into(),
             reach: trusted(),
             max_args: 0,
         }]),
     );
     let probe = probe_events(&mut app);
 
-    app.run_cmdline("/sessions", 3, &trusted()).unwrap();
+    app.run_cmdline("/customcmd", 3, &trusted()).unwrap();
 
     assert_eq!(
         probe.try_recv_command(),
-        Some(("/Sessions".to_string(), String::new(), 3))
+        Some(("/CustomCmd".to_string(), String::new(), 3))
     );
 }
 
@@ -4935,6 +4931,7 @@ fn rewind_to_second_turn() -> RewindEntry {
 fn rewind_to_prompt(text: &str) -> RewindEntry {
     RewindEntry {
         turn_index: 2,
+        event_id: None,
         prompt_preview: "2: second".into(),
         prompt_text: text.into(),
     }
@@ -5022,6 +5019,7 @@ fn rewind_to_first_turn_clears_everything() {
     app.state.token_usage.output = 200;
     let entry = RewindEntry {
         turn_index: 0,
+        event_id: None,
         prompt_preview: "1: first".into(),
         prompt_text: "first prompt".into(),
     };
@@ -10220,6 +10218,7 @@ fn checkpoint_after_rewind_persists_the_truncated_history() {
 
     let entry = RewindEntry {
         turn_index: 1,
+        event_id: None,
         prompt_preview: "2: second".into(),
         prompt_text: "second prompt".into(),
     };
@@ -10296,6 +10295,7 @@ fn fork_to_first_prompt(app: &mut App) -> Vec<Action> {
     seed_rewind_session(app.state.session_mut());
     app.fork_to(RewindEntry {
         turn_index: 0,
+        event_id: None,
         prompt_preview: "1: first".into(),
         prompt_text: "first prompt".into(),
     })
@@ -10397,6 +10397,7 @@ fn reset_gesture(app: &mut App) -> Vec<Message> {
 fn rewind_gesture(app: &mut App) -> Vec<Message> {
     restart_history(app.rewind_to(RewindEntry {
         turn_index: 1,
+        event_id: None,
         prompt_preview: LIVE_AGENT_TEXT.into(),
         prompt_text: LIVE_AGENT_TEXT.into(),
     }))
@@ -10460,6 +10461,8 @@ fn loading_ends_the_previous_session_only_when_the_id_changes(same: bool) {
         OpenSession {
             session: (*app.state.session).clone(),
             claim: app.state.claim.clone(),
+            initial_v4: crate::InitialV4Meta::fresh(),
+            preopened_store: None,
         }
     } else {
         OpenSession::claimed(AppSession::new(TEST_MODEL_SPEC, TEST_CWD), &app.storage)
@@ -10609,7 +10612,7 @@ fn a_draft_is_not_saved_without_a_message() {
 }
 
 #[test]
-fn rewinding_to_the_first_prompt_takes_the_session_off_disk() {
+fn rewinding_to_the_first_prompt_preserves_durable_session_on_disk() {
     let (_tmp, dir, writer, mut app) = tempdir_app();
     let _live = attach_live_history(&mut app, vec![Message::user(LIVE_AGENT_TEXT.into())]);
     app.checkpoint();
@@ -10617,13 +10620,18 @@ fn rewinding_to_the_first_prompt_takes_the_session_off_disk() {
 
     app.rewind_to(RewindEntry {
         turn_index: 0,
+        event_id: None,
         prompt_preview: LIVE_AGENT_TEXT.into(),
         prompt_text: LIVE_AGENT_TEXT.into(),
     });
     app.checkpoint();
 
+    assert!(app.has_durable_content());
     drain_writer(app, writer);
-    assert!(AppSession::load(id, &dir).is_err());
+    assert!(
+        AppSession::load(id, &dir).is_ok(),
+        "rewinding to root must preserve durable history instead of deleting the session"
+    );
 }
 
 /// The second result goes through the append cursor the first one opened, so a
@@ -11134,6 +11142,7 @@ fn rewind_stops_the_tasks_whose_receipt_it_drops(turn_index: usize, stops: bool)
 
     let actions = app.rewind_to(RewindEntry {
         turn_index,
+        event_id: None,
         prompt_preview: String::new(),
         prompt_text: String::new(),
     });
@@ -12118,6 +12127,52 @@ fn open_file_picker(app: &mut App) {
     app.file_picker.open(env!("CARGO_MANIFEST_DIR"));
 }
 
+fn open_tree(app: &mut App) {
+    use crate::components::tree_navigator::{BranchInfo, TreeNode, TreeNodeKind, TreeViewData};
+    use maki_storage::journal::{MAIN_BRANCH_ID, NodeFlags, NodeRole};
+    let data = TreeViewData::new(
+        vec![TreeNode {
+            row: 0,
+            event_id: 1,
+            parent_row: None,
+            branch_id: MAIN_BRANCH_ID,
+            kind: TreeNodeKind::Message {
+                role: NodeRole::User,
+                flags: NodeFlags::default(),
+            },
+            timestamp_ms: 1000,
+            preview: "hello".into(),
+            files_touched: vec![],
+        }],
+        vec![BranchInfo {
+            id: MAIN_BRANCH_ID,
+            fork_point_row: None,
+            head_row: Some(0),
+            name: None,
+        }],
+        Default::default(),
+        1,
+        MAIN_BRANCH_ID,
+        10,
+    );
+    app.tree_navigator.open(data);
+}
+
+fn open_session_search(app: &mut App) {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = maki_storage::catalog::SessionCatalog::open_or_load(dir.path()).unwrap();
+    app.session_search_modal.open(
+        catalog,
+        vec![],
+        maki_storage::catalog::QueryContext::default(),
+    );
+}
+
+fn open_history_overlay(app: &mut App) {
+    let id = app.state.session.id;
+    let _ = app.history_overlay.open(id, vec![], None);
+}
+
 /// Exhaustive on purpose: a new owner does not build until it can be opened.
 fn open_owner(app: &mut App, owner: KeyboardOwner) {
     match owner {
@@ -12132,6 +12187,9 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
         KeyboardOwner::FilePicker => open_file_picker(app),
         KeyboardOwner::Queue => focus_queue(app),
         KeyboardOwner::RewindPicker => open_rewind(app),
+        KeyboardOwner::TreeNavigator => open_tree(app),
+        KeyboardOwner::SessionSearch => open_session_search(app),
+        KeyboardOwner::HistoryOverlay => open_history_overlay(app),
         KeyboardOwner::ThemePicker => open_theme(app),
         KeyboardOwner::ModelPicker => open_model_picker(app),
         KeyboardOwner::LoginPicker => open_login_provider_list(app),
@@ -12151,6 +12209,9 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
 #[test_case(KeyboardOwner::FilePicker ; "file_picker")]
 #[test_case(KeyboardOwner::Queue ; "queue")]
 #[test_case(KeyboardOwner::RewindPicker ; "rewind_picker")]
+#[test_case(KeyboardOwner::TreeNavigator ; "tree_navigator")]
+#[test_case(KeyboardOwner::SessionSearch ; "session_search")]
+#[test_case(KeyboardOwner::HistoryOverlay ; "history_overlay")]
 #[test_case(KeyboardOwner::ThemePicker ; "theme_picker")]
 #[test_case(KeyboardOwner::ModelPicker ; "model_picker")]
 #[test_case(KeyboardOwner::LoginPicker ; "login_picker")]
@@ -12190,7 +12251,10 @@ fn each_owner_alone_holds_the_keyboard(owner: KeyboardOwner) {
 #[test_case(KeyboardOwner::Search, KeyboardOwner::FilePicker ; "search_over_file_picker")]
 #[test_case(KeyboardOwner::FilePicker, KeyboardOwner::Queue ; "file_picker_over_queue")]
 #[test_case(KeyboardOwner::Queue, KeyboardOwner::RewindPicker ; "queue_over_rewind_picker")]
-#[test_case(KeyboardOwner::RewindPicker, KeyboardOwner::ThemePicker ; "rewind_picker_over_theme_picker")]
+#[test_case(KeyboardOwner::RewindPicker, KeyboardOwner::TreeNavigator ; "rewind_picker_over_tree_navigator")]
+#[test_case(KeyboardOwner::TreeNavigator, KeyboardOwner::HistoryOverlay ; "tree_navigator_over_history_overlay")]
+#[test_case(KeyboardOwner::HistoryOverlay, KeyboardOwner::SessionSearch ; "history_overlay_over_session_search")]
+#[test_case(KeyboardOwner::SessionSearch, KeyboardOwner::ThemePicker ; "session_search_over_theme_picker")]
 #[test_case(KeyboardOwner::ThemePicker, KeyboardOwner::ModelPicker ; "theme_picker_over_model_picker")]
 #[test_case(KeyboardOwner::ModelPicker, KeyboardOwner::LoginPicker ; "model_picker_over_login_picker")]
 #[test_case(KeyboardOwner::LoginPicker, KeyboardOwner::McpPicker ; "login_picker_over_mcp_picker")]
@@ -12294,4 +12358,146 @@ fn a_requested_compaction_wins_its_single_taker(status: Status, claimed: bool) {
             Some(COMPACT_INSTRUCTIONS)
         );
     }
+}
+
+#[test]
+fn p0_5_checkout_in_flight_blocks_prompts_and_woken_runs() {
+    let mut app = test_app();
+    with_mcp_prompt(&mut app);
+    let mailbox = hold_mailbox(&mut app);
+    SessionMailbox::notify(app.state.session.id, "bg done".into(), None, true).unwrap();
+    SessionMailbox::request_compact(app.state.session.id, None).unwrap();
+
+    app.checkout_in_flight = true;
+
+    // Prompt submission MUST be rejected with CHECKOUT_IN_FLIGHT_MSG while checkout is in flight.
+    let outcome = app.submit_prompt(QueuedMessage {
+        text: "hello during checkout".into(),
+        images: Vec::new(),
+    });
+    assert!(matches!(
+        outcome,
+        SubmitOutcome::Rejected(msg) if msg == CHECKOUT_IN_FLIGHT_MSG
+    ));
+
+    // `/compact` and MCP prompt commands MUST also be blocked while checkout is in flight.
+    let compact_actions = app.execute_command(
+        ParsedCommand {
+            name: "/compact".into(),
+            args: String::new(),
+            bang: false,
+        },
+        0,
+    );
+    assert!(compact_actions.is_empty());
+    assert_eq!(app.status, Status::Idle);
+    assert_eq!(app.status_bar.flash_text(), Some(CHECKOUT_IN_FLIGHT_MSG));
+
+    let mcp_actions = app.execute_command(
+        ParsedCommand {
+            name: format!("/{MCP_PROMPT}"),
+            args: "x".into(),
+            bang: false,
+        },
+        0,
+    );
+    assert!(mcp_actions.is_empty());
+    assert_eq!(app.status, Status::Idle);
+    assert_eq!(app.status_bar.flash_text(), Some(CHECKOUT_IN_FLIGHT_MSG));
+
+    // Woken background runs and requested compactions MUST be fenced while checkout is in flight.
+    assert!(app.start_woken_run().is_empty());
+    assert!(app.take_requested_compact().is_none());
+
+    // Once checkout finishes, woken runs and submissions resume normally.
+    app.checkout_in_flight = false;
+    assert!(app.take_requested_compact().is_some());
+    drop(mailbox);
+}
+
+#[test]
+fn p0_3_v4_session_never_falls_back_to_destructive_legacy_rewind() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _guard = rt.enter();
+    let mut app = test_app();
+    app.state
+        .session_mut()
+        .push_message(Message::user("first".into()));
+    app.state
+        .session_mut()
+        .push_message(Message::user("second".into()));
+    let (warn_tx, _warn_rx) = tokio::sync::mpsc::unbounded_channel();
+    let writer = StorageWriter::new(app.storage.clone(), warn_tx);
+    let lane = writer.open_v4_lane(crate::storage_writer::V4LaneSpec {
+        id: app.state.session.id,
+        claim: app.state.claim.clone(),
+        cwd: app.state.session.cwd.clone(),
+        model: app.state.session.model.clone(),
+        created_at: app.state.session.created_at,
+        seed_session: None,
+        preopened_store: None,
+        initial_subagent_counts: HashMap::new(),
+    });
+    app.v4_lane = Some(lane);
+
+    // Open rewind picker with unmappable `event_id: None` via legacy path and press Enter:
+    // on a v4 session, it MUST NOT call destructive `rewind_to` (messages must stay intact).
+    app.rewind_picker
+        .open_with_event_ids(app.state.session.messages(), None, &[])
+        .unwrap();
+    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    assert!(actions.is_empty());
+    assert_eq!(
+        app.state.session.messages().len(),
+        2,
+        "v4 session must NEVER fall back to destructive legacy rewind_to"
+    );
+    assert!(app.status_bar.flash_text().is_some());
+}
+
+#[test]
+fn p1_5_history_overlay_over_session_search_takes_esc_and_mouse() {
+    let mut app = test_app();
+    open_owner(&mut app, KeyboardOwner::SessionSearch);
+    open_owner(&mut app, KeyboardOwner::HistoryOverlay);
+
+    // HistoryOverlay renders ABOVE SessionSearchModal and MUST hold keyboard focus.
+    assert_eq!(app.keyboard_owner(), KeyboardOwner::HistoryOverlay);
+
+    // Esc MUST close HistoryOverlay while keeping SessionSearchModal open underneath!
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.history_overlay.is_open());
+    assert!(app.session_search_modal.is_open());
+}
+
+#[test]
+fn p1_6_restore_display_uses_cached_compaction_flag_without_disk_scan() {
+    let mut app = test_app();
+    let mut summary = Message::user("summary".into());
+    summary.compaction = Some(maki_providers::CompactionMark {
+        len: 1,
+        plugin: None,
+    });
+    app.state.session_mut().push_message(summary);
+
+    // Without touching disk, setting the pre-loaded flag drives the clickable compaction divider.
+    app.state.has_compaction_history = true;
+    app.restore_display();
+    let with_history = rendered(&mut app);
+    assert!(
+        with_history.contains(crate::chat::COMPACT_DIVIDER_CLICK_HINT),
+        "{with_history}"
+    );
+
+    // When flag is false, restore_display renders the unavailable divider without disk scan.
+    app.state.has_compaction_history = false;
+    app.restore_display();
+    let without_history = rendered(&mut app);
+    assert!(
+        without_history.contains(crate::chat::COMPACT_UNAVAILABLE_DIVIDER),
+        "{without_history}"
+    );
 }

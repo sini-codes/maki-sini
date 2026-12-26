@@ -346,8 +346,7 @@ pub(crate) fn fit_frame(
                 .unwrap_or_default();
             let mut frame = build_frame(context, fingerprint, mcp, model);
             frame.stored.inherited = inherited;
-            history.unbind_thinking();
-            history.set_frame(frame);
+            history.replace_frame_and_unbind(frame);
             if stored.is_some() {
                 FrameFit::Rebuilt
             } else {

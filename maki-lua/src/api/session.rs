@@ -15,11 +15,15 @@ use maki_agent::{SessionMailbox, Transcript};
 use maki_lua_macro::{lua_fn, lua_table};
 use maki_providers::{ContentBlock, Message, Role};
 use maki_storage::StateDir;
+use maki_storage::history_store::{self, SessionHistoryStore};
 use maki_storage::id::MakiId;
+use maki_storage::journal::{LabelTarget, NodeRole};
 use maki_storage::paths::session_data_dir;
-use maki_storage::sessions::ArchiveWindow;
+use maki_storage::search::DEFAULT_MAX_HITS;
+use maki_storage::sessions::{ArchiveWindow, SESSIONS_DIR, SessionClaim};
+use maki_storage::tree_index::{KIND_BRANCH_SUMMARY, KIND_COMPACTION};
 use mlua::{IntoLua, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
-use serde_json::{Map, Value as JsonValue};
+use serde_json::{Map, Value as JsonValue, json};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::{spawn_blocking, yield_now};
 
@@ -154,6 +158,159 @@ async fn roundtrip(
 #[lua_fn]
 async fn list(lua: Lua, #[ctx] tx: Option<UnboundedSender<UiAction>>) -> LuaResult<Pair<Value>> {
     roundtrip(lua, tx, SessionRequest::List).await
+}
+
+/// Searches saved session metadata, or transcript content with `full_text` or `text:`.
+///
+/// @param opts table `query` (string), optional `global`, `full_text` and `limit`.
+/// @return (table[]|nil, string|nil) Matches with session_id, event_id, branch, role and snippet.
+#[lua_fn(guard = SessionRead)]
+async fn search(lua: Lua, opts: Table) -> LuaResult<Pair<Value>> {
+    let dir = try_pair!(state_dir(&lua)).path().join(SESSIONS_DIR);
+    let cwd = try_pair!(headless_cwd(&lua));
+    let query = opts.get::<String>("query")?;
+    let global = opts.opt_bool("global").unwrap_or(false);
+    let full_text = opts.opt_bool("full_text").unwrap_or(false);
+    let limit = opts.opt("limit")?.unwrap_or(DEFAULT_MAX_HITS);
+    let weak = lua.weak();
+    drop((lua, opts));
+    let hits =
+        try_pair!(history_store::search(dir, cwd.into(), query, global, full_text, limit).await);
+    let lua = try_pair!(weak.try_upgrade().ok_or("Lua runtime shut down"));
+    Ok((Some(lua.to_value(&hits)?), None))
+}
+
+fn history_id(opts: &Table) -> LuaResult<Result<MakiId, String>> {
+    if let Some(raw) = opts.opt::<String>(ID_KEY)? {
+        return Ok(raw.parse::<MakiId>().map_err(|e| e.to_string()));
+    }
+    required_session(Some(opts))
+}
+
+/// Reads the saved tree, including archived windows. Does not claim the session.
+///
+/// @param opts table `session` (string) session ID.
+/// @return (table|nil, string|nil) Nodes, branches, labels, active_branch and active_cursor.
+#[lua_fn(guard = SessionRead)]
+async fn tree(lua: Lua, opts: Table) -> LuaResult<Pair<Value>> {
+    let dir = try_pair!(state_dir(&lua)).path().join(SESSIONS_DIR);
+    let id = try_pair!(history_id(&opts)?);
+    let weak = lua.weak();
+    drop((lua, opts));
+    let tree = spawn_blocking(move || -> Result<JsonValue, String> {
+        let store = SessionHistoryStore::read_only_inspect(&dir, id).map_err(|e| e.to_string())?;
+        let index = store.open_tree_index().map_err(|e| e.to_string())?;
+        let event = |row: u32| {
+            index
+                .rows()
+                .get(row as usize)
+                .map_or(0, |node| node.event_id)
+        };
+        let nodes: Vec<_> = index
+            .rows()
+            .iter()
+            .enumerate()
+            .map(|(row, node)| {
+                let kind = match node.kind_role_flags as u8 {
+                    KIND_COMPACTION => "compaction",
+                    KIND_BRANCH_SUMMARY => "branch_summary",
+                    _ => "message",
+                };
+                let role = match (node.kind_role_flags >> 8) as u8 {
+                    r if r == NodeRole::User as u8 => Some(NodeRole::User),
+                    r if r == NodeRole::Assistant as u8 => Some(NodeRole::Assistant),
+                    r if r == NodeRole::System as u8 => Some(NodeRole::System),
+                    r if r == NodeRole::Tool as u8 => Some(NodeRole::Tool),
+                    _ => None,
+                };
+                json!({
+                    "event_id": node.event_id, "parent_id": event(node.parent_row),
+                    "branch_id": node.branch_id, "kind": kind, "role": role,
+                    "preview": index.preview(row as u32), "timestamp_ms": node.timestamp_ms,
+                })
+            })
+            .collect();
+        let branches: Vec<_> = index
+            .branches()
+            .iter()
+            .map(|branch| {
+                json!({
+                    "id": branch.id, "name": branch.name,
+                    "fork_point": event(branch.fork_point_row), "head": event(branch.head_row),
+                })
+            })
+            .collect();
+        let labels: Vec<_> = index
+            .all_labels()
+            .iter()
+            .map(|((target, key), value)| json!({"target": target, "key": key, "value": value}))
+            .collect();
+        let info = store.commit_info();
+        Ok(json!({
+            "nodes": nodes, "branches": branches, "labels": labels,
+            "active_branch": info.active_branch, "active_cursor": info.active_cursor,
+        }))
+    })
+    .await;
+    let tree = try_pair!(try_pair!(tree));
+    let lua = try_pair!(weak.try_upgrade().ok_or("Lua runtime shut down"));
+    Ok((Some(json_to_lua(&lua, &tree)?), None))
+}
+
+/// Sets or clears a label on a node or branch. Routes live sessions through the
+/// active UI host so the live v4 writer commits the label, falling back to disk
+/// when no UI host holds the session.
+///
+/// @param opts table `session` (string), `event_id` or `branch_id` (number), `key` (string), optional `value` (omit to clear).
+/// @return (boolean|nil, string|nil) true on success, or nil and an error.
+#[lua_fn(guard = SessionWrite)]
+async fn label(
+    lua: Lua,
+    #[ctx] tx: Option<UnboundedSender<UiAction>>,
+    opts: Table,
+) -> LuaResult<Pair<bool>> {
+    let id = try_pair!(history_id(&opts)?);
+    let target = match (
+        opts.opt("event_id")?,
+        opts.opt("branch_id")?,
+        opts.opt::<Table>("target")?,
+    ) {
+        (Some(node), None, None) => LabelTarget::Node(node),
+        (None, Some(branch), None) => LabelTarget::Branch(branch),
+        (None, None, Some(target)) => lua.from_value(Value::Table(target))?,
+        _ => return Ok(err_pair("expected one event_id or branch_id")),
+    };
+    let key = opts.get::<String>("key")?;
+    let value = opts.opt::<String>("value")?;
+    if ui_reachable(tx.as_ref()) {
+        drop((lua, opts));
+        let reply = try_pair!(
+            ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::Session {
+                req: SessionRequest::SetLabel {
+                    id,
+                    target,
+                    key,
+                    value,
+                },
+                reply_tx,
+            })
+            .await
+        );
+        return Ok(pair(reply.map(|_| true)));
+    }
+    let dir = try_pair!(state_dir(&lua)).path().join(SESSIONS_DIR);
+    drop((lua, opts));
+    let result = spawn_blocking(move || {
+        let claim = SessionClaim::acquire_in(id, &dir).map_err(|e| e.to_string())?;
+        let mut store =
+            SessionHistoryStore::open_existing(&dir, claim).map_err(|e| e.to_string())?;
+        store
+            .set_label(target, key, value)
+            .map(|_| true)
+            .map_err(|e| e.to_string())
+    })
+    .await;
+    Ok(pair(try_pair!(result)))
 }
 
 /// Lists the sessions currently running in this UI. Status is "working",
@@ -1245,6 +1402,7 @@ lua_table! {
     ),
     DOCS [
         list(tx), live(tx), current(tx), read(tx), export(perms, tx), messages(perms, tx),
+        search(perms), tree(perms), label(perms, tx),
         windows(perms, tx), subagents(perms, tx), focus(tx), delete(perms, tx),
         new(perms, tx, grants), prompt(perms, tx), notify(perms, grants), set_mode(perms, tx),
         request_compact(perms), set_title(perms, tx), data_dir(plugin, tx),
@@ -1276,7 +1434,6 @@ mod tests {
     use crate::api::image::create_image_table;
     use crate::api::json::create_json_table;
     use crate::api::top::add_top_methods;
-    use crate::api::util::fake_picker::{DOWN, ESC, PAGE_DOWN, UP, load_picker};
     use crate::plugin_permissions::denied_error;
     use crate::session_snapshot::{MODE_PLAN, STATUS_IDLE, STATUS_STORED};
     use mlua::Value;
@@ -1284,16 +1441,6 @@ mod tests {
     use test_case::test_case;
 
     const FOCUSED_TEXT: &str = "focused";
-    const ENTER: &str = "<CR>";
-    const CTRL_D: &str = "<C-d>";
-    const CTRL_N: &str = "<C-n>";
-    const NEWEST_SESSION: &str = "session-newest";
-    const MIDDLE_SESSION: &str = "session-middle";
-    const OLDEST_SESSION: &str = "session-oldest";
-    const RECENCY_ORDER: [&str; 3] = [NEWEST_SESSION, MIDDLE_SESSION, OLDEST_SESSION];
-    const SESSION_FOCUS: &str = "focus";
-    const SESSION_NEW: &str = "new";
-    const SESSION_DELETE: &str = "delete";
     const TOOL_ID: &str = "toolu_1";
     const TOOL_ID_2: &str = "toolu_2";
     const PLUGIN_ID: &str = "plugin-1";
@@ -2173,6 +2320,25 @@ mod tests {
         lua_to_json(lua, &value).unwrap()
     }
 
+    #[tokio::test]
+    async fn disk_search_tree_and_labels_work_without_ui() {
+        let (lua, _dir) = headless();
+        let id = stored(&lua, vec![Message::user(TEXT.into())]);
+        lua.globals().set("id", id.to_string()).unwrap();
+        eval::<()>(&lua, r#"
+            local hits = assert(session.search({query='hello', global=true, full_text=true}))
+            assert(hits[1].session_id == id)
+            local tree = assert(session.tree({session=id}))
+            assert(tree.nodes[1].role == 'user' and tree.nodes[1].preview == 'hello')
+            assert(tree.branches[1].head == tree.active_cursor)
+            assert(session.label({session=id, event_id=tree.active_cursor, key='tag', value='important'}))
+            local label = assert(session.tree({session=id})).labels[1]
+            assert(label.value == 'important')
+            assert(session.label({session=id, target=label.target, key=label.key}))
+            assert(#assert(session.tree({session=id})).labels == 0)
+        "#).await;
+    }
+
     /// What `new` drops on purpose: thinking is bound to the origin's prefix.
     fn without_thinking(mut doc: JsonValue) -> JsonValue {
         for message in doc[MESSAGES_KEY].as_array_mut().unwrap() {
@@ -2726,134 +2892,91 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("table"));
     }
 
-    /// Rows are newest first, and the fake window is far taller than three
-    /// rows, so a page lands on an end.
-    #[test_case(&[ENTER], SESSION_FOCUS, Some(NEWEST_SESSION) ; "enter_opens_the_first_row")]
-    #[test_case(&[DOWN, ENTER], SESSION_FOCUS, Some(MIDDLE_SESSION) ; "down_moves_one_row")]
-    #[test_case(&[UP, ENTER], SESSION_FOCUS, Some(OLDEST_SESSION) ; "up_from_the_first_row_wraps_to_the_last")]
-    #[test_case(&[PAGE_DOWN, ENTER], SESSION_FOCUS, Some(OLDEST_SESSION) ; "page_down_clamps_to_the_last_row")]
-    #[test_case(&[DOWN, CTRL_D, CTRL_D, ESC], SESSION_DELETE, Some(MIDDLE_SESSION) ; "ctrl_d_twice_deletes_the_selected_row")]
-    #[test_case(&[CTRL_N], SESSION_NEW, None ; "ctrl_n_starts_a_new_session")]
-    fn sessions_picker_keys_act_on_the_selected_row(
-        keys: &[&str],
-        call: &str,
-        target: Option<&str>,
-    ) {
-        let lua = sessions_lua(keys);
-        lua.load("open_sessions()").exec().unwrap();
+    #[tokio::test]
+    async fn label_routes_live_session_through_session_request_set_label() {
+        let (tx, mut rx) = unbounded_channel::<UiAction>();
+        let lua = lua_with_session(Some(tx));
+        let id = MakiId::generate();
+        let id_str = id.to_string();
 
-        let globals = lua.globals();
-        assert_eq!(globals.get::<String>("called").unwrap(), call);
-        assert_eq!(
-            globals
-                .get::<Option<String>>("called_id")
-                .unwrap()
-                .as_deref(),
-            target
-        );
+        let server = tokio::spawn(async move {
+            let Some(UiAction::Session { req, reply_tx }) = rx.recv().await else {
+                panic!("expected UiAction::Session");
+            };
+            let SessionRequest::SetLabel {
+                id: got_id,
+                target,
+                key,
+                value,
+            } = req
+            else {
+                panic!("expected SessionRequest::SetLabel");
+            };
+            assert_eq!(got_id, id);
+            assert_eq!(target, LabelTarget::Branch(2));
+            assert_eq!(key, "branch_name");
+            assert_eq!(value.as_deref(), Some("exp"));
+            let _ = reply_tx.send(Ok(json!(true)));
+        });
+
+        let ok: bool = lua
+            .load(format!(
+                "local ok, err = session.label({{ session = '{id_str}', branch_id = 2, key = 'branch_name', value = 'exp' }}); assert(err == nil, tostring(err)); return ok"
+            ))
+            .eval_async()
+            .await
+            .unwrap();
+        assert!(ok);
+        server.await.unwrap();
     }
 
-    /// The current session is not a stored one, the oldest stored one is open
-    /// behind it, and the stored list lands right before the last key.
-    #[test_case("latest", false, &[ENTER], Some(NEWEST_SESSION) ; "a_blank_session_gives_way_to_the_latest_stored_one")]
-    #[test_case("latest", true, &[ENTER], None ; "a_resumable_session_stays_selected")]
-    #[test_case("latest", false, &[DOWN, ENTER], Some(OLDEST_SESSION) ; "a_row_the_user_moved_to_stays_selected")]
-    #[test_case("", false, &[ENTER], None ; "ctrl_p_stays_on_a_blank_session")]
-    fn sessions_picker_starts_on_the_latest_only_for_bare_resume(
-        args: &str,
-        resumable: bool,
-        keys: &[&str],
-        opened: Option<&str>,
-    ) {
-        let lua = sessions_lua(keys);
-        let globals = lua.globals();
-        globals.set("resumable", resumable).unwrap();
-        globals.set("args", args).unwrap();
+    #[test]
+    fn sessions_plugin_registers_rename_and_status_autocmds_without_sessions_command() {
+        let lua = Lua::new();
         lua.load(
             r#"
-            local stored = maki.session.live()
-            local behind = stored[#stored]
-            behind.focused = false
-            local current = {id = 'current', title = 'current', focused = true, resumable = resumable}
-            maki.session.live = function() return {current, behind} end
-            maki.session.list = function() return stored end
-
-            local list_lands
-            maki.async.run = function(fn) list_lands = fn end
-            maki.ui.open_win = function()
-                local win = fake_win(picker_keys)
-                local recv = win.recv
-                function win:recv(timeout)
-                    if #picker_keys == 1 then list_lands() end
-                    return recv(self, timeout)
-                end
-                return win
-            end
-            open_sessions({args = args})
-        "#,
+            registered = {}
+            keymaps = {}
+            autocmds = {}
+            maki = {
+                session = {
+                    current = function() return "cur-id", nil end,
+                    set_title = function(opts)
+                        renamed_id, renamed_title = opts.id, opts.title
+                        return true, nil
+                    end,
+                },
+                ui = { flash = function(msg) last_flash = msg end },
+                api = {
+                    create_autocmd = function(ev, opts) autocmds[ev] = opts.callback end,
+                    register_command = function(opts) registered[opts.name] = opts.handler end,
+                },
+                keymap = { set = function(_, lhs) table.insert(keymaps, lhs) end },
+            }
+            "#,
         )
         .exec()
         .unwrap();
-
-        assert_eq!(
-            globals
-                .get::<Option<String>>("called_id")
-                .unwrap()
-                .as_deref(),
-            opened
-        );
-    }
-
-    /// Runs `plugins/sessions/init.lua` against a fake `maki` whose live
-    /// sessions are `RECENCY_ORDER`, and presses {keys}. The fake records the
-    /// last `maki.session` focus, new or delete as `called` and the session it
-    /// named as `called_id`, and raises on any flash.
-    fn sessions_lua(keys: &[&str]) -> Lua {
-        let lua = Lua::new();
-        lua.globals()
-            .set(
-                "session_ids",
-                lua.create_sequence_from(RECENCY_ORDER).unwrap(),
-            )
+        lua.load(include_str!("../../../plugins/sessions/init.lua"))
+            .exec()
             .unwrap();
-        load_picker(
-            &lua,
-            keys,
-            r#"
-            local sessions = {}
-            for i, id in ipairs(session_ids) do
-                sessions[i] = {id = id, title = id, updated_at = #session_ids - i}
-            end
-            local session = {
-                live = function() return sessions end,
-                list = function() return {} end,
-            }
-            for _, name in ipairs({'focus', 'new', 'delete'}) do
-                session[name] = function(arg)
-                    called, called_id = name, type(arg) == 'string' and arg or nil
-                    return true
-                end
-            end
-            maki = {
-                session = session,
-                async = {run = function(fn) fn() end},
-                ui = {
-                    buf = function() return {set_lines = function() end} end,
-                    open_win = function() return fake_win(picker_keys) end,
-                    flash = error,
-                },
-                api = {
-                    create_autocmd = function() end,
-                    register_command = function(opts)
-                        if opts.name == '/sessions' then open_sessions = opts.handler end
-                    end,
-                },
-                keymap = {set = function() end},
-            }
-        "#,
-            &[],
-            include_str!("../../../plugins/sessions/init.lua"),
-        );
-        lua
+        let globals = lua.globals();
+        let has_sessions: bool = lua.load("return registered['/sessions'] ~= nil").eval().unwrap();
+        let has_rename: bool = lua.load("return registered['/rename'] ~= nil").eval().unwrap();
+        let keymap_count: usize = lua.load("return #keymaps").eval().unwrap();
+        assert!(!has_sessions);
+        assert!(has_rename);
+        assert_eq!(keymap_count, 0);
+        lua.load("registered['/rename']({ args = '  New Name  ' })")
+            .exec()
+            .unwrap();
+        assert_eq!(globals.get::<String>("renamed_id").unwrap(), "cur-id");
+        assert_eq!(globals.get::<String>("renamed_title").unwrap(), "New Name");
+        lua.load(
+            "autocmds['SessionStatusChanged']({ data = { session_id = 's1', title = 'Work', status = 'needs_input', focused = false } })",
+        )
+        .exec()
+        .unwrap();
+        assert!(globals.get::<String>("last_flash").unwrap().contains("Work needs input"));
     }
 }

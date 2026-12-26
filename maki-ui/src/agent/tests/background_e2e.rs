@@ -350,6 +350,8 @@ impl World {
             ToolOutputLines::default(),
             host.event_handle(),
             test_deps(),
+            None,
+            None,
         );
         Self {
             handles,

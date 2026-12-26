@@ -97,6 +97,34 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         plugin_access: WRITES_SESSION,
     },
     BuiltinCommand {
+        name: "/sessions",
+        description: "Browse, search, and switch sessions",
+        max_args: 0,
+        bang: false,
+        plugin_access: PluginAccess::Open,
+    },
+    BuiltinCommand {
+        name: "/tree",
+        description: "Browse and navigate the session history tree",
+        max_args: 0,
+        bang: false,
+        plugin_access: PluginAccess::Open,
+    },
+    BuiltinCommand {
+        name: "/history",
+        description: "Inspect pre-compaction history outside active context",
+        max_args: 0,
+        bang: false,
+        plugin_access: PluginAccess::Open,
+    },
+    BuiltinCommand {
+        name: "/label",
+        description: "Name the current branch (omit name to clear)",
+        max_args: usize::MAX,
+        bang: false,
+        plugin_access: WRITES_SESSION,
+    },
+    BuiltinCommand {
         name: "/help",
         description: "Show keybindings",
         max_args: 0,
@@ -869,7 +897,8 @@ mod tests {
     /// or acts on the process. A new builtin lands outside this list, so
     /// opening one is a decision someone writes down here, never a default.
     const OPEN_TO_PLUGINS: &[&str] = &[
-        "/help", "/usage", "/queue", "/theme", "/mcp", "/login", "/exit", "/reload",
+        "/sessions", "/tree", "/history", "/help", "/usage", "/queue", "/theme", "/mcp", "/login",
+        "/exit", "/reload",
     ];
 
     #[test]

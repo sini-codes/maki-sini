@@ -798,10 +798,10 @@ mod tests {
     fn a_failed_save_is_retried_by_the_next_turn() {
         let tmp = TempDir::new().unwrap();
         let mut track = track_on(&tmp);
-        // A directory where the rewrite puts its temp file: `File::create`
-        // cannot replace it, so the save fails before anything lands.
-        let blocker = log_path(&tmp).with_extension("jsonl.tmp");
-        std::fs::create_dir(&blocker).unwrap();
+        // A directory at the target `.jsonl` path: renaming the temp file onto
+        // it fails before anything lands.
+        let blocker = log_path(&tmp);
+        std::fs::create_dir_all(&blocker).unwrap();
         push_prompt(&mut track, MODEL_SPEC, PROMPT);
         assert!(
             StoredSession::load(session_id(), &state_dir(&tmp)).is_err(),

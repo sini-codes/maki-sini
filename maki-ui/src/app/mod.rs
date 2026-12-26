@@ -39,6 +39,7 @@ use crate::components::btw_modal::BtwModal;
 use crate::components::command::{CommandAction, CommandPalette, PluginAccess, SUBMITS_PROMPT};
 use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
 use crate::components::help_modal::HelpModal;
+use crate::components::history_overlay::{HistoryOverlay, HistoryOverlayAction};
 use crate::components::input::{InputAction, InputBox, Placeholder, Submission, sent_text};
 use crate::components::keybindings::key;
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
@@ -49,8 +50,12 @@ use crate::components::pack_review::{PackReview, PackReviewAction};
 use crate::components::rewind_picker::{RewindPicker, RewindPickerAction};
 use crate::components::scrollbar::{self, ScrollOwner, ScrollTarget};
 use crate::components::search_modal::{SearchAction, SearchModal};
+use crate::components::session_search_modal::{SessionSearchAction, SessionSearchModal};
 use crate::components::status_bar::{Motion, StatusBar};
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
+use crate::components::tree_navigator::{
+    BOOKMARK_LABEL_KEY, BRANCH_NAME_KEY, TreeNavAction, TreeNavigator,
+};
 use crate::components::usage_modal::{ProviderQuota, UsageModal};
 use crate::components::{
     Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, RetryInfo, Status, is_ctrl,
@@ -79,7 +84,7 @@ use maki_storage::input_history::InputHistory;
 use maki_storage::model::{persist_expanded_providers, persist_thinking};
 use maki_storage::sessions::StoredThinking;
 
-use crate::storage_writer::StorageWriter;
+use crate::storage_writer::{StorageWriter, V4SessionLane};
 use ratatui::layout::{Position, Rect};
 use strum::{EnumIter, IntoEnumIterator};
 use tokio::sync::oneshot;
@@ -107,7 +112,7 @@ const EXIT_COMMAND: &str = "/exit";
 /// don't belong to any real agent run.
 pub(crate) const RESTORE_RUN_ID: u64 = u64::MAX;
 const FLASH_CANCEL: &str = "Press esc again to stop...";
-const FLASH_REWIND: &str = "Press esc again to rewind...";
+const FLASH_TREE: &str = "Press esc again to open tree...";
 // Short, because the flash shares the status bar with the model and cost.
 const ESC_ONE_RUNNING: &str = "1 task in background";
 const ESC_MANY_RUNNING_SUFFIX: &str = " tasks in background";
@@ -127,6 +132,7 @@ const FAST_OFF_MSG: &str = "Fast mode: off";
 const WORKFLOW_ON_MSG: &str = "Workflow mode: on";
 const WORKFLOW_OFF_MSG: &str = "Workflow mode: off";
 const BTW_USAGE_MSG: &str = "Usage: /btw <question>";
+pub(crate) const CHECKOUT_IN_FLIGHT_MSG: &str = "Branch checkout in progress, please wait";
 const AGENT_BUSY_MSG: &str = "Agent is busy, try again later";
 const SHELL_CD_REFUSED_MSG: &str = "Only /cd can change the working directory";
 const UNKNOWN_COMMAND_PREFIX: &str = "Unknown command:";
@@ -196,6 +202,9 @@ enum KeyboardOwner {
     FilePicker,
     Queue,
     RewindPicker,
+    TreeNavigator,
+    HistoryOverlay,
+    SessionSearch,
     ThemePicker,
     ModelPicker,
     LoginPicker,
@@ -501,6 +510,29 @@ pub struct App {
     pub(super) login_picker: LoginPicker,
     pub(super) mcp_picker: McpPicker,
     pub(super) rewind_picker: RewindPicker,
+    pub(crate) tree_navigator: TreeNavigator,
+    pub(crate) tree_generation: u64,
+    /// Which session `tree_navigator` is currently inspecting (may differ from `state.session.id` in read-only inspection).
+    pub(crate) tree_target_session: Option<maki_storage::id::MakiId>,
+    pub(crate) session_search_modal: SessionSearchModal,
+    pub(crate) history_overlay: HistoryOverlay,
+    /// Armed target for branch checkout confirmation when incompatible background tasks are running.
+    pub(crate) pending_tree_checkout_confirm: Option<(
+        maki_storage::journal::EventId,
+        maki_storage::journal::BranchId,
+        Option<maki_storage::journal::EventId>,
+    )>,
+    /// Armed branch summary draft awaiting confirmation to stop incompatible tasks.
+    pub(crate) pending_summary_confirm:
+        Option<crate::components::tree_navigator::BranchSummaryDraft>,
+    /// Armed rewind entry awaiting confirmation to stop incompatible tasks.
+    pub(crate) pending_rewind_confirm: Option<crate::components::rewind_picker::RewindEntry>,
+    /// True while an async v4 branch checkout / summary commit / rewind is in flight.
+    /// Blocks new prompt submissions, queued-run starts, and concurrent checkouts.
+    pub(crate) checkout_in_flight: bool,
+    /// Monotonic generation bumped on every checkout start, reset, or session swap
+    /// so stale async completions can never mutate UI state or respawn agents.
+    pub(crate) checkout_generation: u64,
     pub(super) alert_modal: AlertModal,
     pub(super) help_modal: HelpModal,
     pub(super) usage_modal: UsageModal,
@@ -567,6 +599,7 @@ pub struct App {
     pub(crate) paste_rx: Vec<oneshot::Receiver<Result<PastedContent, String>>>,
     pub(crate) mouse_paste_rx: Vec<oneshot::Receiver<Option<String>>>,
     storage_writer: Arc<StorageWriter>,
+    pub(crate) v4_lane: Option<V4SessionLane>,
     last_sent: Option<Sent>,
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
@@ -664,6 +697,18 @@ impl App {
             login_picker: LoginPicker::new(),
             mcp_picker: McpPicker::new(mcp_reader, mcp_config_errors),
             rewind_picker: RewindPicker::new(),
+            tree_navigator: TreeNavigator::new().with_scroll_owner(ScrollOwner::TreeNavigator),
+            tree_generation: 0,
+            tree_target_session: None,
+            session_search_modal: SessionSearchModal::new()
+                .with_scroll_owner(ScrollOwner::SessionSearch),
+            history_overlay: HistoryOverlay::new(ui_config.clone(), lua_event_handle.clone())
+                .with_scroll_owner(ScrollOwner::HistoryOverlay),
+            pending_tree_checkout_confirm: None,
+            pending_summary_confirm: None,
+            pending_rewind_confirm: None,
+            checkout_in_flight: false,
+            checkout_generation: 0,
             alert_modal: AlertModal::new(),
             help_modal: HelpModal::new(),
             usage_modal: UsageModal::new(),
@@ -706,6 +751,7 @@ impl App {
             paste_rx: vec![],
             mouse_paste_rx: vec![],
             storage_writer,
+            v4_lane: None,
             last_sent: None,
             shell: shell::ShellState::default(),
             ui_config,
@@ -1364,6 +1410,14 @@ impl App {
                 }
             };
         }
+        if self.tree_navigator.is_open() {
+            if self.tree_navigator.contains(pos) {
+                self.tree_navigator.scroll_at(pos, delta);
+            }
+            return true;
+        }
+        try_picker!(self.history_overlay);
+        try_picker!(self.session_search_modal);
         try_picker!(self.file_picker);
         try_picker!(self.rewind_picker);
         try_picker!(self.theme_picker);
@@ -1539,10 +1593,36 @@ impl App {
             }
             KeyboardOwner::RewindPicker => Some(match self.rewind_picker.handle_key(key) {
                 RewindPickerAction::Consumed => vec![],
-                RewindPickerAction::Select(entry) => self.rewind_to(entry),
+                RewindPickerAction::Select(entry) => {
+                    if self.v4_lane.is_some() {
+                        // NEVER fall back to destructive legacy `rewind_to` on a v4 session.
+                        if entry.event_id.is_some() {
+                            vec![Action::RewindTo(entry)]
+                        } else {
+                            self.flash(
+                                "Cannot rewind to synthetic turn on a v4 session".to_owned(),
+                            );
+                            vec![]
+                        }
+                    } else {
+                        self.rewind_to(entry)
+                    }
+                }
                 RewindPickerAction::Fork(entry) => self.fork_to(entry),
                 RewindPickerAction::Close => vec![],
             }),
+            KeyboardOwner::TreeNavigator => {
+                let action = self.tree_navigator.handle_key(key);
+                Some(self.handle_tree_nav_action(action))
+            }
+            KeyboardOwner::HistoryOverlay => {
+                let action = self.history_overlay.handle_key(key);
+                Some(self.handle_history_overlay_action(action))
+            }
+            KeyboardOwner::SessionSearch => {
+                let action = self.session_search_modal.handle_key(key);
+                Some(self.handle_session_search_action(action))
+            }
             KeyboardOwner::ThemePicker => Some(match self.theme_picker.handle_key(key) {
                 ThemePickerAction::Consumed => vec![],
                 ThemePickerAction::Closed => vec![],
@@ -1602,6 +1682,149 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    pub(crate) fn history_sink(&self) -> Option<maki_agent::HistorySink> {
+        self.v4_lane.as_ref().map(V4SessionLane::sink)
+    }
+
+    pub(crate) fn handle_tree_nav_action(&mut self, action: TreeNavAction) -> Vec<Action> {
+        match action {
+            TreeNavAction::Close => {
+                self.pending_tree_checkout_confirm = None;
+                self.pending_summary_confirm = None;
+                self.tree_target_session = None;
+                vec![Action::CancelBranchSummary]
+            }
+            TreeNavAction::Consumed => vec![],
+            TreeNavAction::RequestPreview(target) => vec![Action::LoadTreePreview {
+                generation: self.tree_generation,
+                target,
+            }],
+            TreeNavAction::JumpClean {
+                target,
+                branch_id,
+                restore_prompt_from,
+            } => {
+                let confirmed = self.pending_tree_checkout_confirm.as_ref()
+                    == Some(&(target, branch_id, restore_prompt_from));
+                if confirmed {
+                    self.pending_tree_checkout_confirm = None;
+                }
+                vec![Action::TreeCheckout {
+                    target,
+                    branch_id,
+                    restore_prompt_from,
+                    force_stop_tasks: confirmed,
+                }]
+            }
+            TreeNavAction::RequestBranchSummary {
+                from,
+                target,
+                lca,
+                instructions,
+                restore_prompt_from,
+            } => vec![Action::RequestBranchSummary {
+                from,
+                target,
+                lca,
+                instructions,
+                restore_prompt_from,
+            }],
+            TreeNavAction::AcceptBranchSummary(draft) => {
+                let confirmed = self.pending_summary_confirm.as_ref() == Some(&draft);
+                if confirmed {
+                    self.pending_summary_confirm = None;
+                }
+                vec![Action::AcceptBranchSummary {
+                    draft,
+                    force_stop_tasks: confirmed,
+                }]
+            }
+            TreeNavAction::CancelBranchSummary => {
+                self.pending_summary_confirm = None;
+                vec![Action::CancelBranchSummary]
+            }
+            TreeNavAction::Fork {
+                target,
+                branch_id,
+                restore_prompt_from,
+            } => {
+                vec![Action::TreeFork {
+                    target,
+                    branch_id,
+                    restore_prompt_from,
+                }]
+            }
+            TreeNavAction::SetLabel { target, key, value } => {
+                if let maki_storage::journal::LabelTarget::Branch(b) = target
+                    && b == self.state.active_branch
+                    && key == BRANCH_NAME_KEY
+                {
+                    self.state.active_branch_name = value.clone();
+                }
+                vec![Action::SetLabel { target, key, value }]
+            }
+            TreeNavAction::ToggleBookmark { target } => {
+                // `TreeNavigator::handle_normal_key` already toggled the bookmark in its local view;
+                // read the updated value back so persistence matches UI state.
+                let is_now_bookmarked = self
+                    .tree_navigator
+                    .is_bookmarked(target);
+                let value = is_now_bookmarked.then(|| "1".to_owned());
+                vec![Action::SetLabel {
+                    target: maki_storage::journal::LabelTarget::Node(target),
+                    key: BOOKMARK_LABEL_KEY.to_owned(),
+                    value,
+                }]
+            }
+            TreeNavAction::RequestSubagentSteps {
+                launch_event_id,
+                parent_tool_id,
+            } => vec![Action::LoadSubagentSteps {
+                generation: self.tree_generation,
+                launch_event_id,
+                parent_tool_id,
+            }],
+        }
+    }
+
+    pub(crate) fn handle_session_search_action(
+        &mut self,
+        action: SessionSearchAction,
+    ) -> Vec<Action> {
+        match action {
+            SessionSearchAction::Consumed => vec![],
+            SessionSearchAction::Close => vec![Action::SessionSearch(SessionSearchAction::Close)],
+            other => vec![Action::SessionSearch(other)],
+        }
+    }
+
+    pub(crate) fn handle_history_overlay_action(
+        &mut self,
+        action: HistoryOverlayAction,
+    ) -> Vec<Action> {
+        match action {
+            HistoryOverlayAction::Close | HistoryOverlayAction::Consumed => vec![],
+            HistoryOverlayAction::LoadEpoch {
+                generation,
+                session_id,
+                source,
+            } => vec![Action::LoadHistoryEpoch {
+                generation,
+                session_id,
+                source,
+            }],
+            HistoryOverlayAction::OpenTree {
+                session_id,
+                event_id,
+            } => vec![Action::OpenTreeForSession {
+                session_id,
+                event_id,
+                read_only: false,
+                full_preview: false,
+            }],
         }
     }
 
@@ -2136,6 +2359,14 @@ impl App {
         if key::MODEL_PICKER.matches(key) {
             return self.run_builtin(BuiltinAction::ModelPicker);
         }
+        if key::SESSIONS.matches(key) {
+            return vec![Action::OpenSessionSearch {
+                select_latest_stored: false,
+            }];
+        }
+        if key::TREE.matches(key) {
+            return vec![Action::OpenTree];
+        }
         if key::UNDO.matches(key) {
             if mode == InputMode::Insert && self.input_box.undo() {
                 self.input_changed(InputWriter::Anyone);
@@ -2206,14 +2437,14 @@ impl App {
             } else if working {
                 self.handle_cancel()
             } else {
-                self.open_rewind_picker()
+                vec![Action::OpenTree]
             };
         }
         self.last_esc = Some(Instant::now());
         let hint = if in_subagent || working {
             FLASH_CANCEL
         } else {
-            FLASH_REWIND
+            FLASH_TREE
         };
         // Esc never reaches background work, which a flash about stopping
         // would otherwise suggest.
@@ -2262,7 +2493,8 @@ impl App {
     /// error (`start_run` clears it), and the error a failed `--exit-on-done`
     /// turn exits with.
     fn takes_wake(&self) -> bool {
-        !self.runs_turn()
+        !self.checkout_in_flight
+            && !self.runs_turn()
             && !self.awaiting_input()
             && self.recoverable_queue.is_empty()
             && self.exit_request != ExitRequest::Error
@@ -2467,6 +2699,9 @@ impl App {
             KeyboardOwner::Search => &self.search_modal,
             KeyboardOwner::FilePicker => &self.file_picker,
             KeyboardOwner::RewindPicker => &self.rewind_picker,
+            KeyboardOwner::TreeNavigator => &self.tree_navigator,
+            KeyboardOwner::SessionSearch => &self.session_search_modal,
+            KeyboardOwner::HistoryOverlay => &self.history_overlay,
             KeyboardOwner::ThemePicker => &self.theme_picker,
             KeyboardOwner::ModelPicker => &self.model_picker,
             KeyboardOwner::LoginPicker => &self.login_picker,
@@ -2488,6 +2723,9 @@ impl App {
             KeyboardOwner::Search => &mut self.search_modal,
             KeyboardOwner::FilePicker => &mut self.file_picker,
             KeyboardOwner::RewindPicker => &mut self.rewind_picker,
+            KeyboardOwner::TreeNavigator => &mut self.tree_navigator,
+            KeyboardOwner::SessionSearch => &mut self.session_search_modal,
+            KeyboardOwner::HistoryOverlay => &mut self.history_overlay,
             KeyboardOwner::ThemePicker => &mut self.theme_picker,
             KeyboardOwner::ModelPicker => &mut self.model_picker,
             KeyboardOwner::LoginPicker => &mut self.login_picker,
@@ -2567,6 +2805,7 @@ impl App {
             | self.tick_file_picker()
             | self.tick_input_changed()
             | self.tick_background_moves()
+            | self.history_overlay.tick()
             | Dirty::any(self.chats.iter_mut().map(Chat::tick))
     }
 
@@ -2706,6 +2945,13 @@ impl App {
             }
             KeyboardOwner::FilePicker => self.file_picker.handle_paste(text),
             KeyboardOwner::RewindPicker => self.rewind_picker.handle_paste(text),
+            KeyboardOwner::TreeNavigator => self.tree_navigator.handle_paste(text),
+            KeyboardOwner::SessionSearch => {
+                let action = self.session_search_modal.handle_paste(text);
+                let actions = self.handle_session_search_action(action);
+                self.pending_actions.extend(actions);
+            }
+            KeyboardOwner::HistoryOverlay => {}
             KeyboardOwner::ThemePicker => self.theme_picker.handle_paste(text),
             KeyboardOwner::ModelPicker => self.model_picker.handle_paste(text),
             KeyboardOwner::LoginPicker => self.login_picker.handle_paste(text),

@@ -4,12 +4,21 @@ expression: command.render_long_help()
 ---
 Write a session as a portable JSON transcript to stdout
 
-Usage: maki-sini session export <SESSION_ID>
+Usage: maki-sini session export [OPTIONS] <SESSION_ID>
 
 Arguments:
   <SESSION_ID>
           Session ID (see `maki session list`)
 
 Options:
+      --at <EVENT_ID>
+          Project the conversation at this event instead of the active cursor
+
+      --branch <NAME_OR_ID>
+          Project the head of a branch by name or numeric ID
+
+      --tree
+          Include the full committed journal and payloads instead of a linear transcript
+
   -h, --help
           Print help

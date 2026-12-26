@@ -5,6 +5,7 @@ pub mod command;
 pub(crate) mod file_picker;
 pub(crate) mod form;
 pub(crate) mod help_modal;
+pub mod history_overlay;
 pub mod input;
 pub mod keybindings;
 pub(crate) mod list_picker;
@@ -20,12 +21,14 @@ pub mod queue_panel;
 pub(crate) mod rewind_picker;
 pub(crate) mod scrollbar;
 pub(crate) mod search_modal;
+pub mod session_search_modal;
 pub(crate) mod split_layout;
 pub mod status_bar;
 pub(crate) mod streaming_content;
 pub(crate) mod theme_picker;
 pub(crate) mod thinking;
 pub(crate) mod tool_display;
+pub mod tree_navigator;
 pub(crate) mod usage_modal;
 
 use std::sync::Arc;
@@ -311,6 +314,81 @@ pub enum Action {
     RestartAgent(Vec<Message>),
     /// A copy of this session, to run beside it and take the focus.
     OpenFork(Box<OpenSession>),
+    /// Open `/tree` (`F2`) for the current session: flush sink, build TreeIndex, open TreeNavigator.
+    OpenTree,
+    /// Open native `/sessions` (`Ctrl+P` or bare `-r`) session search modal.
+    OpenSessionSearch {
+        select_latest_stored: bool,
+    },
+    /// Actions emitted from `SessionSearchModal` to `EventLoop`.
+    SessionSearch(crate::components::session_search_modal::SessionSearchAction),
+    /// Open the read-only pre-compaction history overlay (`/history` or clicking a compaction divider).
+    OpenHistoryOverlay {
+        epoch_index: Option<usize>,
+    },
+    /// Load a specific pre-compaction epoch into `HistoryOverlay`.
+    LoadHistoryEpoch {
+        generation: u64,
+        session_id: maki_storage::id::MakiId,
+        source: crate::components::history_overlay::HistoryEpochSource,
+    },
+    /// Open `/tree` focused at an optional event on a specific session (used from `HistoryOverlay`).
+    OpenTreeForSession {
+        session_id: maki_storage::id::MakiId,
+        event_id: Option<maki_storage::journal::EventId>,
+        read_only: bool,
+        full_preview: bool,
+    },
+    /// Load full payload preview for a node, turn, or compaction selected in `TreeNavigator`.
+    LoadTreePreview {
+        generation: u64,
+        target: crate::components::tree_navigator::PreviewTarget,
+    },
+    /// Load saved subagent transcript steps lazily for an expanded launch node in `TreeNavigator`.
+    LoadSubagentSteps {
+        generation: u64,
+        launch_event_id: maki_storage::journal::EventId,
+        parent_tool_id: Option<String>,
+    },
+    /// Non-destructive checkout to a target node in the v4 history tree.
+    TreeCheckout {
+        target: maki_storage::journal::EventId,
+        branch_id: maki_storage::journal::BranchId,
+        restore_prompt_from: Option<maki_storage::journal::EventId>,
+        /// When true, the caller already confirmed stopping incompatible tasks.
+        force_stop_tasks: bool,
+    },
+    /// Generate an async cancellable branch summary for departure path `from` -> `target`.
+    RequestBranchSummary {
+        from: maki_storage::journal::EventId,
+        target: maki_storage::journal::EventId,
+        lca: Option<maki_storage::journal::EventId>,
+        instructions: Option<String>,
+        restore_prompt_from: Option<maki_storage::journal::EventId>,
+    },
+    /// Cancel any in-flight branch summary generation.
+    CancelBranchSummary,
+    /// Atomically commit checkout + reviewed branch summary in one `apply_ops` transaction.
+    AcceptBranchSummary {
+        draft: crate::components::tree_navigator::BranchSummaryDraft,
+        force_stop_tasks: bool,
+    },
+    /// Fork a new independent tab seeded from `session_at(target)`.
+    TreeFork {
+        target: maki_storage::journal::EventId,
+        branch_id: maki_storage::journal::BranchId,
+        restore_prompt_from: Option<maki_storage::journal::EventId>,
+    },
+    /// Persist a label (or branch name / bookmark) on the live session's v4 sink.
+    SetLabel {
+        target: maki_storage::journal::LabelTarget,
+        key: String,
+        value: Option<String>,
+    },
+    /// Rewind picker selected a turn: route non-destructively via v4 Checkout when available.
+    RewindTo(crate::components::rewind_picker::RewindEntry),
+    /// Open rewind picker after resolving projected event IDs if v4 lane is active.
+    OpenRewindPicker,
     ChangeModel(String),
     /// The session's context window cap moved; re-derive its model slot.
     ReapplyModel,
@@ -430,6 +508,8 @@ pub struct DisplayMessage {
     pub detail_expanded: bool,
     /// On a notice that answers a background task: how the task ended.
     pub task_end: Option<BackgroundOutcome>,
+    /// True when this notice is a compaction boundary that opens the pre-compaction history viewer on click.
+    pub compaction_boundary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -504,6 +584,7 @@ impl DisplayMessage {
             detail: None,
             detail_expanded: false,
             task_end: None,
+            compaction_boundary: false,
         }
     }
 
@@ -542,6 +623,14 @@ impl DisplayMessage {
             detail: None,
             detail_expanded: false,
             task_end: None,
+            compaction_boundary: false,
+        }
+    }
+
+    pub fn compaction_divider(text: String) -> Self {
+        Self {
+            compaction_boundary: true,
+            ..Self::new(DisplayRole::Notice, text)
         }
     }
 

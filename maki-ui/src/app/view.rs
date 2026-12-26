@@ -60,6 +60,8 @@ impl App {
             KeyboardOwner::Search
             | KeyboardOwner::FilePicker
             | KeyboardOwner::RewindPicker
+            | KeyboardOwner::TreeNavigator
+            | KeyboardOwner::SessionSearch
             | KeyboardOwner::ThemePicker
             | KeyboardOwner::ModelPicker
             | KeyboardOwner::LoginPicker
@@ -69,6 +71,7 @@ impl App {
             | KeyboardOwner::Help
             | KeyboardOwner::Usage
             | KeyboardOwner::Btw
+            | KeyboardOwner::HistoryOverlay
             | KeyboardOwner::Queue => None,
         }
     }
@@ -310,6 +313,24 @@ impl App {
                 self.rewind_picker.view(frame, full),
             );
         }
+        if self.session_search_modal.is_open() {
+            record(
+                KeyboardOwner::SessionSearch,
+                self.session_search_modal.view(frame, full),
+            );
+        }
+        if self.history_overlay.is_open() {
+            record(
+                KeyboardOwner::HistoryOverlay,
+                self.history_overlay.view(frame, full),
+            );
+        }
+        if self.tree_navigator.is_open() {
+            record(
+                KeyboardOwner::TreeNavigator,
+                self.tree_navigator.view(frame, full),
+            );
+        }
         if self.theme_picker.is_open() {
             record(
                 KeyboardOwner::ThemePicker,
@@ -404,6 +425,7 @@ impl App {
             },
             auto_scroll: chat.auto_scroll(),
             chat_name,
+            branch_name: self.state.active_branch_name.as_deref(),
             thinking_label: opts.thinking.status_label(),
             fast: opts.fast,
             workflow: self.state.workflow,

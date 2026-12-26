@@ -125,6 +125,9 @@ impl App {
     /// paths so they cannot drift. Expects raw text: interpretation (slash
     /// commands, `exit`, `!`) is the caller's job, or skipped on purpose.
     pub(crate) fn submit_prompt(&mut self, msg: QueuedMessage) -> SubmitOutcome {
+        if self.checkout_in_flight {
+            return SubmitOutcome::Rejected(super::CHECKOUT_IN_FLIGHT_MSG);
+        }
         if msg.text.trim().is_empty() && msg.images.is_empty() {
             return SubmitOutcome::Rejected(EMPTY_PROMPT_ERR);
         }
@@ -294,7 +297,7 @@ impl App {
     }
 
     pub(crate) fn start_woken_run(&mut self) -> Vec<Action> {
-        if !self.takes_wake() {
+        if self.checkout_in_flight || !self.takes_wake() {
             return Vec::new();
         }
         let preamble = self

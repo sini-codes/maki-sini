@@ -1,0 +1,29 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Search session metadata, or transcripts with --full-text or text:<term>
+
+Usage: maki-sini session search [OPTIONS] <QUERY>...
+
+Arguments:
+  <QUERY>...
+          Search words and filters (e.g. label:bug file:main.rs)
+
+Options:
+  -g, --global
+          Include all projects
+
+      --full-text
+          Scan message and tool payloads
+
+      --json
+          Print matches as one JSON array
+
+      --limit <N>
+          Maximum number of results
+          
+          [default: 200]
+
+  -h, --help
+          Print help

@@ -28,6 +28,7 @@ const CWD_MODEL_SEPARATOR: &str = "  ";
 const FAST_LABEL: &str = " [fast]";
 const WORKFLOW_LABEL: &str = " [workflow]";
 const RESTRICTED_LABEL: &str = " [restricted]";
+const PATH_BRANCH_PREFIX: &str = " path:";
 
 pub struct UsageStats {
     /// The whole session's bill, drawn next to the focused chat's own once
@@ -63,6 +64,10 @@ pub struct StatusBarContext<'a> {
     pub stats: UsageStats,
     pub auto_scroll: bool,
     pub chat_name: Option<&'a str>,
+    /// Optional active session-tree branch name (rendered as `path:<name>`),
+    /// kept distinct from the Git branch in `cwd_branch` and dropped before
+    /// cost/context on narrow terminals.
+    pub branch_name: Option<&'a str>,
     pub thinking_label: Option<Cow<'static, str>>,
     pub fast: bool,
     pub workflow: bool,
@@ -309,7 +314,30 @@ impl StatusBar {
                     .map(Span::width)
                     .sum::<usize>()
                     + CWD_MODEL_SEPARATOR.width();
-                let available = (area.width as usize).saturating_sub(reserved);
+                let mut available = (area.width as usize).saturating_sub(reserved);
+
+                // Drop `path:<name>` before cost/context on narrow terminals.
+                let branch_span = ctx
+                    .branch_name
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .and_then(|name| {
+                        let span = Span::styled(
+                            format!("{PATH_BRANCH_PREFIX}{name}"),
+                            theme::current().status_dim,
+                        );
+                        let w = span.width();
+                        if available >= w {
+                            available -= w;
+                            Some(span)
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(span) = branch_span {
+                    left_spans.push(span);
+                }
+
                 let model = truncate_tail(ctx.model_id, available / 2);
                 let cwd = truncate_tail(&self.cwd_branch, available.saturating_sub(model.width()));
 
@@ -517,6 +545,7 @@ mod tests {
             },
             auto_scroll: true,
             chat_name: None,
+            branch_name: None,
             thinking_label: None,
             fast: false,
             workflow: false,
@@ -785,5 +814,36 @@ mod tests {
         let ticking = bar.cadence(&ctx.motion) == Cadence::SPINNER;
         let moving = working || restoring;
         assert_eq!((drawn, ticking), (moving, moving));
+    }
+
+    #[test]
+    fn named_branch_renders_separately_and_drops_before_cost_and_context_when_narrow() {
+        let mut bar = StatusBar::new(FLASH_TTL);
+        bar.cwd_branch = "~/repo:git-main".into();
+        let mut ctx = context(&Status::Idle, None, false);
+        ctx.branch_name = Some("experiment-a");
+
+        // Wide terminal shows both git branch and path:<name> plus cost/context.
+        let wide = draw_bar(&bar, &ctx);
+        assert!(wide.contains("git-main"), "git branch missing: {wide}");
+        assert!(wide.contains("path:experiment-a"), "path branch missing: {wide}");
+        assert!(wide.contains(CHAT_COST_TEXT), "cost missing: {wide}");
+        assert!(wide.contains("12.0k/200.0k"), "context missing: {wide}");
+
+        // Narrow terminal drops path:<name> before cost/context.
+        let mut narrow_term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(38, 1)).unwrap();
+        narrow_term
+            .draw(|f| bar.view(f, f.area(), &ctx))
+            .unwrap();
+        let narrow = crate::components::buffer_text(narrow_term.backend().buffer());
+        assert!(
+            !narrow.contains("path:experiment-a"),
+            "narrow bar should drop path:<name> first: {narrow}"
+        );
+        assert!(
+            narrow.contains(CHAT_COST_TEXT) && narrow.contains("12.0k/200.0k"),
+            "cost and context must survive on narrow bar: {narrow}"
+        );
     }
 }

@@ -1,4 +1,5 @@
 use std::env;
+use std::io;
 use std::slice;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,10 +16,12 @@ use serde_json::Value;
 use tracing::{info, warn};
 
 use super::frame::{NewFrame, RunContextBuilder, new_frame};
+pub(super) use super::history::strip_thinking;
 use super::history::{
-    History, SentPrefix, UNAVAILABLE_RESULT, close_dangling_tool_calls,
-    remove_orphaned_tool_results, stamp_new, strip_thinking,
+    History, SentPrefix, UNAVAILABLE_RESULT, close_dangling_tool_calls, is_bound,
+    remove_orphaned_tool_results, stamp_new,
 };
+use super::history_sink::{ContextRewriteItem, HistoryOp};
 use super::streaming::{
     Answered, OutputBudget, StreamError, StreamRequest, min_output, stream_with_retry,
 };
@@ -31,6 +34,7 @@ use crate::{
 };
 
 pub(super) const CONTINUE_AFTER_COMPACT: &str = "Context was automatically compacted mid-run; the user did not pause or send a new message. Continue executing immediately from where you left off without recapping or asking for confirmation. Only stop and ask the user if you are genuinely blocked by an unresolvable ambiguity or missing external input. If the summary contains a todo list, restore it with todo_write and keep it updated. If you learned important project context during this session, consider saving it to memory before it's lost.";
+const BUDGET_EXHAUSTED: &str = "Branch summary exceeded the run budget";
 const SUMMARY_QUESTION: &str = "What did we do so far?";
 const FORK_TEXT_ONLY: &str = "Reply with text only and call no tools. They are listed only so this request shares the session's prompt cache.";
 const TOOL_RESULT_PLACEHOLDER: &str = "[tool result]";
@@ -38,7 +42,7 @@ const TOOL_RESULT_PLACEHOLDER: &str = "[tool result]";
 /// used to be a count, which kept three huge results and threw away thirty
 /// cheap ones, so one giant MCP dump could sit in the protected tail and blow
 /// the window on every retry.
-const RECENT_TOOL_RESULT_BUDGET: usize = 64 * 1024;
+pub(super) const RECENT_TOOL_RESULT_BUDGET: usize = 64 * 1024;
 /// A summary runs to a few thousand tokens. Giving compaction the full turn
 /// budget would reserve tens of thousands it cannot use, on the one request
 /// already sent under the most context pressure a session ever sees.
@@ -66,7 +70,7 @@ const TEXT_ONLY_SUMMARY: &str = "You called a tool. Tool calls are not allowed h
 const TOOL_CALL_REFUSED: &str = "Error: tool calls are not allowed in a summary request.";
 
 /// What a summary request offers the model: nothing, so it can only write.
-static NO_TOOLS: Value = Value::Array(Vec::new());
+pub(super) static NO_TOOLS: Value = Value::Array(Vec::new());
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CompactReason {
@@ -161,6 +165,7 @@ struct Summary {
 }
 
 pub(super) struct Compacted {
+    reason: CompactReason,
     result: Summary,
     summarized: usize,
     /// The last `carry_len` messages are input no turn has answered yet.
@@ -258,6 +263,14 @@ pub(super) async fn compact_history(
     carry_len: usize,
     config: &AgentConfig,
 ) -> Result<Compacted, AgentError> {
+    if let Some(sink) = history.sink() {
+        summarizer
+            .cancel
+            .race(sink.flush())
+            .await
+            .map_err(|_| AgentError::Cancelled)?
+            .map_err(|message| AgentError::Io(io::Error::other(message)))?;
+    }
     let started = Instant::now();
     summarizer.event_tx.send(AgentEvent::CompactionStarted)?;
     let keep = tail_budget(
@@ -279,6 +292,7 @@ pub(super) async fn compact_history(
         "compaction produced"
     );
     Ok(Compacted {
+        reason: trigger.reason(),
         result,
         summarized,
         carry_len,
@@ -299,12 +313,13 @@ pub(super) fn land(
     model: &Model,
 ) -> Landed {
     let Compacted {
+        reason,
         result,
         summarized,
         carry_len,
         duration,
     } = compacted;
-    let (mut messages, lead, carry_from) = rebuild_history(
+    let (mut messages, mut item_origins, lead, carry_from) = rebuild_history_with_origins(
         result.messages,
         history.as_slice(),
         summarized,
@@ -314,13 +329,47 @@ pub(super) fn land(
     // An unanswered prompt says what to do next better than the generic nudge.
     if matches!(after, After::Run) && messages.len() == carry_from {
         messages.push(stamp_new(Message::synthetic(CONTINUE_AFTER_COMPACT.into())));
+        item_origins.push((None, false));
+    }
+    // `restart_for_compaction` unbinds thinking signatures; mark any affected
+    // item as transformed so `V4SessionLane` stores the unbound payload instead
+    // of pointing to the original signed message via `Existing`.
+    for (msg, (_, unchanged)) in messages.iter().zip(item_origins.iter_mut()) {
+        if *unchanged && msg.content.iter().any(is_bound) {
+            *unchanged = false;
+        }
     }
     let context_size_before = gauge.size().max(result.input_tokens);
-    history.restart(messages, frame);
+    history.restart_for_compaction(messages, frame);
     // The measurement the gauge holds describes the transcript that was just
     // summarized away, so what is left is all it may count.
     if let Some((system, tools)) = history.request_prefix() {
         gauge.reset(history.as_slice(), system, tools);
+    }
+    if let (Some(sink), Some(frame)) = (history.sink(), history.frame()) {
+        let all_items: Vec<ContextRewriteItem> = history
+            .as_slice()
+            .iter()
+            .zip(item_origins)
+            .map(|(msg, (origin_index, unchanged))| ContextRewriteItem {
+                origin_index,
+                unchanged,
+                message: msg.clone(),
+            })
+            .collect();
+        let split = lead.min(all_items.len());
+        let mut head = all_items;
+        let tail = head.split_off(split);
+        sink.emit(HistoryOp::Compaction {
+            reason,
+            frame: Arc::clone(frame),
+            head,
+            tail,
+            carry_from,
+            lead,
+            tokens_before: context_size_before,
+            tokens_after: gauge.size(),
+        });
     }
     if let Some(mailbox) = mailbox {
         mailbox.settle_compact();
@@ -367,6 +416,8 @@ enum Route<'a> {
         /// the same cut summary again.
         lands_cut: bool,
     },
+    /// A preview must not silently prune earlier chunks to recover from overflow.
+    Branch { model: &'a Model },
     /// The session's next turn on its live prefix, which a warm prompt cache
     /// holds.
     Fork(SentPrefix<'a>),
@@ -400,6 +451,23 @@ impl From<SummaryFault> for AgentError {
 }
 
 impl Summarizer<'_> {
+    pub(super) async fn branch_summary(
+        &self,
+        messages: &mut Vec<Message>,
+        output_budget: u32,
+    ) -> Result<String, AgentError> {
+        // Planned output has a floor that may exceed the next merge's input budget.
+        let mut model = self.model.clone();
+        model.max_output_tokens = Some(
+            output_budget
+                .max(1)
+                .min(model.max_output_tokens.unwrap_or(u32::MAX)),
+        );
+        self.request(&Route::Branch { model: &model }, messages)
+            .await
+            .map(|result| result.summary)
+    }
+
     async fn summarize(
         &self,
         history: &History,
@@ -460,7 +528,7 @@ impl Summarizer<'_> {
         route: &Route<'_>,
         messages: &mut Vec<Message>,
     ) -> Result<Summary, AgentError> {
-        let summary_route = matches!(route, Route::Summary { .. });
+        let summary_route = !matches!(route, Route::Fork(_));
         let lands_cut = matches!(
             route,
             Route::Summary {
@@ -475,6 +543,11 @@ impl Summarizer<'_> {
         let mut attempt = 0;
 
         loop {
+            if matches!(route, Route::Branch { .. }) && self.ledger.exhausted() {
+                return Err(AgentError::Config {
+                    message: BUDGET_EXHAUSTED.into(),
+                });
+            }
             let can_retry = attempt + 1 < MAX_SUMMARY_ATTEMPTS;
             let retries_cut = summary_route && can_retry && !retried_cut;
             let request = self.stream_request(route, messages);
@@ -524,7 +597,7 @@ impl Summarizer<'_> {
                 // oversized result sitting in the protected tail. Collapse
                 // that first, and once there is nothing left to collapse,
                 // drop the oldest round rather than resend the same request.
-                SummaryFault::NoRoom(_) if summary_route && can_retry => {
+                SummaryFault::NoRoom(_) if matches!(route, Route::Summary { .. }) && can_retry => {
                     warn!(attempt, model = %model.id, ?fault, "compaction prompt left no room, pruning");
                     if !collapse_tool_results(messages, 0) {
                         truncate_oldest_round(messages);
@@ -600,9 +673,13 @@ impl Summarizer<'_> {
     ) -> StreamRequest<'r> {
         let session_id = self.session_id;
         match route {
-            Route::Summary { .. } => StreamRequest {
+            Route::Branch { .. } | Route::Summary { .. } => StreamRequest {
                 provider: self.provider,
-                model: self.model,
+                model: if let Route::Branch { model } = route {
+                    model
+                } else {
+                    self.model
+                },
                 messages,
                 system: COMPACTION_SYSTEM,
                 tools: &NO_TOOLS,
@@ -628,7 +705,7 @@ impl Summarizer<'_> {
 /// A cut through the transcript may leave a result without its call, or a
 /// call answered after the cut. A provider takes neither, so the one goes
 /// and the other is closed.
-fn pair_tool_calls(messages: &mut Vec<Message>) {
+pub(super) fn pair_tool_calls(messages: &mut Vec<Message>) {
     remove_orphaned_tool_results(messages);
     close_dangling_tool_calls(messages, UNAVAILABLE_RESULT);
 }
@@ -648,13 +725,89 @@ fn pair_tool_calls(messages: &mut Vec<Message>) {
 /// returned. Stamping the head now would run the transcript's clock backwards
 /// at the join, and a timing reader would see a negative gap. The compaction
 /// call's own wall time then falls to the first carried message instead.
+#[cfg(test)]
 fn rebuild_history(
-    mut result: Vec<Message>,
+    result: Vec<Message>,
     history: &[Message],
     summarized: usize,
     carry_len: usize,
     post_compaction_instructions: Option<&str>,
 ) -> (Vec<Message>, usize, usize) {
+    let (msgs, _origins, lead, carry_from) = rebuild_history_with_origins(
+        result,
+        history,
+        summarized,
+        carry_len,
+        post_compaction_instructions,
+    );
+    (msgs, lead, carry_from)
+}
+
+/// Pair tool calls while preserving each message's exact `(origin_index, unchanged)`
+/// metadata. Any message whose content blocks are stripped is marked `unchanged = false`,
+/// any message dropped whole has its metadata dropped too, and any synthetic closing
+/// tool-result message appended at the end gets `(None, false)`.
+fn pair_tracked_tool_calls(tracked: &mut Vec<(Message, Option<usize>, bool)>) {
+    let mut i = 0;
+    while i < tracked.len() {
+        if !matches!(tracked[i].0.role, Role::User) {
+            i += 1;
+            continue;
+        }
+        let valid_ids: Vec<String> = if i > 0 && matches!(tracked[i - 1].0.role, Role::Assistant) {
+            tracked[i - 1]
+                .0
+                .tool_uses()
+                .map(|(id, _, _)| id.to_owned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let content_len = tracked[i].0.content.len();
+        let mut had_results = false;
+        let mut kept_results = false;
+        tracked[i].0.content.retain(|b| match b {
+            ContentBlock::ToolResult { tool_use_id, .. } => {
+                had_results = true;
+                let keep = valid_ids.iter().any(|id| id == tool_use_id);
+                kept_results |= keep;
+                keep
+            }
+            _ => true,
+        });
+        if had_results && !kept_results {
+            tracked[i]
+                .0
+                .content
+                .retain(|b| !matches!(b, ContentBlock::Image { .. }));
+        }
+        if tracked[i].0.content.len() != content_len {
+            tracked[i].2 = false;
+        }
+        if tracked[i].0.content.is_empty() {
+            tracked.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut plain: Vec<Message> = tracked.iter().map(|(m, _, _)| m.clone()).collect();
+    let before = plain.len();
+    close_dangling_tool_calls(&mut plain, UNAVAILABLE_RESULT);
+    for added in plain.into_iter().skip(before) {
+        tracked.push((added, None, false));
+    }
+}
+
+type RebuiltHistory = (Vec<Message>, Vec<(Option<usize>, bool)>, usize, usize);
+
+fn rebuild_history_with_origins(
+    mut result: Vec<Message>,
+    history: &[Message],
+    summarized: usize,
+    carry_len: usize,
+    post_compaction_instructions: Option<&str>,
+) -> RebuiltHistory {
     let carried_at = history.get(summarized).and_then(|m| m.created_at);
     let stamp = |msg: Message| {
         stamp_new(Message {
@@ -676,18 +829,26 @@ fn rebuild_history(
         normalize(post_compaction_instructions)
             .map(|text| stamp(Message::synthetic(text.to_owned()))),
     );
-    // The carried part gets the same pairing as the head. The seam keeps a
-    // tail cut clean, but the carry can begin wherever unanswered input
-    // starts, and a provider rejects a result whose call is gone.
-    let mut carried: Vec<Message> = history[summarized..]
+    // The carried part gets the same pairing as the head. Track each kept
+    // message's exact pre-compaction index and whether it remained unmodified.
+    let mut carried: Vec<(Message, Option<usize>, bool)> = history[summarized..]
         .iter()
-        .filter(|m| !m.is_context_update())
-        .map(|msg| Message {
-            compaction: None,
-            ..msg.clone()
+        .enumerate()
+        .filter(|(_, m)| !m.is_context_update())
+        .map(|(offset, msg)| {
+            let origin_idx = summarized + offset;
+            let had_mark = msg.compaction.is_some();
+            (
+                Message {
+                    compaction: None,
+                    ..msg.clone()
+                },
+                Some(origin_idx),
+                !had_mark,
+            )
         })
         .collect();
-    pair_tool_calls(&mut carried);
+    pair_tracked_tool_calls(&mut carried);
     // The head ends with the summary's assistant message, so an assistant-led
     // tail needs a user message between the two. The bridge is part of the
     // head, so the next compaction summarizes it away.
@@ -696,11 +857,12 @@ fn rebuild_history(
         .is_some_and(|last| matches!(last.role, Role::Assistant))
         && carried
             .first()
-            .is_some_and(|first| matches!(first.role, Role::Assistant));
+            .is_some_and(|(first, _, _)| matches!(first.role, Role::Assistant));
     if needs_bridge {
         new_history.push(stamp(Message::synthetic(TAIL_BRIDGE.to_owned())));
     }
     let lead = new_history.len();
+    let mut origins: Vec<(Option<usize>, bool)> = vec![(None, false); lead];
     // The kept tail is in front of the model by the next request, so a later
     // compaction may summarize it. The carried input is not: no turn has
     // answered it yet, so it stays carried, and it is the last `carry_len`
@@ -713,8 +875,11 @@ fn rebuild_history(
         .filter(|m| !m.is_context_update())
         .count();
     let carry_from = lead + carried.len().saturating_sub(unanswered);
-    new_history.extend(carried);
-    (new_history, lead, carry_from)
+    for (msg, origin, unchanged) in carried {
+        new_history.push(msg);
+        origins.push((origin, unchanged));
+    }
+    (new_history, origins, lead, carry_from)
 }
 
 /// Reports the summary turn and pairs the question with its answer, text
@@ -928,7 +1093,7 @@ pub(super) fn is_overflow(context_tokens: u64, model: &Model, config: &AgentConf
     context_tokens >= u64::from(usable(model, config))
 }
 
-fn strip_images(messages: &mut [Message]) {
+pub(super) fn strip_images(messages: &mut [Message]) {
     for msg in messages {
         for block in &mut msg.content {
             if matches!(block, ContentBlock::Image { .. }) {
@@ -941,7 +1106,7 @@ fn strip_images(messages: &mut [Message]) {
 }
 
 /// Keep the newest tool results that fit, skipping oversized ones.
-fn collapse_tool_results(messages: &mut [Message], mut budget: usize) -> bool {
+pub(super) fn collapse_tool_results(messages: &mut [Message], mut budget: usize) -> bool {
     let mut collapsed = false;
     for message in messages.iter_mut().rev() {
         for block in message.content.iter_mut().rev() {
@@ -1015,13 +1180,217 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
-    use crate::AgentConfig;
     use crate::agent::frame::{RunContext, fit_frame};
     use crate::agent::testing::{default_model, text_response};
     use crate::cancel::CancelToken;
     use crate::session::StoredSession;
     use crate::tools::RequestTools;
+    use crate::{
+        AgentConfig, BranchSummaryPath, BranchSummaryRequest, BranchSummaryScope, HistorySink,
+        generate_branch_summary,
+    };
     use maki_config::CompactionBuffer;
+
+    const FLUSH_FAILURE: &str = "writer failed";
+    const EXPERIMENT_A: &str = "experiment A passed";
+    const EXPERIMENT_B: &str = "experiment B failed";
+    const BRANCH_WINDOW: u32 = 4096;
+    const LARGE_TURN_BYTES: usize = 5600;
+
+    #[test_case(true ; "durable")]
+    #[test_case(false ; "failed_flush")]
+    #[tokio::test]
+    async fn compaction_requires_a_durable_prefix(durable: bool) {
+        let (tx, mut rx) = unbounded_channel();
+        let provider = MockProvider::new(vec![scripted(&Reply::Summary)]);
+        let mut history =
+            History::new(vec![Message::user(KEPT_TEXT.into())]).with_sink(HistorySink::new(tx));
+        let gauge = &mut ContextGauge::default();
+        let config = &AgentConfig::default();
+        let cancel = &CancelToken::none();
+        let (result, ()) = tokio::join!(
+            summarize(&provider, &mut history, gauge, config, None, cancel),
+            async {
+                let Some(HistoryOp::Flush(ack)) = rx.recv().await else {
+                    panic!()
+                };
+                assert!(provider.requests.lock().unwrap().is_empty());
+                ack.send(if durable {
+                    Ok(())
+                } else {
+                    Err(FLUSH_FAILURE.into())
+                })
+                .unwrap();
+            }
+        );
+        if !durable {
+            assert_eq!(result.unwrap_err().to_string(), FLUSH_FAILURE);
+            assert!(provider.requests.lock().unwrap().is_empty());
+            assert!(rx.try_recv().is_err());
+            return;
+        }
+        result.unwrap();
+        let HistoryOp::Compaction {
+            head,
+            tail,
+            lead,
+            frame,
+            reason,
+            tokens_after,
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(reason, CompactReason::Manual);
+        assert_eq!(tokens_after, gauge.size());
+        assert_eq!(history.frame(), Some(&frame));
+        let head_msgs: Vec<Message> = head.into_iter().map(|item| item.message).collect();
+        let tail_msgs: Vec<Message> = tail.into_iter().map(|item| item.message).collect();
+        assert_eq!(head_msgs, history.as_slice()[..lead]);
+        assert_eq!(tail_msgs, history.as_slice()[lead..]);
+    }
+
+    #[test_case(true ; "separate_siblings")]
+    #[test_case(false ; "oversized_path")]
+    #[tokio::test]
+    async fn branch_summary_isolates_chunks_and_bills_retries(subtree: bool) {
+        let provider = MockProvider::new(
+            [Reply::Empty, Reply::Summary, Reply::Summary, Reply::Summary]
+                .iter()
+                .map(scripted)
+                .collect(),
+        );
+        let model = small_context_model(BRANCH_WINDOW);
+        let config = AgentConfig::default();
+        let ledger = Arc::new(RunLedger::default());
+        let path = |branch_id, label: &str| BranchSummaryPath {
+            branch_id,
+            label: Some(label.into()),
+            messages: vec![Message::user(label.into())],
+        };
+        let scope = if subtree {
+            BranchSummaryScope::Subtree {
+                lca: 1,
+                branches: vec![path(2, EXPERIMENT_A), path(3, EXPERIMENT_B)],
+            }
+        } else {
+            BranchSummaryScope::SinceLca { from: 4, lca: 1 }
+        };
+        let messages = if subtree {
+            Vec::new()
+        } else {
+            vec![
+                Message::user("a".repeat(LARGE_TURN_BYTES)),
+                tool_use(CUT_ID),
+                Message {
+                    role: Role::User,
+                    content: vec![tool_result(CUT_ID)],
+                    ..Default::default()
+                },
+                Message::user("b".repeat(LARGE_TURN_BYTES)),
+            ]
+        };
+        let request = BranchSummaryRequest {
+            scope,
+            messages,
+            source_tip: 4,
+            destination: 5,
+            custom_instructions: Some(REQUEST_EXTRA.into()),
+        };
+        let draft = generate_branch_summary(
+            request,
+            &provider,
+            &model,
+            &config,
+            &CancelToken::none(),
+            RetryPolicy::default(),
+            &ledger,
+        )
+        .await
+        .unwrap();
+        assert_eq!((draft.destination, draft.from_id, draft.lca_id), (5, 4, 1));
+        assert_eq!(draft.usage.input, 4 * ATTEMPT_INPUT);
+        assert_eq!(draft.usage, ledger.totals().usage);
+        assert_eq!(draft.cost, ledger.totals().cost);
+        assert!(
+            provider
+                .tools
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|tools| *tools == NO_TOOLS)
+        );
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        for request in requests.iter() {
+            assert!(
+                request
+                    .last()
+                    .unwrap()
+                    .user_text()
+                    .unwrap()
+                    .contains(REQUEST_EXTRA)
+            );
+            assert_tool_results_have_calls(request);
+            assert!(
+                estimate_prompt_tokens(request, COMPACTION_SYSTEM, &NO_TOOLS)
+                    <= usable(&model, &config)
+            );
+        }
+        if subtree {
+            assert!(contains_text(&requests[0], EXPERIMENT_A));
+            assert!(!contains_text(&requests[0], EXPERIMENT_B));
+            assert!(contains_text(&requests[2], EXPERIMENT_B));
+            assert!(!contains_text(&requests[2], EXPERIMENT_A));
+            for label in [EXPERIMENT_A, EXPERIMENT_B] {
+                assert!(
+                    requests[3]
+                        .iter()
+                        .any(|m| m.user_text().is_some_and(|text| text.contains(label)))
+                );
+            }
+        } else {
+            assert!(requests[0].iter().any(Message::has_tool_calls));
+            assert!(!requests[2].iter().any(Message::has_tool_calls));
+        }
+    }
+
+    #[test_case(true ; "cancelled_before_start")]
+    #[test_case(false ; "failed_after_retry")]
+    #[tokio::test]
+    async fn branch_summary_failure_returns_no_draft(cancelled: bool) {
+        let (trigger, cancel) = CancelToken::new();
+        if cancelled {
+            trigger.cancel();
+        }
+        let ledger = Arc::new(RunLedger::default());
+        let provider = MockProvider::new(vec![scripted(&Reply::Empty), scripted(&Reply::Empty)]);
+        let request = BranchSummaryRequest {
+            scope: BranchSummaryScope::Range { start: 1, end: 2 },
+            destination: 3,
+            messages: vec![Message::user(KEPT_TEXT.into())],
+            source_tip: 2,
+            custom_instructions: None,
+        };
+        let result = generate_branch_summary(
+            request,
+            &provider,
+            &default_model(),
+            &AgentConfig::default(),
+            &cancel,
+            RetryPolicy::default(),
+            &ledger,
+        )
+        .await;
+        if cancelled {
+            assert!(matches!(result, Err(AgentError::Cancelled)));
+            assert!(provider.requests.lock().unwrap().is_empty());
+        } else {
+            assert!(matches!(result, Err(AgentError::EmptySummary)));
+            assert_eq!(ledger.totals().usage.input, 2 * ATTEMPT_INPUT);
+        }
+    }
 
     #[test]
     fn rebuild_history_keeps_timestamps_monotonic_at_the_join() {
@@ -3197,5 +3566,51 @@ mod tests {
         assert!(
             matches!(&messages[0].content[..], [ContentBlock::Text { text }] if text == "keep me")
         );
+    }
+
+    #[test]
+    fn p1_1_rebuild_history_tracks_exact_origins_through_filter_and_tool_pairing() {
+        // Pre-compaction history indices:
+        // 0: User("old") - summarized
+        // 1: context_update - filtered out in tail!
+        // 2: User(ToolResult("orphan") + Text("keep with stripped result")) - modified in tail
+        // 3: User("untouched tail turn") - kept unchanged in tail
+        let history = vec![
+            Message::user("old".into()),
+            Message::context_update("cwd changed".into(), Default::default()),
+            Message {
+                role: Role::User,
+                content: vec![
+                    ContentBlock::tool_result("orphan_call", "res", false),
+                    ContentBlock::Text {
+                        text: "keep with stripped result".into(),
+                    },
+                ],
+                ..Default::default()
+            },
+            Message::user("untouched tail turn".into()),
+        ];
+        let result = vec![
+            Message::user(SUMMARY_QUESTION.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "summary".into(),
+                }],
+                ..Default::default()
+            },
+        ];
+        let (rebuilt, origins, lead, _carry_from) =
+            rebuild_history_with_origins(result, &history, 1, 0, None);
+        assert_eq!(lead, 2);
+        assert_eq!(rebuilt.len(), 4);
+        assert_eq!(origins.len(), 4);
+        // Synthetic head items have origin None, unchanged false.
+        assert_eq!(origins[0], (None, false));
+        assert_eq!(origins[1], (None, false));
+        // Tail item 0 came from index 2 (not shifted by filtered index 1!) and was modified.
+        assert_eq!(origins[2], (Some(2), false));
+        // Tail item 1 came from index 3 and remained completely unchanged!
+        assert_eq!(origins[3], (Some(3), true));
     }
 }

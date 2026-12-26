@@ -8,6 +8,7 @@ Usage: maki-sini session <COMMAND>
 
 Commands:
   list    List sessions
+  search  Search session metadata, or transcripts with --full-text or text:<term>
   delete  Delete a session
   export  Write a session as a portable JSON transcript to stdout
   import  Store a JSON transcript as a new session in this directory and print its ID

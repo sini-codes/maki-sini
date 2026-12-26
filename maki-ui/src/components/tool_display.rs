@@ -1148,6 +1148,7 @@ mod tests {
             detail: None,
             detail_expanded: false,
             task_end: None,
+            compaction_boundary: false,
         }
     }
 
@@ -1364,6 +1365,7 @@ mod tests {
             detail: None,
             detail_expanded: false,
             task_end: None,
+            compaction_boundary: false,
         }
     }
 
@@ -1465,6 +1467,7 @@ mod tests {
             detail: None,
             detail_expanded: false,
             task_end: None,
+            compaction_boundary: false,
         }
     }
 
@@ -1511,6 +1514,7 @@ mod tests {
             detail: None,
             detail_expanded: false,
             task_end: None,
+            compaction_boundary: false,
         }
     }
 
@@ -1838,6 +1842,7 @@ mod tests {
             detail: None,
             detail_expanded: false,
             task_end: None,
+            compaction_boundary: false,
         }
     }
 
@@ -2064,6 +2069,7 @@ mod tests {
             detail: None,
             detail_expanded: false,
             task_end: None,
+            compaction_boundary: false,
         }
     }
 
@@ -2180,6 +2186,7 @@ mod tests {
             detail: None,
             detail_expanded: false,
             task_end: None,
+            compaction_boundary: false,
         };
         assert!(
             search_text_for(&msg).contains("llm_output_here"),
@@ -2219,6 +2226,7 @@ mod tests {
             detail: None,
             detail_expanded: false,
             task_end: None,
+            compaction_boundary: false,
         };
         assert!(
             search_text_for(&msg).contains("body_fallback"),
@@ -2255,6 +2263,7 @@ mod tests {
             detail: None,
             detail_expanded: false,
             task_end: None,
+            compaction_boundary: false,
         };
         assert!(
             search_text_for(&msg).contains(LIVE_TEXT),

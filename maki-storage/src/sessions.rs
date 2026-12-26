@@ -17,11 +17,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
+use tempfile::NamedTempFile;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::catalog::{CATALOG_FILE, CatalogEntry, SessionCatalog};
 use crate::frame::StoredFrame;
+use crate::history_store::{self, SessionHistoryStore};
 use crate::id::{MakiId, MakiIdParseError};
+use crate::journal::JOURNAL_VERSION;
 use crate::paths::{canonical_key, session_task_logs_dir};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -29,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use crate::lock::{Lock, LockError};
 use crate::{StateDir, StorageError, atomic_write, now_epoch, plans};
 
-const SESSION_VERSION: u32 = 1;
+pub(crate) const SESSION_VERSION: u32 = 1;
 /// 3: messages write `kind` as a bare tag with `facts` beside it, records a
 /// v2 reader would skip. Bump it only when an older build would lose data
 /// reading the new shape. Additive changes (new fields, new block types) need
@@ -93,9 +97,11 @@ pub enum SessionError {
     #[error(
         "session log {newer} {found}; this build reads up to {latest}",
         newer = NEWER_LOG_FORMAT,
-        latest = LOG_FORMAT_VERSION
+        latest = JOURNAL_VERSION
     )]
     NewerLogFormat { found: u32 },
+    #[error("session history: {0}")]
+    History(String),
     #[error("session ID mismatch: log owns {log_id}, got {given_id}")]
     IdMismatch { log_id: MakiId, given_id: MakiId },
     #[error("session log {path} has header id {raw_id:?} that is not a valid id: {source}")]
@@ -269,6 +275,10 @@ impl SessionClaim {
         self.0.id
     }
 
+    pub(crate) fn protects(&self, dir: &Path) -> bool {
+        self.0.dir == dir && self.0.lock.is_some()
+    }
+
     /// Writes `session` the cheapest sound way: an append while the cursor this
     /// claim keeps still describes the file, a full rewrite otherwise.
     pub fn persist<M, U, T>(&self, session: &Session<M, U, T>) -> Result<(), SessionError>
@@ -294,7 +304,7 @@ impl SessionClaim {
 
     /// For writes that bypass [`Self::persist`], which leave the cursor
     /// pointing at a file that is gone.
-    fn forget_cursor(&self) {
+    pub(crate) fn forget_cursor(&self) {
         *self.0.cursor.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
@@ -904,6 +914,7 @@ pub struct SessionLog {
     /// changes (title, draft, updated_at) instead of dropping them.
     saved_meta: Vec<u8>,
     saved_frame: Option<Arc<StoredFrame>>,
+    catalog: Option<CatalogEntry>,
 }
 
 fn sub_msg_snapshot<M>(map: &HashMap<String, Arc<Vec<M>>>) -> HashMap<String, usize> {
@@ -916,35 +927,24 @@ fn sub_msg_snapshot<M>(map: &HashMap<String, Arc<Vec<M>>>) -> HashMap<String, us
 /// deleted: the turns compaction drops are history too. Its own path is
 /// untouched until the rename, so [`SessionLog::rewrite`] keeps its
 /// crash-safety promise.
-fn archive_if_dropping<M, U, T>(dir: &Path, session: &Session<M, U, T>)
+fn archive_if_dropping<M, U, T>(dir: &Path, session: &Session<M, U, T>) -> Result<(), SessionError>
 where
     M: LoggedMessage + Serialize + DeserializeOwned,
 {
     let path = jsonl_path(dir, session.id);
-    if !log_holds_dropped_messages(&path, &session.messages) {
-        return;
+    if !log_holds_dropped_messages(&path, &session.messages)? {
+        return Ok(());
     }
-
     let archive_dir = dir.join(ARCHIVE_DIR).join(session.id.to_string());
-    if let Err(e) = fs::create_dir_all(&archive_dir) {
-        warn!(error = %e, session_id = %session.id, "cannot create session archive dir");
-        return;
-    }
-    let next = next_archive_seq(&archive_dir);
+    fs::create_dir_all(&archive_dir).map_err(StorageError::from)?;
+    let next = next_archive_seq(&archive_dir)?;
     let archive_path = archive_dir.join(format!("{next}.jsonl"));
-    if let Err(e) = link_archive(&path, &archive_path) {
-        warn!(
-            error = %e,
-            session_id = %session.id,
-            "cannot archive session log before dropping rewrite"
-        );
-        return;
-    }
+    link_archive(&path, &archive_path).map_err(StorageError::from)?;
     // The live log is about to be renamed away. If the archive's directory
     // entry is not durable by then, a crash frees the only inode holding the
     // dropped turns, which is the loss this whole function exists to prevent.
     crate::sync_parent_dir(&archive_path);
-    write_archive_meta(&archive_path, session.sealed_by, session.updated_at);
+    write_archive_meta(&archive_path, session.sealed_by, session.updated_at)?;
     info!(
         session_id = %session.id,
         new_msgs = session.messages.len(),
@@ -952,6 +952,7 @@ where
         archive = %archive_path.display(),
         "archived session log before dropping rewrite"
     );
+    Ok(())
 }
 
 /// Whether `next` lacks messages `prev` holds: it is shorter, or its head
@@ -993,32 +994,47 @@ struct MsgLine<M> {
 /// writes were coalesced or the file came from another run. A longer log stops
 /// the scan at the first line past `next`. A growing one still walks to EOF
 /// once per rewrite, so it reads into one reused byte buffer instead of a
-/// `String` per line, which used to show up next to the write itself. A
-/// missing or unreadable file answers no: nobody should lose a save because
-/// the old file would not read.
-fn log_holds_dropped_messages<M>(path: &Path, next: &[M]) -> bool
+/// `String` per line. Only a missing file is safe to ignore.
+fn log_holds_dropped_messages<M>(path: &Path, next: &[M]) -> Result<bool, SessionError>
 where
     M: LoggedMessage + Serialize + DeserializeOwned,
 {
-    let Ok(file) = fs::File::open(path) else {
-        return false;
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(StorageError::from(e).into()),
     };
     let head_len = head_len(next);
     let mut reader = BufReader::new(file);
+    let mut header = String::new();
+    if reader.read_line(&mut header).map_err(StorageError::from)? == 0 {
+        return Ok(false);
+    }
+    if let Ok(header) = serde_json::from_str::<JsonlHeader>(&header) {
+        check_log_format(header.v)?;
+    } else {
+        return Ok(true);
+    }
     let mut line = Vec::new();
     let mut count = 0;
     loop {
         line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => return false,
-            Ok(_) => {}
+        if reader
+            .read_until(b'\n', &mut line)
+            .map_err(StorageError::from)?
+            == 0
+        {
+            return Ok(false);
         }
-        if !line.starts_with(MSG_PREFIX) {
+        if !line.starts_with(MSG_PREFIX)
+            && (line.starts_with(br#"{"t":""#)
+                || !serde_json::from_slice::<Value>(&line).is_ok_and(|r| r["t"] == "msg"))
+        {
             continue;
         }
         count += 1;
         if count > next.len() || (count <= head_len && message_changed(&line, &next[count - 1])) {
-            return true;
+            return Ok(true);
         }
     }
 }
@@ -1026,14 +1042,13 @@ where
 /// Every headless process starts with a rewrite, so a wrong yes here would
 /// copy the whole log into the archive on each run. That is why the old message
 /// is read and written again the way this build writes it: one an older build
-/// wrote in another shape is still the same message. One this build cannot
-/// read gives no verdict and leaves it to the count.
+/// wrote in another shape is still the same message. Preserve unreadable heads.
 fn message_changed<M>(line: &[u8], next: &M) -> bool
 where
     M: LoggedMessage + Serialize + DeserializeOwned,
 {
     let Ok(MsgLine { d: prev }) = serde_json::from_slice::<MsgLine<M>>(line) else {
-        return false;
+        return true;
     };
     !is_same_message(&prev, next)
 }
@@ -1052,10 +1067,12 @@ fn link_archive(from: &Path, to: &Path) -> Result<(), std::io::Error> {
     if fs::hard_link(from, to).is_err() {
         // `create_new` first: the name is only free if the seq scan saw every
         // archive, and `fs::copy` would truncate the one it collided with.
-        OpenOptions::new().write(true).create_new(true).open(to)?;
-        fs::copy(from, to).inspect_err(|_| {
-            let _ = fs::remove_file(to);
-        })?;
+        let copy = OpenOptions::new().write(true).create_new(true).open(to)?;
+        fs::copy(from, to)
+            .and_then(|_| copy.sync_data())
+            .inspect_err(|_| {
+                let _ = fs::remove_file(to);
+            })?;
     }
     Ok(())
 }
@@ -1063,18 +1080,19 @@ fn link_archive(from: &Path, to: &Path) -> Result<(), std::io::Error> {
 /// The next `<seq>.jsonl`, counting up from the newest name already there. A
 /// number cannot step back the way a clock does after an NTP fix or a suspend,
 /// so the order is always the truth. The mtime says when.
-fn next_archive_seq(archive_dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(archive_dir) else {
-        return 1;
-    };
-    let newest = entries.flatten().filter_map(|entry| {
-        let path = entry.path();
-        if !is_jsonl(&path) {
-            return None;
+fn next_archive_seq(archive_dir: &Path) -> Result<u64, StorageError> {
+    let mut newest = 0;
+    for entry in fs::read_dir(archive_dir)? {
+        let path = entry?.path();
+        if is_jsonl(&path)
+            && let Some(seq) = path
+                .file_stem()
+                .and_then(|s| s.to_str()?.parse::<u64>().ok())
+        {
+            newest = newest.max(seq);
         }
-        path.file_stem()?.to_str()?.parse::<u64>().ok()
-    });
-    newest.max().map_or(1, |seq| seq + 1)
+    }
+    Ok(newest.saturating_add(1))
 }
 
 /// What sealed a window: the rewrite that parked its log under
@@ -1163,23 +1181,19 @@ fn read_archive_meta(archive: &Path) -> ArchiveMeta {
         })
 }
 
-fn write_archive_meta(archive: &Path, sealed_by: SealedBy, sealed_at: u64) {
+fn write_archive_meta(
+    archive: &Path,
+    sealed_by: SealedBy,
+    sealed_at: u64,
+) -> Result<(), StorageError> {
     let meta = ArchiveMeta {
         sealed_by,
         sealed_at,
     };
     let path = archive_meta_path(archive);
-    let written = serde_json::to_vec(&meta)
-        .map_err(StorageError::from)
-        .and_then(|data| atomic_write(&path, &data));
-    match written {
-        Ok(()) => crate::sync_parent_dir(&path),
-        Err(e) => warn!(
-            error = %e,
-            archive = %archive.display(),
-            "cannot record what sealed a session archive"
-        ),
-    }
+    atomic_write(&path, &serde_json::to_vec(&meta)?)?;
+    crate::sync_parent_dir(&path);
+    Ok(())
 }
 
 impl SessionLog {
@@ -1220,7 +1234,16 @@ impl SessionLog {
         T: Serialize,
     {
         claim.allows(session.id)?;
+        if history_store::is_journal(dir, session.id)? {
+            let mut store = SessionHistoryStore::open_existing(dir, claim.clone())?;
+            store.persist_snapshot(serde_json::to_value(session).map_err(StorageError::from)?)?;
+            let file = File::open(jsonl_path(dir, session.id)).map_err(StorageError::from)?;
+            return Ok(Self::cursor_from(session, file, None));
+        }
         let log = Self::write_canonical(dir, session)?;
+        if let Some(entry) = &log.catalog {
+            history_store::upsert(dir, entry);
+        }
         update_cwd_index(dir, &session.cwd, session.id)?;
         Ok(log)
     }
@@ -1239,15 +1262,13 @@ impl SessionLog {
     {
         fs::create_dir_all(dir).map_err(StorageError::from)?;
         let path = jsonl_path(dir, session.id);
-        let tmp = path.with_extension("jsonl.tmp");
-
-        let mut tmp_file = File::create(&tmp).map_err(StorageError::from)?;
-        write_full_session(&mut tmp_file, session)?;
-        tmp_file.sync_data().map_err(StorageError::from)?;
+        let mut tmp = NamedTempFile::new_in(dir).map_err(StorageError::from)?;
+        let catalog = write_full_session(tmp.as_file_mut(), session)?;
+        tmp.as_file().sync_data().map_err(StorageError::from)?;
         // Last thing before the rename: only a write that lands may archive
         // the log it replaces.
-        archive_if_dropping(dir, session);
-        fs::rename(&tmp, &path).map_err(StorageError::from)?;
+        archive_if_dropping(dir, session)?;
+        fs::rename(tmp.path(), &path).map_err(StorageError::from)?;
         crate::sync_parent_dir(&path);
 
         if let Err(e) = remove_legacy_files(dir, session.id) {
@@ -1257,7 +1278,7 @@ impl SessionLog {
             .append(true)
             .open(&path)
             .map_err(StorageError::from)?;
-        Ok(Self::cursor_from(session, file))
+        Ok(Self::cursor_from(session, file, Some(catalog)))
     }
 
     pub fn session_id(&self) -> MakiId {
@@ -1280,6 +1301,11 @@ impl SessionLog {
         claim.allows(session.id)?;
         self.require_same_id(session)?;
         self.ensure_appendable(session)?;
+        let Some(entry) = &mut self.catalog else {
+            return Err(SessionError::LogDiverged {
+                reason: "journal requires a transaction",
+            });
+        };
 
         let mut buf = Vec::new();
         let mut new_msg_count = self.saved_msg_count;
@@ -1343,6 +1369,8 @@ impl SessionLog {
             return Err(StorageError::from(e).into());
         }
 
+        history_store::catalog_delta(entry, &buf, &session.title, session.updated_at);
+        history_store::upsert(&claim.0.dir, entry);
         self.saved_len += buf.len() as u64;
         self.appends += 1;
         self.saved_msg_count = new_msg_count;
@@ -1358,7 +1386,11 @@ impl SessionLog {
         Ok(())
     }
 
-    fn cursor_from<M, U, T>(session: &Session<M, U, T>, file: File) -> Self
+    fn cursor_from<M, U, T>(
+        session: &Session<M, U, T>,
+        file: File,
+        catalog: Option<CatalogEntry>,
+    ) -> Self
     where
         M: Serialize,
         U: Serialize,
@@ -1377,6 +1409,7 @@ impl SessionLog {
             saved_sub_msg_counts: sub_msg_snapshot(&session.subagent_messages),
             saved_meta: meta_record(session).unwrap_or_default(),
             saved_frame: session.frame.clone(),
+            catalog,
         }
     }
 
@@ -1468,7 +1501,7 @@ where
 fn write_full_session<M, U, T>(
     file: &mut File,
     session: &Session<M, U, T>,
-) -> Result<(), SessionError>
+) -> Result<CatalogEntry, SessionError>
 where
     M: Serialize,
     U: Serialize,
@@ -1513,7 +1546,14 @@ where
     }
     buf.extend_from_slice(&meta_record(session)?);
     file.write_all(&buf).map_err(StorageError::from)?;
-    Ok(())
+    let mut entry = history_store::catalog_entry(
+        session.id,
+        &session.cwd,
+        session.created_at,
+        LOG_FORMAT_VERSION,
+    );
+    history_store::catalog_delta(&mut entry, &buf, &session.title, session.updated_at);
+    Ok(entry)
 }
 
 fn append_record<R: Serialize>(buf: &mut Vec<u8>, record: &R) -> Result<(), SessionError> {
@@ -1556,7 +1596,7 @@ fn check_log_format(v: u32) -> Result<(), SessionError> {
 /// model id itself contains a slash - so each one gains the session's own
 /// provider, the same assumption the per-model cost always made. A spec with
 /// no provider half keeps the rows verbatim rather than misattributing them.
-fn rekey_bare_usage(
+pub(crate) fn rekey_bare_usage(
     model: &str,
     spec_rows: &mut HashMap<String, StoredTokenUsage>,
     bare_rows: HashMap<String, StoredTokenUsage>,
@@ -1767,7 +1807,11 @@ fn session_time(session_id: &str) -> Option<(u64, u32)> {
     Some(Uuid::from_bytes(*id.as_bytes()).get_timestamp()?.to_unix())
 }
 
-fn update_cwd_index(dir: &Path, cwd: &str, session_id: MakiId) -> Result<(), StorageError> {
+pub(crate) fn update_cwd_index(
+    dir: &Path,
+    cwd: &str,
+    session_id: MakiId,
+) -> Result<(), StorageError> {
     let mut index = load_cwd_index(dir);
     let id_str = session_id.to_string();
     if index.get(cwd).is_some_and(|v| *v == id_str) {
@@ -1777,7 +1821,7 @@ fn update_cwd_index(dir: &Path, cwd: &str, session_id: MakiId) -> Result<(), Sto
     atomic_write(&dir.join(CWD_INDEX_FILE), &serde_json::to_vec(&index)?)
 }
 
-fn jsonl_path(dir: &Path, id: MakiId) -> PathBuf {
+pub(crate) fn jsonl_path(dir: &Path, id: MakiId) -> PathBuf {
     dir.join(format!("{id}.jsonl"))
 }
 
@@ -1954,10 +1998,23 @@ fn read_header<H: DeserializeOwned>(file: &File) -> Option<H> {
 fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
     let mut file = File::open(path).ok()?;
     let header: JsonlHeader = read_header(&file)?;
-    check_log_format(header.v).ok()?;
-
+    if header.v == JOURNAL_VERSION {
+        let entry = SessionHistoryStore::read_only_inspect(path.parent()?, header.id)
+            .ok()?
+            .catalog_entry();
+        return Some(ScannedHeader {
+            id: entry.id,
+            cwd: entry.cwd,
+            title: entry.title,
+            updated_at: entry.updated_at,
+        });
+    }
+    if header.v < OLDEST_LOG_FORMAT_VERSION {
+        return None;
+    }
+    // Keep future formats discoverable so `-c` can report the version error.
     let (title, updated_at) =
-        read_last_meta(&mut file).unwrap_or_else(|| (DEFAULT_TITLE.to_string(), 0));
+        read_last_meta(&mut file).unwrap_or_else(|| (DEFAULT_TITLE.to_string(), header.created_at));
 
     Some(ScannedHeader {
         id: header.id,
@@ -2148,7 +2205,7 @@ fn session_entries(dir: &Path) -> Result<Vec<PathBuf>, StorageError> {
         .map(|e| e.map(|e| e.path()))
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
-        .filter(|p| is_jsonl(p))
+        .filter(|p| is_jsonl(p) && !p.ends_with(CATALOG_FILE))
         .collect())
 }
 
@@ -2733,6 +2790,12 @@ where
         let Some(path) = locate_session_file(dir, id) else {
             return Err(StorageError::NotFound(id.to_string()).into());
         };
+        if let Some(claim) = claim
+            && history_store::is_journal(dir, id)?
+        {
+            let store = SessionHistoryStore::open_existing(dir, claim.clone())?;
+            return Ok(store.session_at(store.commit_info().active_cursor)?);
+        }
         let session = load_session_at::<M, U, T>(&path)?;
         if path != jsonl_path(dir, id) {
             migrate_legacy(dir, &session, claim);
@@ -2797,6 +2860,10 @@ where
     pub fn read_only_from(id: MakiId, dir: &Path) -> Result<Self, SessionError> {
         let path =
             locate_session_file(dir, id).ok_or_else(|| StorageError::NotFound(id.to_string()))?;
+        if history_store::is_journal(dir, id)? {
+            let view = SessionHistoryStore::read_only_inspect(dir, id)?;
+            return Ok(view.session_at(view.commit_info().active_cursor)?);
+        }
         load_session_at(&path)
     }
 
@@ -2834,18 +2901,26 @@ where
         // Backups and plugin data, not the session: failing to sweep them
         // must not fail a delete whose log is already gone, and their
         // presence alone does not make a session exist.
-        for kind in [ARCHIVE_DIR, DATA_DIR] {
+        for kind in [ARCHIVE_DIR, DATA_DIR, "objects"] {
             if let Err(e) = fs::remove_dir_all(dir.join(kind).join(id.to_string()))
                 && e.kind() != ErrorKind::NotFound
             {
                 warn!(error = %e, dir = kind, session_id = %id, "session files remain after delete");
             }
         }
+        if let Err(e) = try_remove(&history_store::index_path(dir, id)) {
+            warn!(error = %e, session_id = %id, "session tree index remains after delete");
+        }
         // The usage ledger outlives the session on purpose. A report reads it
         // as a spending record, so clearing out old chats must not make an
         // earlier month look cheaper.
         if !removed {
             return Err(StorageError::NotFound(id.to_string()).into());
+        }
+        if dir.join(CATALOG_FILE).exists()
+            && let Err(e) = SessionCatalog::delete(dir, id)
+        {
+            warn!(error = %e, session_id = %id, "cannot remove session from catalog");
         }
         remove_from_cwd_index(dir, id)?;
         Ok(())
@@ -4000,6 +4075,23 @@ mod tests {
             .split(|&b| b == b'\n')
             .filter(|line| line.starts_with(MSG_PREFIX))
             .count()
+    }
+
+    #[test]
+    fn archive_failure_leaves_history_intact() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("model", "/p");
+        session.push_message(user_message("original"));
+        let claim = claim_for(dir, &session);
+        session.save_to(&claim, dir).unwrap();
+        fs::write(dir.join(ARCHIVE_DIR), b"blocked").unwrap();
+        session.replace_messages(Vec::new());
+        assert!(session.save_to(&claim, dir).is_err());
+        assert_eq!(
+            TestSession::load_from(session.id, dir).unwrap().messages(),
+            &[user_message("original")]
+        );
     }
 
     #[test]

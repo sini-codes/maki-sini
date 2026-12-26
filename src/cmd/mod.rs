@@ -266,7 +266,22 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
                 SessionAction::Delete { session_id, force } => {
                     session::delete(&session_id, force, &storage)?
                 }
-                SessionAction::Export { session_id } => session::export(&session_id, &storage)?,
+                SessionAction::Search {
+                    query,
+                    global,
+                    full_text,
+                    json,
+                    limit,
+                } => {
+                    session::search(query.join(" "), global, full_text, json, limit, &storage)
+                        .await?
+                }
+                SessionAction::Export {
+                    session_id,
+                    at,
+                    branch,
+                    tree,
+                } => session::export(&session_id, at, branch.as_deref(), tree, &storage)?,
                 SessionAction::Import { file } => session::import(file.as_deref(), &storage)?,
             }
         }

@@ -8,9 +8,9 @@ use maki_storage::input_history::InputHistory;
 use maki_storage::paths;
 
 use super::{
-    AGENT_BUSY_MSG, App, BTW_USAGE_MSG, COMMAND_DEPTH_MSG, EXIT_COMMAND, FAST_OFF_MSG, FAST_ON_MSG,
-    FAST_PENDING_MSG, MAX_COMMAND_DEPTH, QueuedMessage, UNKNOWN_COMMAND_PREFIX, WORKFLOW_OFF_MSG,
-    WORKFLOW_ON_MSG,
+    AGENT_BUSY_MSG, App, BTW_USAGE_MSG, CHECKOUT_IN_FLIGHT_MSG, COMMAND_DEPTH_MSG, EXIT_COMMAND,
+    FAST_OFF_MSG, FAST_ON_MSG, FAST_PENDING_MSG, MAX_COMMAND_DEPTH, QueuedMessage,
+    UNKNOWN_COMMAND_PREFIX, WORKFLOW_OFF_MSG, WORKFLOW_ON_MSG,
 };
 use crate::components::command::ParsedCommand;
 use crate::components::{Action, ExitRequest, Status};
@@ -50,6 +50,10 @@ impl App {
     pub(crate) fn execute_command(&mut self, cmd: ParsedCommand, depth: u8) -> Vec<Action> {
         match cmd.name.as_str() {
             "/compact" => {
+                if self.checkout_in_flight {
+                    self.flash(CHECKOUT_IN_FLIGHT_MSG.into());
+                    return vec![];
+                }
                 let instructions = (!cmd.args.is_empty()).then(|| cmd.args.clone());
                 if self.status == Status::Streaming {
                     self.queue_compact(instructions);
@@ -78,6 +82,12 @@ impl App {
             }
             "/new" => self.start_new_session(cmd.bang),
             "/fork" => self.fork_session(),
+            "/sessions" => vec![Action::OpenSessionSearch {
+                select_latest_stored: false,
+            }],
+            "/tree" => vec![Action::OpenTree],
+            "/history" => vec![Action::OpenHistoryOverlay { epoch_index: None }],
+            "/label" => self.cmd_label(&cmd.args),
             "/queue" => {
                 self.queue.set_focus();
                 vec![]
@@ -180,6 +190,10 @@ impl App {
     }
 
     fn execute_mcp_prompt(&mut self, name: &str, args: &str) -> Vec<Action> {
+        if self.checkout_in_flight {
+            self.flash(CHECKOUT_IN_FLIGHT_MSG.into());
+            return vec![];
+        }
         let resolved = self
             .command_palette
             .find_mcp_prompt(name)
@@ -336,6 +350,27 @@ impl App {
             ),
             None => format!("context window: {effective} tokens ({spec})"),
         }
+    }
+
+    fn cmd_label(&mut self, args: &str) -> Vec<Action> {
+        let trimmed = args.trim();
+        let value = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        let branch_id = self.state.active_branch;
+        self.state.active_branch_name = value.clone();
+        self.tree_navigator.apply_label(
+            maki_storage::journal::LabelTarget::Branch(branch_id),
+            crate::components::tree_navigator::BRANCH_NAME_KEY.to_owned(),
+            value.clone(),
+        );
+        self.flash(match &value {
+            Some(name) => format!("Branch labeled: {name}"),
+            None => "Branch label cleared".to_owned(),
+        });
+        vec![Action::SetLabel {
+            target: maki_storage::journal::LabelTarget::Branch(branch_id),
+            key: crate::components::tree_navigator::BRANCH_NAME_KEY.to_owned(),
+            value,
+        }]
     }
 }
 

@@ -12,9 +12,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use maki_agent::Transcript;
 use maki_agent::agent::SessionExport;
 use maki_agent::session::store_new;
+use maki_storage::history_store::{self, SessionHistoryStore};
 use maki_storage::id::MakiId;
 use maki_storage::paths;
-use maki_storage::sessions::{SessionClaim, SessionSummary};
+use maki_storage::sessions::{SESSIONS_DIR, SessionClaim, SessionSummary};
 use maki_storage::{StateDir, now_epoch};
 use maki_ui::AppSession;
 
@@ -94,9 +95,71 @@ pub fn delete(session_id: &str, force: bool, storage: &StateDir) -> Result<()> {
     Ok(())
 }
 
-pub fn export(session_id: &str, storage: &StateDir) -> Result<()> {
+pub async fn search(
+    query: String,
+    global: bool,
+    full_text: bool,
+    json: bool,
+    limit: usize,
+    storage: &StateDir,
+) -> Result<()> {
+    let cwd = env::current_dir().context("read current directory")?;
+    let hits = history_store::search(
+        storage.path().join(SESSIONS_DIR),
+        cwd,
+        query,
+        global,
+        full_text,
+        limit,
+    )
+    .await
+    .map_err(Report::msg)?;
+    let mut out = io::stdout().lock();
+    if json {
+        serde_json::to_writer(&mut out, &hits)?;
+        writeln!(out)?;
+    } else {
+        for hit in hits {
+            let event = hit.event_id.map_or_else(|| "-".into(), |id| id.to_string());
+            let branch = hit
+                .branch
+                .as_deref()
+                .unwrap_or("-")
+                .replace(char::is_control, " ");
+            let snippet = hit.snippet.replace(char::is_control, " ");
+            writeln!(
+                out,
+                "{}\t{event}\t{branch}\t{}\t{snippet}",
+                hit.session_id, hit.role
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn export(
+    session_id: &str,
+    at: Option<u64>,
+    branch: Option<&str>,
+    tree: bool,
+    storage: &StateDir,
+) -> Result<()> {
     let id = parse_id(session_id)?;
-    let (json, live) = export_json(id, storage)?;
+    let (json, live) = if tree || at.is_some() || branch.is_some() {
+        let store = SessionHistoryStore::read_only_inspect(&storage.path().join(SESSIONS_DIR), id)?;
+        let json = if tree {
+            serde_json::to_string(&store.tree_bundle()?)?
+        } else {
+            let event = match branch {
+                Some(name) => store.branch_head(name)?,
+                None => at.unwrap_or(store.commit_info().active_cursor),
+            };
+            serde_json::to_string(&SessionExport::stored(store.session_at(event)?))?
+        };
+        (json, SessionClaim::is_held(id, storage))
+    } else {
+        export_json(id, storage)?
+    };
     if live {
         eprintln!("{LIVE_SESSION_NOTICE}");
     }

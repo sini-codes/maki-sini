@@ -68,7 +68,7 @@ const TIPS: &[Tip] = &[
     (
         key::SESSIONS.label,
         "to pick up where you left off",
-        Some("/sessions"),
+        None,
     ),
     ("/compact", "with a hint to steer what gets kept", None),
     (

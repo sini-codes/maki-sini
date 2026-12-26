@@ -54,6 +54,9 @@ pub enum ScrollOwner {
     ModelPicker,
     LoginPicker,
     McpPicker,
+    TreeNavigator,
+    SessionSearch,
+    HistoryOverlay,
 }
 
 /// One scrollbar painted this frame, kept so the mouse on its thumb can turn a

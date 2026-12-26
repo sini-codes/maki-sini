@@ -51,6 +51,12 @@ pub mod key {
     pub const HELP: Bind = ctrl_bind!("H");
     pub const PASTE: Bind = ctrl_bind!("V");
     pub const SESSIONS: Bind = ctrl_bind!("P");
+    pub const TREE: Bind = Bind {
+        code: KeyCode::F(2),
+        modifiers: KeyModifiers::NONE,
+        label: "F2",
+    };
+    pub const DEEP_SEARCH: Bind = ctrl_bind!("G");
     pub const TASKS: Bind = ctrl_bind!("X");
     pub const BACKGROUND: Bind = ctrl_bind!("B");
     pub const SCROLL_HALF_UP: Bind = ctrl_bind!("U");
@@ -111,6 +117,8 @@ pub enum KeybindContext {
     CommandPalette,
     Search,
     FilePicker,
+    TreeNavigator,
+    SessionSearch,
 }
 
 impl KeybindContext {
@@ -128,6 +136,8 @@ impl KeybindContext {
             Self::CommandPalette => "Commands",
             Self::Search => "Search",
             Self::FilePicker => "File Picker",
+            Self::TreeNavigator => "Tree Navigator",
+            Self::SessionSearch => "Session Search",
         }
     }
 
@@ -139,7 +149,9 @@ impl KeybindContext {
             | Self::QueueFocus
             | Self::CommandPalette
             | Self::Search
-            | Self::FilePicker => Some(Self::Picker),
+            | Self::FilePicker
+            | Self::TreeNavigator
+            | Self::SessionSearch => Some(Self::Picker),
             _ => None,
         }
     }
@@ -268,6 +280,8 @@ pub const KEYBINDS: &[Keybind] = &[
     single(key::SEARCH.label, "Search messages", Ctx::General),
     single(key::FILE_PICKER.label, "File picker", Ctx::General),
     single(key::MODEL_PICKER.label, "Model picker", Ctx::General),
+    single(key::SESSIONS.label, "Browse and search sessions", Ctx::General),
+    single(key::TREE.label, "Open conversation tree", Ctx::General),
     single(key::SUSPEND.label, "Suspend process", Ctx::General).on(Platform::UnixOnly),
     single("Enter", "Submit prompt", Ctx::Editing),
     kb(
@@ -317,7 +331,7 @@ pub const KEYBINDS: &[Keybind] = &[
     single(key::SCROLL_TOP.label, "Scroll to top", Ctx::Editing),
     single(key::SCROLL_BOTTOM.label, "Scroll to bottom", Ctx::Editing),
     single(key::POP_QUEUE.label, "Pop queue", Ctx::Editing),
-    single("Esc Esc", "Rewind", Ctx::Editing),
+    single("Esc Esc", "Open conversation tree", Ctx::Editing),
     single(
         key::EDIT_INPUT.label,
         "Edit input in external editor",
@@ -371,6 +385,41 @@ pub const KEYBINDS: &[Keybind] = &[
     ),
     single("%", "Fold or unfold provider", Ctx::ModelPicker),
     single("*", "Fold or unfold all providers", Ctx::ModelPicker),
+    single(
+        "Tab",
+        "Switch view (Turns / Branches / Labels / All)",
+        Ctx::TreeNavigator,
+    ),
+    kb(
+        KeyLabel::Alt("←", "→"),
+        "Fold / unfold or climb / drill",
+        Ctx::TreeNavigator,
+    ),
+    kb(
+        KeyLabel::Alt("[", "]"),
+        "Previous / next branch junction",
+        Ctx::TreeNavigator,
+    ),
+    single("/", "Search tree", Ctx::TreeNavigator),
+    single("l", "Label turn or branch", Ctx::TreeNavigator),
+    single("b", "Toggle bookmark", Ctx::TreeNavigator),
+    single("Space", "Toggle full preview", Ctx::TreeNavigator),
+    single(key::FORK.label, "Fork into new tab", Ctx::TreeNavigator),
+    single(
+        key::DEEP_SEARCH.label,
+        "Toggle full-text deep search",
+        Ctx::SessionSearch,
+    ),
+    single(
+        "Tab",
+        "Cycle scope (This dir / This repo / All projects)",
+        Ctx::SessionSearch,
+    ),
+    single(
+        key::TREE.label,
+        "Open tree at selected match",
+        Ctx::SessionSearch,
+    ),
 ];
 
 pub fn all_contexts() -> impl Iterator<Item = KeybindContext> {

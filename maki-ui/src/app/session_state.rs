@@ -3,6 +3,7 @@ use std::sync::Arc;
 use maki_config::SessionDefaults;
 use maki_providers::{Model, RequestOptions, ThinkingConfig, TokenUsage, settle_session};
 use maki_storage::StateDir;
+use maki_storage::journal::{BranchId, EventId};
 use maki_storage::sessions::{SessionClaim, StoredMode};
 
 use crate::{AppSession, OpenSession};
@@ -36,6 +37,23 @@ pub(crate) struct SessionState {
     pub fast: bool,
     pub pending_fast: bool,
     pub workflow: bool,
+    /// Active branch ID in the v4 journal (defaults to MAIN_BRANCH_ID).
+    pub active_branch: BranchId,
+    /// Optional user-assigned name of the active branch (rendered as `path:<name>`).
+    pub active_branch_name: Option<String>,
+    /// Last known active cursor in the v4 journal.
+    pub active_cursor: EventId,
+    /// Tracks whether this session has durable history (nodes/archives on disk
+    /// or prior turns) independently of whether `session.messages()` is empty.
+    /// Checkout/rewind to virtual root (EventId = 0) keeps this true so the
+    /// session and its tree/archives are never deleted.
+    pub has_durable_history: bool,
+    /// Pre-loaded flag indicating whether pre-compaction history exists on disk
+    /// (v4 compaction records or legacy archive windows). Updated asynchronously
+    /// so `restore_display` never scans disk synchronously on the UI thread.
+    pub has_compaction_history: bool,
+    /// Whether the journal file already exists on disk (pre-loaded off UI thread).
+    pub exists_on_disk: bool,
 }
 
 /// The badge, the cost line and the request all read the same gate, so none of
@@ -72,7 +90,12 @@ impl SessionState {
         _storage: &StateDir,
         defaults: SessionDefaults,
     ) -> Self {
-        let OpenSession { mut session, claim } = open;
+        let OpenSession {
+            mut session,
+            claim,
+            initial_v4,
+            preopened_store: _,
+        } = open;
         session.set_model(model.spec());
         let catalog_context_window = model.context_window;
         let context_window = session.meta.context_window;
@@ -96,6 +119,8 @@ impl SessionState {
             .reduce(|total, cost| total + cost);
         let context_size = session.meta.context_size;
 
+        let has_durable_history = !session.messages().is_empty() || initial_v4.has_nodes;
+
         Self {
             thinking,
             pending_thinking,
@@ -104,6 +129,12 @@ impl SessionState {
             fast,
             pending_fast,
             workflow: session.meta.workflow,
+            active_branch: initial_v4.active_branch,
+            active_branch_name: initial_v4.branch_name,
+            active_cursor: initial_v4.active_cursor,
+            has_durable_history,
+            has_compaction_history: initial_v4.has_compaction_history,
+            exists_on_disk: initial_v4.exists_on_disk,
             session: Arc::new(session),
             claim,
             model,
@@ -690,6 +721,8 @@ mod tests {
             OpenSession {
                 session,
                 claim: claim.clone(),
+                initial_v4: crate::InitialV4Meta::fresh(),
+                preopened_store: None,
             },
             &model,
             &storage,

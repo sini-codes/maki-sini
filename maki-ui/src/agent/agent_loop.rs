@@ -10,7 +10,7 @@ use maki_agent::template::Vars;
 use maki_agent::tools::{RequestTools, ToolAudience, ToolRegistry};
 use maki_agent::{
     Agent, AgentEvent, AgentInput, AgentParams, AgentRunParams, AgentSeed, CancelMap, CancelToken,
-    DoneReason, Envelope, EventSender, History, HostPrompt, Instructions, McpCommand,
+    DoneReason, Envelope, EventSender, History, HistorySink, HostPrompt, Instructions, McpCommand,
     RunContextBuilder, RunLedger, RunTotals, SessionMailbox, SharedMessages,
 };
 use maki_lua::EventHandle;
@@ -34,6 +34,7 @@ pub(super) struct LoopEnds {
     pub(super) cancels: Arc<RunCancels>,
     pub(super) mailbox: SessionMailbox,
     pub(super) subagent_cancels: Arc<CancelMap<String>>,
+    pub(super) history_sink: Option<HistorySink>,
 }
 
 pub(super) struct AgentLoop {
@@ -71,19 +72,24 @@ impl AgentLoop {
             cancels,
             mailbox,
             subagent_cancels,
+            history_sink,
         }: LoopEnds,
         lua_handle: EventHandle,
         host_prompt: Arc<HostPrompt>,
         usage: Option<Arc<UsageLog>>,
     ) -> Self {
         let seed = mailbox.publish_seed(seed);
+        let mut history = History::restored(resumed.history)
+            .with_frame(resumed.frame)
+            .with_mirror(shared_history);
+        if let Some(sink) = history_sink {
+            history.set_sink(sink);
+        }
         Self {
             seed,
             vars: Vars::default(),
             instructions: Instructions::default(),
-            history: History::restored(resumed.history)
-                .with_frame(resumed.frame)
-                .with_mirror(shared_history),
+            history,
             gauge: ContextGauge::restored(resumed.context_size),
             cancels,
             agent_tx,

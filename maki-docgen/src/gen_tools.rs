@@ -31,7 +31,6 @@ const UNDECLARED_REACH: &str = "undeclared";
 /// (plugin, option, tool).
 const OPTION_GATED_TOOLS: &[(&str, &str, &str)] = &[
     ("task", "allow_background", "task_message"),
-    ("task", "allow_background", "task_inspect"),
 ];
 
 pub(crate) const SECTIONS: &[(&str, &[&str])] = &[

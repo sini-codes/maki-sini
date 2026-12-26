@@ -53,7 +53,7 @@ pub(super) struct CheckpointFile(Mutex<Option<Writer>>);
 
 struct Writer {
     nudge: watch::Sender<()>,
-    task: JoinHandle<()>,
+    task: JoinHandle<Result<(), String>>,
 }
 
 impl CheckpointFile {
@@ -73,7 +73,7 @@ impl CheckpointFile {
                 .await
                 .map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        self.finish().await;
+        let _ = self.finish().await;
         let mut rounds = Rounds {
             path,
             transcript,
@@ -85,7 +85,11 @@ impl CheckpointFile {
             while nudges.changed().await.is_ok() {
                 rounds.write_or_warn().await;
             }
-            rounds.write_or_warn().await;
+            let final_write = rounds.write().await;
+            if let Err(error) = &final_write {
+                warn!(path = %rounds.path.display(), %error, "failed to save subagent checkpoint");
+            }
+            final_write
         });
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Writer { nudge, task });
         first
@@ -98,13 +102,15 @@ impl CheckpointFile {
     }
 
     /// Run it before the session hands its history upstream, which clears the
-    /// transcript this still has to write.
-    pub(super) async fn finish(&self) {
+    /// transcript this still has to write. Returns `Err` if the final flush
+    /// failed so callers do not promote a stale or incomplete staged file.
+    pub(super) async fn finish(&self) -> Result<(), String> {
         let writer = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(Writer { nudge, task }) = writer {
             drop(nudge);
-            let _ = task.await;
+            return task.await.map_err(|e| e.to_string())?;
         }
+        Ok(())
     }
 }
 
@@ -192,7 +198,7 @@ mod tests {
         .expect("a nudge alone writes");
 
         shared.store(Arc::new(transcript(&[FIRST, SECOND, THIRD])));
-        file.finish().await;
+        file.finish().await.unwrap();
         assert_eq!(texts(&load(&path).unwrap()), [FIRST, SECOND, THIRD]);
     }
 
@@ -216,7 +222,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
 
         shared.store(Arc::new(transcript(&[FIRST, SECOND])));
-        file.finish().await;
+        assert!(file.finish().await.is_err());
 
         assert!(!dir.exists());
     }
@@ -227,7 +233,7 @@ mod tests {
         let path = tmp.path().join(FILE);
         let file = CheckpointFile::default();
         file.keep(path.clone(), Arc::default()).await.unwrap();
-        file.finish().await;
+        file.finish().await.unwrap();
 
         assert!(path.parent().unwrap().is_dir());
         assert!(!path.exists());

@@ -15,6 +15,7 @@ use strum::Display;
 use tracing::warn;
 
 use super::frame::{LiveFrame, NewFrame, RunContext, fingerprint};
+use super::history_sink::{ContextRewriteItem, HistoryOp, HistorySink, message_files};
 use crate::InputSource;
 use crate::mcp::{McpSession, ToolDeferral};
 use crate::session::SessionHeader;
@@ -169,6 +170,7 @@ pub struct History {
     /// disagree and so a new run can never inherit the last one's epoch.
     snapshot: HistorySnapshot,
     mirror: Option<SharedMessages>,
+    sink: Option<HistorySink>,
     /// Set by every change and cleared only once a save lands, so a failed
     /// write is retried by the next turn instead of lost. [`Self::restored`]
     /// leaves it clear: its repair alone is not worth rewriting the file for.
@@ -185,6 +187,7 @@ impl History {
         Self {
             snapshot: HistorySnapshot::new(messages),
             mirror: None,
+            sink: None,
             unsaved: false,
             live: None,
             sent: None,
@@ -222,6 +225,29 @@ impl History {
         self
     }
 
+    pub fn with_sink(mut self, sink: HistorySink) -> Self {
+        self.set_sink(sink);
+        self
+    }
+
+    pub fn set_sink(&mut self, sink: impl Into<Option<HistorySink>>) {
+        self.sink = sink.into();
+    }
+
+    pub fn sink(&self) -> Option<&HistorySink> {
+        self.sink.as_ref()
+    }
+
+    /// Restore an already journaled projection. Only a real request can warm its prefix.
+    pub fn checkout(&mut self, projection: Vec<Message>, frame: Option<StoredFrame>) {
+        self.snapshot = HistorySnapshot::new(projection);
+        self.snapshot.frame = frame.map(Arc::new);
+        self.live = None;
+        self.sent = None;
+        self.unsaved = true;
+        self.publish();
+    }
+
     pub fn frame(&self) -> Option<&Arc<StoredFrame>> {
         self.snapshot.frame.as_ref()
     }
@@ -253,6 +279,7 @@ impl History {
         let mut grown = StoredFrame::clone(stored);
         grown.mcp_tools.extend_from_slice(added);
         *stored = Arc::new(grown);
+        self.emit_frame_update("frame_update");
         self.unsaved = true;
         self.publish();
     }
@@ -335,27 +362,147 @@ impl History {
         }
     }
 
-    pub(crate) fn set_frame(&mut self, frame: NewFrame) {
+    fn emit_frame(&self) {
+        if let (Some(sink), Some(frame), Some(live)) =
+            (self.sink(), self.frame(), self.live_frame())
+        {
+            sink.emit(HistoryOp::SetFrame {
+                frame: Arc::clone(frame),
+                model: live.model.clone(),
+            });
+        }
+    }
+
+    fn emit_frame_update(&self, reason: &'static str) {
+        let Some(sink) = self.sink() else { return };
+        let (Some(frame), Some(live)) = (self.frame(), self.live_frame()) else {
+            return;
+        };
+        if self.snapshot.messages.is_empty() {
+            sink.emit(HistoryOp::SetFrame {
+                frame: Arc::clone(frame),
+                model: live.model.clone(),
+            });
+        } else {
+            let items = self
+                .snapshot
+                .messages
+                .iter()
+                .enumerate()
+                .map(|(idx, msg)| ContextRewriteItem {
+                    origin_index: Some(idx),
+                    unchanged: true,
+                    message: msg.clone(),
+                })
+                .collect();
+            sink.emit(HistoryOp::RewriteContext {
+                reason,
+                frame: Some(Arc::clone(frame)),
+                model: Some(live.model.clone()),
+                items,
+            });
+        }
+    }
+
+    fn install_frame_silent(&mut self, frame: NewFrame) {
         self.live = Some(frame.live);
         self.snapshot.frame = Some(Arc::new(frame.stored));
+    }
+
+    pub(crate) fn set_frame(&mut self, frame: NewFrame) {
+        self.install_frame_silent(frame);
+        self.emit_frame_update("frame_update");
         self.unsaved = true;
         self.publish();
     }
 
-    /// For compaction: installs the rewritten transcript and its new `frame`
-    /// in one step and publishes once, so no reader, and no failure after it,
-    /// ever sees a transcript without a frame. Context updates go: they were
-    /// changes against the old prompt, which the new one states in full.
-    /// Thinking is unbound, as signatures belong to the old prefix, and the
-    /// epoch moves, so nothing sent before counts as cached. The last request
-    /// goes too, so the old frame and wire it holds are released now.
+    /// Replace frame and unbind thinking signatures atomically in one journal
+    /// rewrite (used by [`fit_frame`] when rebuilding a frame).
+    pub(crate) fn replace_frame_and_unbind(&mut self, frame: NewFrame) {
+        let had_bound: Vec<bool> = self
+            .snapshot
+            .messages
+            .iter()
+            .map(|m| m.content.iter().any(is_bound))
+            .collect();
+        let any_bound = had_bound.iter().any(|&b| b);
+        self.install_frame_silent(frame);
+        if any_bound {
+            self.rewrite(|msgs| unbind_thinking(msgs));
+        } else {
+            self.unsaved = true;
+            self.publish();
+        }
+        let Some(sink) = self.sink() else { return };
+        let (Some(stored), Some(live)) = (self.frame(), self.live_frame()) else {
+            return;
+        };
+        if self.snapshot.messages.is_empty() {
+            sink.emit(HistoryOp::SetFrame {
+                frame: Arc::clone(stored),
+                model: live.model.clone(),
+            });
+        } else {
+            let items = self
+                .snapshot
+                .messages
+                .iter()
+                .enumerate()
+                .map(|(idx, msg)| ContextRewriteItem {
+                    origin_index: Some(idx),
+                    unchanged: !had_bound.get(idx).copied().unwrap_or(false),
+                    message: msg.clone(),
+                })
+                .collect();
+            sink.emit(HistoryOp::RewriteContext {
+                reason: if any_bound { "rewrite" } else { "frame_update" },
+                frame: Some(Arc::clone(stored)),
+                model: Some(live.model.clone()),
+                items,
+            });
+        }
+    }
+
+    /// Install the rewritten transcript and its new `frame` for compaction
+    /// without emitting an extra `HistoryOp` (the caller emits
+    /// `HistoryOp::Compaction` with exact origins right after).
+    pub(crate) fn restart_for_compaction(&mut self, mut messages: Vec<Message>, frame: NewFrame) {
+        messages.retain(|m| !m.is_context_update());
+        unbind_thinking(&mut messages);
+        self.sent = None;
+        self.install_frame_silent(frame);
+        self.replace(messages);
+    }
+
+    /// For non-compaction restarts: installs the rewritten transcript and its
+    /// new `frame` in one step and journals the exact context rewrite.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn restart(&mut self, mut messages: Vec<Message>, frame: NewFrame) {
         messages.retain(|m| !m.is_context_update());
         unbind_thinking(&mut messages);
         self.sent = None;
-        self.live = Some(frame.live);
-        self.snapshot.frame = Some(Arc::new(frame.stored));
+        self.install_frame_silent(frame);
         self.replace(messages);
+        if self.snapshot.messages.is_empty() {
+            self.emit_frame();
+        } else if let Some(sink) = self.sink() {
+            let items = self
+                .snapshot
+                .messages
+                .iter()
+                .map(|msg| ContextRewriteItem {
+                    origin_index: None,
+                    unchanged: false,
+                    message: msg.clone(),
+                })
+                .collect();
+            sink.emit(HistoryOp::RewriteContext {
+                reason: "rewrite",
+                frame: self.frame().cloned(),
+                model: self.live_frame().map(|l| l.model.clone()),
+                items,
+            });
+        }
     }
 
     pub fn restored(mut messages: Vec<Message>) -> Self {
@@ -404,7 +551,27 @@ impl History {
     }
 
     pub fn push(&mut self, msg: Message) {
-        self.edit(|msgs| msgs.push(stamp_new(msg)));
+        let msg = stamp_new(msg);
+        self.emit_message(&msg);
+        self.append(msg);
+    }
+
+    fn emit_message(&self, msg: &Message) {
+        if let Some(sink) = self.sink() {
+            sink.emit(HistoryOp::PushMessage {
+                message: msg.clone(),
+                frame: self.frame().cloned(),
+                files: message_files(msg).map(str::to_owned).collect(),
+                tools: msg
+                    .tool_uses()
+                    .map(|(_, name, _)| name.to_owned())
+                    .collect(),
+            });
+        }
+    }
+
+    pub(super) fn append(&mut self, msg: Message) {
+        self.edit(|msgs| msgs.push(msg));
     }
 
     /// A run future that gets dropped never reaches its cancel path, so the tool
@@ -471,7 +638,24 @@ impl History {
             .filter(|b| b.is_thinking())
             .count();
         if thinking > 0 {
+            let changed: Vec<bool> = self
+                .as_slice()
+                .iter()
+                .map(|m| {
+                    m.content.iter().any(|b| {
+                        b.is_thinking()
+                            || matches!(
+                                b,
+                                ContentBlock::ToolUse {
+                                    thought_signature: Some(_),
+                                    ..
+                                }
+                            )
+                    })
+                })
+                .collect();
             self.rewrite(|msgs| strip_thinking(msgs));
+            self.emit_rewrite_with_changed("rewrite", &changed);
         }
         thinking
     }
@@ -479,15 +663,41 @@ impl History {
     /// Every signature is bound to the prefix it was written under, so a new
     /// frame voids them all. The reasoning text stays for the transcript, and
     /// a provider that needs a signature leaves unsigned thinking out.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn unbind_thinking(&mut self) {
-        if self
+        let changed: Vec<bool> = self
             .as_slice()
             .iter()
-            .flat_map(|m| &m.content)
-            .any(is_bound)
-        {
+            .map(|m| m.content.iter().any(is_bound))
+            .collect();
+        if changed.iter().any(|&c| c) {
             self.rewrite(|msgs| unbind_thinking(msgs));
+            self.emit_rewrite_with_changed("rewrite", &changed);
         }
+    }
+
+    fn emit_rewrite_with_changed(&self, reason: &'static str, changed: &[bool]) {
+        let Some(sink) = self.sink() else { return };
+        if self.snapshot.messages.is_empty() {
+            return;
+        }
+        let items = self
+            .snapshot
+            .messages
+            .iter()
+            .enumerate()
+            .map(|(idx, msg)| ContextRewriteItem {
+                origin_index: Some(idx),
+                unchanged: !changed.get(idx).copied().unwrap_or(true),
+                message: msg.clone(),
+            })
+            .collect();
+        sink.emit(HistoryOp::RewriteContext {
+            reason,
+            frame: self.frame().cloned(),
+            model: self.live_frame().map(|l| l.model.clone()),
+            items,
+        });
     }
 
     pub fn into_vec(self) -> Vec<Message> {
@@ -495,8 +705,7 @@ impl History {
     }
 
     /// An append: whatever a consumer already holds of the list stays good.
-    /// Every change goes through here, [`Self::rewrite`] too, so this is the
-    /// one place that has to mark the list unsaved.
+    /// Edits and rewrites mark the list unsaved before publishing.
     fn edit(&mut self, f: impl FnOnce(&mut Vec<Message>)) {
         f(Arc::make_mut(&mut self.snapshot.messages));
         self.unsaved = true;
@@ -599,7 +808,7 @@ pub(super) fn strip_thinking(messages: &mut [Message]) {
     }
 }
 
-fn is_bound(block: &ContentBlock) -> bool {
+pub(super) fn is_bound(block: &ContentBlock) -> bool {
     matches!(
         block,
         ContentBlock::Thinking {
@@ -711,11 +920,14 @@ pub(crate) fn sanitize_cancelled_history(
     // free `close_dangling_tool_calls` is left for the restore path, which must
     // not re-time messages it is only repairing.
     let closing = dangling_results(history.as_slice(), marker).map(stamp_new);
+    let marker = stamp_new(Message::synthetic(marker.into()));
+    if let Some(closing) = &closing {
+        history.emit_message(closing);
+    }
+    history.emit_message(&marker);
     history.edit(|msgs| {
-        if let Some(closing) = closing {
-            msgs.push(closing);
-        }
-        msgs.push(stamp_new(Message::synthetic(marker.into())));
+        msgs.extend(closing);
+        msgs.push(marker);
     });
 }
 

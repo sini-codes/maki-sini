@@ -8,6 +8,7 @@ use color_eyre::eyre::bail;
 use thiserror::Error;
 
 use maki_agent::HostPrompt;
+use maki_storage::search::DEFAULT_MAX_HITS;
 
 use crate::print::OutputFormat;
 
@@ -499,6 +500,24 @@ pub enum SessionAction {
         #[arg(long)]
         json: bool,
     },
+    /// Search session metadata, or transcripts with --full-text or text:<term>
+    Search {
+        /// Search words and filters (e.g. label:bug file:main.rs)
+        #[arg(required = true, num_args = 1..)]
+        query: Vec<String>,
+        /// Include all projects
+        #[arg(short, long)]
+        global: bool,
+        /// Scan message and tool payloads
+        #[arg(long)]
+        full_text: bool,
+        /// Print matches as one JSON array
+        #[arg(long)]
+        json: bool,
+        /// Maximum number of results
+        #[arg(long, default_value_t = DEFAULT_MAX_HITS, value_name = "N")]
+        limit: usize,
+    },
     /// Delete a session
     Delete {
         /// Session ID (see `maki session list`)
@@ -513,6 +532,15 @@ pub enum SessionAction {
         /// Session ID (see `maki session list`)
         #[arg(value_name = "SESSION_ID")]
         session_id: String,
+        /// Project the conversation at this event instead of the active cursor
+        #[arg(long, value_name = "EVENT_ID", conflicts_with = "branch")]
+        at: Option<u64>,
+        /// Project the head of a branch by name or numeric ID
+        #[arg(long, value_name = "NAME_OR_ID")]
+        branch: Option<String>,
+        /// Include the full committed journal and payloads instead of a linear transcript
+        #[arg(long, conflicts_with_all = ["at", "branch"])]
+        tree: bool,
     },
     /// Store a JSON transcript as a new session in this directory and print its ID
     Import {

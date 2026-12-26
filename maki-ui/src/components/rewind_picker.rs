@@ -10,6 +10,7 @@ use crate::repaint::Cadence;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use maki_providers::{Message, Role};
+use maki_storage::journal::EventId;
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 
@@ -51,8 +52,11 @@ pub enum RewindPickerAction {
     Close,
 }
 
+#[derive(Debug, Clone)]
 pub struct RewindEntry {
     pub turn_index: usize,
+    /// Projected v4 `EventId` of this user turn (or `None` for legacy in-memory sessions).
+    pub event_id: Option<EventId>,
     pub prompt_preview: String,
     pub prompt_text: String,
 }
@@ -81,9 +85,26 @@ impl RewindPicker {
         }
     }
 
+    #[cfg(test)]
     pub fn open(
         &mut self,
         messages: &[Message],
+        running: &[(Arc<str>, String)],
+    ) -> Result<(), String> {
+        self.open_with_event_ids(messages, None, running)
+    }
+
+    /// Open the rewind picker.
+    ///
+    /// When `v4_event_ids` is `Some(ids)` (a live v4 session), ONLY user turns
+    /// that map cleanly to a committed v4 `EventId` are included (excluding
+    /// synthetic/compaction-head user messages such as `"What did we do so far?"`
+    /// whose journal origin is `None`). When `v4_event_ids` is `None`, legacy
+    /// in-memory rewind entries with `event_id: None` are built.
+    pub fn open_with_event_ids(
+        &mut self,
+        messages: &[Message],
+        v4_event_ids: Option<&[Option<EventId>]>,
         running: &[(Arc<str>, String)],
     ) -> Result<(), String> {
         let mut turn_num = 0usize;
@@ -104,6 +125,22 @@ impl RewindPicker {
             let Some(full_text) = msg.user_text() else {
                 continue;
             };
+            let event_id = if let Some(ids) = v4_event_ids {
+                let mapped = ids
+                    .get(sent_from)
+                    .copied()
+                    .flatten()
+                    .or_else(|| ids.get(msg_idx).copied().flatten());
+                let Some(ev) = mapped else {
+                    // Synthetic/compaction-head user message with no journal origin:
+                    // never expose it in v4 RewindPicker so we never fall back to
+                    // destructive legacy rewind.
+                    continue;
+                };
+                Some(ev)
+            } else {
+                None
+            };
             turn_num += 1;
             let first_line = full_text.lines().next().unwrap_or("");
             let preview = if first_line.len() > PREVIEW_MAX_LEN {
@@ -116,6 +153,7 @@ impl RewindPicker {
             };
             entries.push(RewindEntry {
                 turn_index: sent_from,
+                event_id,
                 prompt_preview: preview,
                 prompt_text: full_text.to_owned(),
             });
@@ -486,5 +524,41 @@ mod tests {
             RewindPickerAction::Consumed
         ));
         assert!(picker.is_open());
+    }
+
+    #[test]
+    fn p0_3_v4_rewind_picker_excludes_unmappable_compaction_question() {
+        let msgs = vec![
+            user_msg("What did we do so far?"),
+            Message {
+                role: Role::Assistant,
+                content: vec![maki_providers::ContentBlock::Text {
+                    text: "Summary".into(),
+                }],
+                ..Default::default()
+            },
+            user_msg("real user turn"),
+        ];
+        // Compaction head messages have journal origin `None`; real turn has `Some(7)`.
+        let event_ids = vec![None, None, Some(7)];
+        let mut picker = RewindPicker::new();
+        picker
+            .open_with_event_ids(&msgs, Some(&event_ids), &[])
+            .unwrap();
+
+        match press(&mut picker, KeyCode::Enter) {
+            RewindPickerAction::Select(entry) => {
+                assert_eq!(entry.event_id, Some(7));
+                assert_eq!(entry.prompt_text, "real user turn");
+            }
+            _ => panic!("expected Select for real user turn"),
+        }
+
+        // If ONLY unmappable compaction-head user messages exist, v4 picker refuses to open.
+        let mut only_synthetic = RewindPicker::new();
+        let err = only_synthetic
+            .open_with_event_ids(&msgs[..2], Some(&[None, None]), &[])
+            .unwrap_err();
+        assert_eq!(err, NO_TURNS_MSG);
     }
 }

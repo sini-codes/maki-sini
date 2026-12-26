@@ -10,6 +10,7 @@ use arc_swap::ArcSwap;
 use maki_agent::agent::SessionExport;
 use maki_agent::{Envelope, SharedBuf, SubagentInfo, TaskEnd, Transcript};
 use maki_storage::id::MakiId;
+use maki_storage::journal::LabelTarget;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
 use strum::{EnumString, VariantNames};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -531,6 +532,12 @@ pub enum SessionRequest {
     SetTitle {
         id: String,
         title: String,
+    },
+    SetLabel {
+        id: MakiId,
+        target: LabelTarget,
+        key: String,
+        value: Option<String>,
     },
 }
 

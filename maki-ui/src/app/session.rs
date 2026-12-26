@@ -22,7 +22,10 @@ use maki_storage::sessions::{
     SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredWriters,
 };
 
+use crate::storage_writer::V4MetaUpdate;
 use crate::{AppSession, OpenSession};
+use maki_storage::journal::{BranchId, EventId, ROOT_EVENT_ID};
+use serde_json::json;
 
 use super::session_state::SessionState;
 use super::{App, MAIN_CHAT, Sending, Status};
@@ -203,11 +206,49 @@ impl App {
     pub(crate) fn is_blank(&self) -> bool {
         let session = &self.state.session;
         let meta = &session.meta;
-        !session_has_content(session)
+        !self.has_durable_content()
             && meta.input_draft.is_none()
             && meta.queued_messages.is_empty()
             && meta.mode == Some(StoredMode::Build)
             && self.shell.is_idle()
+    }
+
+    /// True if this session has messages OR durable v4 history (tree nodes/archives),
+    /// even when currently checked out at the virtual root (`EventId = 0`).
+    pub(crate) fn has_durable_content(&self) -> bool {
+        self.state.has_durable_history
+            || session_has_content(&self.state.session)
+            || self.state.active_cursor != ROOT_EVENT_ID
+    }
+
+    /// Syncs UI-normalized metadata/subagents into the in-memory session and
+    /// seeds `last_sent` for a session that was loaded from disk, so opening it
+    /// without any mutation does not trigger a spurious checkpoint or legacy
+    /// migration write.
+    pub(crate) fn seed_last_sent(&mut self) {
+        if !self.state.exists_on_disk || !self.has_durable_content() {
+            return;
+        }
+        self.sync_subagents();
+        let snapshot = self.shared_history.as_ref().map(|h| h.load_full());
+        let meta = self.build_meta();
+        let chats = &self.chats;
+        AppSession::checkpoint(
+            &mut self.state.session,
+            snapshot.as_deref(),
+            meta,
+            self.state.token_usage,
+            tool_ids,
+            || running_ids(chats),
+        );
+        let session = &self.state.session;
+        let now = Instant::now();
+        self.last_sent = Some(Sent {
+            id: session.id,
+            revision: session.revision(),
+            content_revision: session.content_revision(),
+            at: now.checked_sub(SOFT_SAVE_DELAY).unwrap_or(now),
+        });
     }
 
     /// The event loop runs this once per frame per session. It syncs whatever
@@ -239,14 +280,11 @@ impl App {
             || running_ids(chats),
         );
 
-        if !session_has_content(&self.state.session) {
-            // A rewind to the first prompt empties a session already on disk,
-            // which the picker would otherwise still offer to resume.
-            let id = self.state.session.id;
-            if self.last_sent.take_if(|last| last.id == id).is_some() {
-                self.storage_writer
-                    .delete(id, Some(self.state.claim.clone()), |_| {});
-            }
+        if !self.state.session.messages().is_empty() {
+            self.state.has_durable_history = true;
+        }
+
+        if !self.has_durable_content() {
             return;
         }
         let session = &self.state.session;
@@ -269,6 +307,40 @@ impl App {
             if last.content_revision == sent.content_revision && last.at.elapsed() < soft_delay {
                 return;
             }
+        }
+
+        // When a v4 lane is active, NEVER route semantic snapshots through the
+        // coalescing legacy `StorageWriter::send` / `persist_snapshot` path.
+        // Only coalesced metadata/draft/checkpoint updates ride the lane.
+        if let Some(ref lane) = self.v4_lane {
+            let extra = json!({
+                "token_usage": session.token_usage,
+                "subagents": session.subagents(),
+                "usage_by_spec": session.usage_by_spec(),
+            });
+            let subagent_messages = session
+                .subagent_messages()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_ref().clone()))
+                .collect();
+            lane.send_meta(V4MetaUpdate {
+                title: session.title.clone(),
+                updated_at: session.updated_at,
+                cwd: session.cwd.clone(),
+                model: session.model.clone(),
+                session_meta: session.meta.clone(),
+                checkpoint_extra: extra,
+                subagent_messages,
+            });
+            self.last_sent = Some(sent);
+            return;
+        }
+
+        // Legacy in-memory / non-v4 fallback path. If a rewind emptied the
+        // current projection while durable history is tracked, preserve the
+        // session on disk instead of deleting it.
+        if !session_has_content(session) {
+            return;
         }
 
         self.storage_writer
@@ -386,12 +458,33 @@ impl App {
         let restoring = Arc::new(AtomicBool::new(true));
         self.restoring = restoring.clone();
 
-        let display_msgs = history_to_display(
+        let mut display_msgs = history_to_display(
             self.state.session.messages(),
             self.state.session.tool_outputs(),
             &self.ui_config.tool_output_lines,
             self.ui_config.clock_format,
         );
+        if self
+            .state
+            .session
+            .messages()
+            .iter()
+            .any(|m| m.compaction.is_some())
+        {
+            let has_earlier = self.state.has_compaction_history;
+            let divider = if has_earlier {
+                crate::components::DisplayMessage::compaction_divider(format!(
+                    "── Compacted · {} ──",
+                    crate::chat::COMPACT_DIVIDER_CLICK_HINT,
+                ))
+            } else {
+                crate::components::DisplayMessage::new(
+                    crate::components::DisplayRole::Notice,
+                    crate::chat::COMPACT_UNAVAILABLE_DIVIDER.to_owned(),
+                )
+            };
+            display_msgs.insert(0, divider);
+        }
         self.main_chat().load_messages(display_msgs);
         let cost = self.state.cost;
         let context_size = self.state.context_size;
@@ -608,11 +701,21 @@ impl App {
     /// `maki.session.new` lays its document over [`Self::blank_session`], so
     /// a plugin's session starts where `Ctrl-N` would.
     pub(crate) fn session_from(&self, transcript: Transcript) -> Result<OpenSession, String> {
-        let OpenSession { session, claim } = self.blank_session();
+        let OpenSession {
+            session,
+            claim,
+            initial_v4,
+            preopened_store,
+        } = self.blank_session();
         let session = transcript
             .into_session(session)
             .map_err(|e| e.to_string())?;
-        Ok(OpenSession { session, claim })
+        Ok(OpenSession {
+            session,
+            claim,
+            initial_v4,
+            preopened_store,
+        })
     }
 
     /// Settings come from live state rather than the session, because a
@@ -654,9 +757,29 @@ impl App {
             .end_session(self.state.session.id, SessionEndReason::Reset);
         // Swapping the claim is what gives the old session back: the snapshot
         // `checkpoint_now` just queued holds its own clone until it lands.
-        let OpenSession { session, claim } = self.blank_session();
+        let old_id = self.state.session.id;
+        if self.v4_lane.take().is_some() {
+            self.storage_writer.close_v4_lane(old_id);
+        }
+        let OpenSession {
+            session,
+            claim,
+            initial_v4,
+            preopened_store: _,
+        } = self.blank_session();
         self.state.session = Arc::new(session);
         self.state.claim = claim;
+        self.state.active_branch = initial_v4.active_branch;
+        self.state.active_branch_name = initial_v4.branch_name;
+        self.state.active_cursor = initial_v4.active_cursor;
+        self.state.has_durable_history = false;
+        self.state.has_compaction_history = false;
+        self.state.exists_on_disk = false;
+        self.checkout_in_flight = false;
+        self.checkout_generation = self.checkout_generation.wrapping_add(1);
+        self.pending_tree_checkout_confirm = None;
+        self.pending_summary_confirm = None;
+        self.pending_rewind_confirm = None;
         self.reset_ui_chrome();
         maki_otel::emit::session_started(
             maki_otel::emit::START_FRESH,
@@ -712,7 +835,12 @@ impl App {
         // Without this a young session forks into "fork of New session".
         session.update_title_if_default(None);
         session.set_title(format!("{FORK_TITLE_PREFIX}{}", session.title));
-        vec![Action::OpenFork(Box::new(OpenSession { session, claim }))]
+        vec![Action::OpenFork(Box::new(OpenSession {
+            session,
+            claim,
+            initial_v4: crate::InitialV4Meta::fresh(),
+            preopened_store: None,
+        }))]
     }
 
     /// Each running task, keyed by the call whose receipt a rewind would drop.
@@ -722,12 +850,24 @@ impl App {
             .collect()
     }
 
+    #[cfg(test)]
     pub(super) fn open_rewind_picker(&mut self) -> Vec<Action> {
+        if self.v4_lane.is_some() {
+            return vec![Action::OpenRewindPicker];
+        }
+        self.open_rewind_picker_with_event_ids(None)
+    }
+
+    pub(crate) fn open_rewind_picker_with_event_ids(
+        &mut self,
+        v4_event_ids: Option<&[Option<EventId>]>,
+    ) -> Vec<Action> {
         let running = self.background_task_names();
-        match self
-            .rewind_picker
-            .open(self.state.session.messages(), &running)
-        {
+        match self.rewind_picker.open_with_event_ids(
+            self.state.session.messages(),
+            v4_event_ids,
+            &running,
+        ) {
             Ok(()) => vec![],
             Err(msg) => {
                 self.status_bar.flash(msg);
@@ -742,7 +882,7 @@ impl App {
     /// notice still queued reaches the next run. Its late events find no tab
     /// to bring back. Every other task keeps its tab as it was, ending and
     /// all, and its receipt row in the rebuilt main chat keeps its badge.
-    pub(super) fn rewind_to(&mut self, entry: RewindEntry) -> Vec<Action> {
+    pub(crate) fn rewind_to(&mut self, entry: RewindEntry) -> Vec<Action> {
         let messages = self.state.session.messages();
         if let Some(mailbox) = self.live_mailbox() {
             for id in mailbox.unsettled() {
@@ -799,12 +939,79 @@ impl App {
     /// Puts back a draft from disk or a rewound turn. Its {writers} come back
     /// as one nameless plugin holding what was kept of their grants, see
     /// [`turn_writers`] for a turn.
+    pub(crate) fn restore_prompt_text(&mut self, text: &str) {
+        self.restore_input(text, turn_writers(text));
+    }
+
     fn restore_input(&mut self, text: &str, writers: Option<StoredWriters>) {
         self.input_box.set_input(text);
         if let Some(writers) = writers {
             self.input_box.buffer.add_writer(&unknown_writer(writers));
         }
         self.input_box.buffer.move_to_end();
+    }
+
+    /// Apply a materialized destination session from a v4 branch checkout (or
+    /// atomic checkout + branch summary commit) WITHOUT calling
+    /// `apply_loaded_session`'s stale snapshot checkpoint or ending the session.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_checked_out_session(
+        &mut self,
+        destination: AppSession,
+        branch_id: BranchId,
+        cursor: EventId,
+        branch_name: Option<String>,
+        has_compaction_history: bool,
+        edit_prompt: Option<String>,
+        stopped_task_ids: &HashSet<Arc<str>>,
+    ) -> Vec<Message> {
+        let badges = self.chats[MAIN_CHAT].background_badges();
+        let deleted = mem::take(&mut self.deleted_tasks);
+
+        let messages = destination.messages().to_vec();
+        let estimated = if messages.is_empty() {
+            0
+        } else {
+            estimate_message_tokens(&messages)
+        };
+
+        let mut next = destination;
+        next.set_model(self.state.model.spec());
+        // Preserve session-level billing totals & meta settings across branch switches.
+        next.token_usage = self.state.token_usage;
+        next.meta = self.build_meta();
+        next.meta.context_size = estimated;
+        if edit_prompt.is_some() {
+            next.meta.input_draft = None;
+            next.meta.input_draft_writers = None;
+        }
+
+        self.state.session = Arc::new(next);
+        self.state.context_size = estimated;
+        self.state.active_branch = branch_id;
+        self.state.active_cursor = cursor;
+        self.state.active_branch_name = branch_name;
+        self.state.has_durable_history = true;
+        self.state.has_compaction_history = has_compaction_history;
+        self.state.exists_on_disk = true;
+
+        self.reset_ui_chrome_keeping(|chat| {
+            chat.task_id().is_some_and(|id| !stopped_task_ids.contains(id))
+                && (chat.plugin.is_some() || chat.is_finished())
+        });
+        self.deleted_tasks = deleted;
+        self.deleted_tasks
+            .extend(stopped_task_ids.iter().map(|id| id.to_string()));
+        self.restore_display();
+        for badge in badges {
+            let id = badge.id.clone();
+            self.chats[MAIN_CHAT].set_tool_background(&id, badge);
+        }
+        if let Some(prompt) = edit_prompt {
+            self.restore_input(&prompt, turn_writers(&prompt));
+        }
+
+        self.install_local_history()
     }
 
     /// The event loop owns the policy and the providers, so it resolves the
@@ -816,7 +1023,15 @@ impl App {
     ) -> Vec<Message> {
         let previous = self.state.session.id;
         self.checkpoint_now();
+        if self.v4_lane.take().is_some() {
+            self.storage_writer.close_v4_lane(previous);
+        }
         self.state = SessionState::from_session(open, model, &self.storage, self.session_defaults);
+        self.checkout_in_flight = false;
+        self.checkout_generation = self.checkout_generation.wrapping_add(1);
+        self.pending_tree_checkout_confirm = None;
+        self.pending_summary_confirm = None;
+        self.pending_rewind_confirm = None;
         if previous != self.state.session.id {
             self.lua_event_handle
                 .end_session(previous, SessionEndReason::Load);

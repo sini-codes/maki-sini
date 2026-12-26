@@ -67,7 +67,9 @@ const TASK_TOOL: &str = "task";
 const BATCH_TOOL: &str = "batch";
 const CONTINUE_PROMPT: &str = "Continue the original task from where you stopped.";
 const RESUME_FIELDS: &str =
-    "A resumed task only accepts resume, prompt, background and description.";
+    "A resumed task only accepts resume, prompt, background, description and max_report_bytes.";
+const REPORT_LIMIT_PREFIX: &str = "\n\n[Report limit: keep your final response under ";
+const AGENT_FOOTER_PREFIX: &str = "\n\n[agent: ";
 const RESUME_PROMPT: &str = "Report the result you already found.";
 const PEEK_RESULT: &str = "peeked";
 const NO_CHECKPOINT: &str = "no resumable task with id";
@@ -133,6 +135,9 @@ const SCENARIO_OPEN_PARKED: &str = "open_parked";
 const SCENARIO_ERROR_THEN_PARKED: &str = "error_then_parked";
 /// The same, and its resume cannot save.
 const SCENARIO_SAVE_ERROR: &str = "save_error";
+/// First run fails saving an intact generation; resumed run writes an earlier turn to staged,
+/// then its final `:close()` flush fails.
+const SCENARIO_CLOSE_SAVE_ERROR: &str = "close_save_error";
 
 /// Stubs keyed by `opts.name` (the task's `description`). `maki.json` and
 /// `maki.async` stay real so schema validation and semaphore behavior are tested.
@@ -285,6 +290,16 @@ behaviors.error_then_parked = function(sess, msg)
   return (sess.opts.checkpoint and behaviors.parked or behaviors.prompt_error)(sess, msg)
 end
 behaviors.save_error = behaviors.error_then_parked
+behaviors.close_save_error = function(sess, msg)
+  if not sess.opts.checkpoint then
+    return nil, "@PROMPT_ERR@"
+  end
+  if sess.saved_to then
+    -- Simulate an earlier mid-run turn write leaving a stale staged file behind before final flush fails.
+    assert(maki.fs.write(sess.saved_to, "stale mid-run staged transcript"))
+  end
+  return { text = "@PLAIN_TEXT@" }
+end
 
 maki.agent.load_checkpoint = function(path)
   return maki.fs.read(path)
@@ -324,14 +339,18 @@ maki.agent.session = function(ctx, opts)
     return behaviors[opts.name](self, msg)
   end
   function sess:close()
-    if self.closed then return end
+    if self.closed then return true end
     self.closed = true
     recorder.closed = recorder.closed + 1
+    if opts.checkpoint and opts.name == "@CLOSE_SAVE_ERROR_SCENARIO@" then
+      return nil, "@SAVE_ERR@"
+    end
     -- Like the real one, whatever ended the run: which files stay is the
     -- plugin's choice.
     if self.saved_to then
       assert(maki.fs.write(self.saved_to, "saved conversation"))
     end
+    return true
   end
   if opts.name == "@OPEN_PARKED_SCENARIO@" then
     park(opts.name)
@@ -466,6 +485,7 @@ fn try_load_task_host_with_opts(
         .replace("@OPEN_PARKED_SCENARIO@", SCENARIO_OPEN_PARKED)
         .replace("@SESSION_OPEN_ERR@", SESSION_OPEN_ERR)
         .replace("@SAVE_ERROR_SCENARIO@", SCENARIO_SAVE_ERROR)
+        .replace("@CLOSE_SAVE_ERROR_SCENARIO@", SCENARIO_CLOSE_SAVE_ERROR)
         .replace("@SAVE_ERR@", SAVE_ERR);
     load_source_as_bundled(
         &host,
@@ -553,6 +573,22 @@ fn thinking_forwards_to_session(thinking: Option<Value>, expected: Value) {
     assert_eq!(snap.get("thinking"), Some(&expected));
 }
 
+fn with_agent_footer(body: &str, id: &str) -> String {
+    format!("{body}\n\n[agent: {id}]")
+}
+
+fn with_named_agent_footer(body: &str, alias: &str, id: &str) -> String {
+    format!("{body}\n\n[agent: {alias} ({id})]")
+}
+
+fn with_default_budget(prompt: &str) -> String {
+    format!("{prompt}\n\n[Report limit: keep your final response under 8192 bytes.]")
+}
+
+fn strip_agent_footer(s: &str) -> &str {
+    s.split_once(AGENT_FOOTER_PREFIX).map_or(s, |(head, _)| head)
+}
+
 #[test]
 fn model_spec_forwards_full_spec_to_resolve_model() {
     let mut opts = serde_json::Map::new();
@@ -561,7 +597,7 @@ fn model_spec_forwards_full_spec_to_resolve_model() {
     let mut input = task_input(SCENARIO_PLAIN, None);
     input["model"] = json!(FULL_MODEL_SPEC);
     let out = exec_tool(&reg, TASK_TOOL, input).expect("task with model spec failed");
-    assert_eq!(out, PLAIN_TEXT);
+    assert_eq!(out, with_agent_footer(PLAIN_TEXT, SCENARIO_PLAIN));
 
     let snap = probe(&reg);
     let opts = snap["resolve_opts"]
@@ -616,7 +652,7 @@ fn model_spec_ignored_when_allow_model_off() {
     let mut input = task_input(SCENARIO_PLAIN, None);
     input["model"] = json!(FULL_MODEL_SPEC);
     let out = exec_tool(&reg, TASK_TOOL, input).expect("task with model spec failed");
-    assert_eq!(out, PLAIN_TEXT);
+    assert_eq!(out, with_agent_footer(PLAIN_TEXT, SCENARIO_PLAIN));
 
     let snap = probe(&reg);
     let opts = snap["resolve_opts"]
@@ -747,12 +783,24 @@ fn bad_input_errors_before_any_session(extra: Value, expected_prefix: &str) {
     assert_eq!(snap["prompt_count"], json!(0));
 }
 
-#[test_case::test_case(json!({"description": SCENARIO_PLAIN}) ; "missing_prompt")]
-#[test_case::test_case(json!({"prompt": TASK_PROMPT}) ; "missing_description")]
-fn new_task_requires_input(input: Value) {
+#[test]
+fn new_task_requires_prompt_at_schema_and_description_at_handler() {
     let (reg, _host) = load_task_host();
     let entry = reg.get(TASK_TOOL).expect("task tool not registered");
-    assert!(entry.tool.parse(&input).is_err());
+    assert!(
+        entry
+            .tool
+            .parse(&json!({"description": SCENARIO_PLAIN}))
+            .is_err(),
+        "prompt must remain schema-required"
+    );
+    // description is optional in the schema so resumed tasks can omit it,
+    // but a new task without description is still rejected before any session.
+    let err = exec_tool(&reg, TASK_TOOL, json!({"prompt": TASK_PROMPT})).unwrap_err();
+    assert!(
+        err.contains("requires description and prompt"),
+        "got: {err}"
+    );
     assert_eq!(probe(&reg)["sessions"], json!(0));
 }
 
@@ -970,7 +1018,10 @@ fn only_a_failure_offers_the_model_a_resume(scenario: &str, reason: String, resu
     let (again, _) = done_text(&exec(&reg, TASK_TOOL, resume, &resumed));
     assert_eq!(again.contains(NO_CHECKPOINT), !resumable, "{again}");
     if resumable {
-        assert_eq!(probe(&reg)["prompts"][1], json!(CONTINUE_PROMPT));
+        assert_eq!(
+            probe(&reg)["prompts"][1],
+            json!(with_default_budget(CONTINUE_PROMPT))
+        );
     }
 }
 
@@ -1017,29 +1068,53 @@ fn a_resume_without_a_copy_of_its_own_holds_the_old_one(scenario: &str, id: &str
     assert!(refused.contains(STILL_RUNNING), "{refused}");
     release(&reg, scenario);
 
-    assert_eq!(reply_text(resumed.finish()), PLAIN_TEXT);
+    assert_eq!(
+        reply_text(resumed.finish()),
+        with_agent_footer(PLAIN_TEXT, FIRST_CALL_ID)
+    );
     assert_eq!(
         saved_files(chat.id),
         checkpoint_files(chat.id, FIRST_CALL_ID)
     );
 }
 
-/// Seen mid-run, since the end of a task writes or removes its files anyway.
+/// A provider repeating a call id on a fresh task must NOT overwrite or delete
+/// an existing idle saved agent's files; instead it mints a unique canonical id.
 #[test]
-fn a_fresh_task_drops_the_transcript_left_under_its_id() {
+fn a_fresh_task_with_repeated_id_mints_unique_id_and_preserves_existing_saved_agent() {
     let (reg, _host) = load_task_host();
     let chat = Chat::live();
     let (_trigger, run) = CancelToken::new();
     let (first, _events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
-    let failing = task_input(SCENARIO_PROMPT_ERROR, None);
+    let mut failing = task_input(SCENARIO_PROMPT_ERROR, None);
+    failing["agent"] = json!("existing-agent");
     exec(&reg, TASK_TOOL, failing, &first);
-    let [transcript, record] = checkpoint_files(chat.id, FIRST_CALL_ID);
-    assert!(transcript.exists());
+    let [orig_transcript, orig_record] = checkpoint_files(chat.id, FIRST_CALL_ID);
+    assert!(orig_transcript.exists() && orig_record.exists());
+    let orig_transcript_bytes = fs::read(&orig_transcript).unwrap();
+    let orig_record_bytes = fs::read(&orig_record).unwrap();
 
+    // Brand-new task reusing FIRST_CALL_ID (simulating a provider repeating call IDs).
     let fresh = task_input(SCENARIO_PARKED, None);
-    let _running = ModelCall::start(&reg, &chat, &run, FIRST_CALL_ID, fresh);
+    let running = ModelCall::start(&reg, &chat, &run, FIRST_CALL_ID, fresh);
     wait(&reg, json!({ "parked": SCENARIO_PARKED }));
-    assert_eq!(saved_files(chat.id), [record]);
+
+    // Original saved agent's files remain untouched on disk!
+    assert_eq!(fs::read(&orig_transcript).unwrap(), orig_transcript_bytes);
+    assert_eq!(fs::read(&orig_record).unwrap(), orig_record_bytes);
+
+    let minted_id = format!("{FIRST_CALL_ID}-2");
+    let [minted_transcript, minted_record] = checkpoint_files(chat.id, &minted_id);
+    assert!(minted_record.exists(), "fresh task should mint {minted_id}");
+
+    release(&reg, SCENARIO_PARKED);
+    assert_eq!(
+        reply_text(running.finish()),
+        with_agent_footer(PLAIN_TEXT, &minted_id)
+    );
+    assert!(minted_transcript.exists() && minted_record.exists());
+    assert_eq!(fs::read(&orig_transcript).unwrap(), orig_transcript_bytes);
+    assert_eq!(fs::read(&orig_record).unwrap(), orig_record_bytes);
 }
 
 #[test]
@@ -1090,12 +1165,12 @@ fn plain_path_returns_text_without_structured_local_tools_when_background_off() 
     opts.insert("allow_background".into(), json!(false));
     let (reg, _host) = load_task_host_with_opts(opts);
     let out = exec_tool(&reg, TASK_TOOL, task_input(SCENARIO_PLAIN, None)).unwrap();
-    assert_eq!(out, PLAIN_TEXT);
+    assert_eq!(out, with_agent_footer(PLAIN_TEXT, SCENARIO_PLAIN));
 
     let snap = probe(&reg);
     assert_eq!(snap["has_local_tools"], json!(false));
     assert_eq!(snap["prompt_count"], json!(1));
-    assert_eq!(snap["prompts"][0], json!(TASK_PROMPT));
+    assert_eq!(snap["prompts"][0], json!(with_default_budget(TASK_PROMPT)));
     assert_eq!(snap["closed"], json!(1));
 }
 
@@ -1108,7 +1183,10 @@ fn no_summary_nudges_then_recovers() {
         task_input(SCENARIO_NO_SUMMARY_THEN_RECOVER, None),
     )
     .unwrap();
-    assert_eq!(out, RECOVERED_TEXT);
+    assert_eq!(
+        out,
+        with_agent_footer(RECOVERED_TEXT, SCENARIO_NO_SUMMARY_THEN_RECOVER)
+    );
 
     let snap = probe(&reg);
     assert_eq!(snap["prompt_count"], json!(2));
@@ -1146,7 +1224,7 @@ fn raising_prompt_does_not_leak_semaphore_permit() {
 
     // Pool is full again (released == acquired), so this cannot block.
     let out = exec_tool(&reg, TASK_TOOL, task_input(SCENARIO_PLAIN, None)).unwrap();
-    assert_eq!(out, PLAIN_TEXT);
+    assert_eq!(out, with_agent_footer(PLAIN_TEXT, SCENARIO_PLAIN));
 }
 
 /// The session opens before the wait for a slot, so a refused open takes no
@@ -1179,7 +1257,10 @@ fn background_without_a_chat_session_runs_blocking() {
     let out = exec_tool(&reg, TASK_TOOL, background_input(SCENARIO_PLAIN, None)).unwrap();
     assert!(out.starts_with(FOREGROUND_NOTE_HEAD), "{out}");
     assert!(out.contains(FOREGROUND_NOTE_TAIL), "{out}");
-    assert!(out.ends_with(PLAIN_TEXT), "{out}");
+    assert!(
+        out.ends_with(&with_agent_footer(PLAIN_TEXT, SCENARIO_PLAIN)),
+        "{out}"
+    );
     let snap = probe(&reg);
     assert_eq!(snap["scope"], Value::Null);
     assert_eq!(snap["released"], json!(1));
@@ -1294,7 +1375,7 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
     release(&reg, SCENARIO_PARKED);
     assert_eq!(
         done_text(&next_task_done(&mut ui)),
-        (PLAIN_TEXT.to_owned(), false)
+        (with_agent_footer(PLAIN_TEXT, FIRST_CALL_ID), false)
     );
     assert_eq!(probe(&reg)["released"], json!(1));
 
@@ -1304,7 +1385,10 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
     release(&reg, SCENARIO_PARKED_SECOND);
     let result = second.finish();
     assert!(!result.backgrounded);
-    assert_eq!(reply_text(result), PLAIN_TEXT);
+    assert_eq!(
+        reply_text(result),
+        with_agent_footer(PLAIN_TEXT, SECOND_CALL_ID)
+    );
     let final_body = next_event(&mut second.events, |event| match event {
         AgentEvent::ToolSnapshot { snapshot, .. } => Some(snapshot.text()),
         _ => None,
@@ -1465,7 +1549,10 @@ fn the_card_of_a_running_task_shows_the_header_its_tool_drew() {
 
     parked.wait_started();
     parked.release.send(()).unwrap();
-    assert_eq!(reply_text(call.finish()), LIVE_ANSWER);
+    assert_eq!(
+        reply_text(call.finish()),
+        with_agent_footer(LIVE_ANSWER, LIVE_CALL_ID)
+    );
     let last_frame = card_lines(&card);
     assert!(
         last_frame
@@ -1515,16 +1602,21 @@ impl Provider for Scripted {
                 Turn::RateLimit => return Err(AgentError::api(429, FAULT_MSG)),
                 Turn::Hang => return pending().await,
                 Turn::Resume(prompt) => {
-                    assert!(
-                        messages
-                            .iter()
-                            .any(|m| m.first_text_content() == Some(TASK_PROMPT))
-                    );
+                    assert!(messages.iter().any(|m| {
+                        m.first_text_content()
+                            .is_some_and(|t| t.starts_with(TASK_PROMPT))
+                    }));
                     let result = ContentBlock::tool_result(SUB_CALL_ID, PEEK_RESULT, false);
                     assert!(messages.iter().any(|m| m.content.contains(&result)));
-                    assert_eq!(
-                        messages.last().and_then(Message::first_text_content),
-                        Some(prompt)
+                    assert!(
+                        messages
+                            .last()
+                            .and_then(Message::first_text_content)
+                            .is_some_and(|t| {
+                                t.starts_with(prompt) && t.contains(REPORT_LIMIT_PREFIX)
+                            }),
+                        "got: {:?}",
+                        messages.last().and_then(Message::first_text_content)
                     );
                     (
                         vec![ContentBlock::Text {
@@ -1622,19 +1714,19 @@ fn rate_limited_task_resumes_after_its_completed_tool_call(
     let refused = exec(&reg, TASK_TOOL, invalid, &second);
     assert!(refused.is_error && refused.output.as_text().contains(RESUME_FIELDS));
     let done = finish(exec(&reg, TASK_TOOL, resume.clone(), &second));
-    assert_eq!(reply_text(done), LIVE_ANSWER);
-    let reused = exec(&reg, TASK_TOOL, resume, &second);
-    assert!(reused.is_error && reused.output.as_text().contains(NO_CHECKPOINT));
+    assert_eq!(
+        reply_text(done),
+        with_agent_footer(LIVE_ANSWER, FIRST_CALL_ID)
+    );
 
-    // The failed id was consumed, but its successful continuation is now a
-    // finished task. Resuming it must still include the original tool result.
+    // Durable persistence: the canonical agent id stays FIRST_CALL_ID across turns,
+    // and resuming it again continues with the full history including the original tool result.
     let (mut third, _events) = call_ctx(&reg, chat.id, &run, LIVE_CALL_ID);
     third.provider = script;
-    let follow_up =
-        json!({"resume": SECOND_CALL_ID, "description": LIVE_NAME, "prompt": RESUME_PROMPT});
+    let follow_up = json!({"resume": FIRST_CALL_ID, "prompt": RESUME_PROMPT});
     assert_eq!(
         reply_text(exec(&reg, TASK_TOOL, follow_up, &third)),
-        LIVE_ANSWER
+        with_agent_footer(LIVE_ANSWER, FIRST_CALL_ID)
     );
 }
 
@@ -1651,7 +1743,8 @@ fn assert_resumes(reg: &Arc<ToolRegistry>, chat: &Chat, resume: Value) {
     let (_trigger, run) = CancelToken::new();
     let (mut ctx, _events) = call_ctx(reg, chat.id, &run, THIRD_CALL_ID);
     ctx.provider = scripted(vec![Turn::Resume(CONTINUE_PROMPT)]);
-    assert_eq!(reply_text(exec(reg, TASK_TOOL, resume, &ctx)), LIVE_ANSWER);
+    let reply = reply_text(exec(reg, TASK_TOOL, resume, &ctx));
+    assert_eq!(strip_agent_footer(&reply), LIVE_ANSWER);
 }
 
 /// What a deploy does to `maki -p`: the run is cut while a subagent waits on
@@ -1699,12 +1792,13 @@ fn a_task_cut_mid_run_resumes_from_the_rounds_it_saved(tool: &'static str, input
     );
 
     assert_resumes(&reg, &chat, resume.clone());
-    let left = saved_files(chat.id);
-    assert!(left.is_empty(), "a finished task leaves no files: {left:?}");
-    let (_trigger, run) = CancelToken::new();
-    let (second, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
-    let (again, _) = done_text(&exec(&reg, TASK_TOOL, resume, &second));
-    assert!(again.contains(NO_CHECKPOINT), "{again}");
+    // Durable persistence: a finished task keeps its canonical checkpoint on disk
+    // so it can be resumed again across turns or restarts.
+    assert_eq!(
+        saved_files(chat.id),
+        checkpoint_files(chat.id, id),
+        "a finished task keeps its canonical checkpoint on disk"
+    );
 }
 
 /// A round is sure to be on disk only once the model answered the request
@@ -1825,9 +1919,10 @@ fn a_resume_cancelled_while_queued_keeps_its_checkpoint() {
     let (reply, _) = done_text(&queued.finish());
     assert!(!reply.contains(TRACEBACK), "{reply}");
     let offered = offered_resume(&reply).expect("a cut offers a resume");
-    assert_eq!(offered["resume"], json!(SECOND_CALL_ID));
+    // Canonical identity stays FIRST_CALL_ID across resumes.
+    assert_eq!(offered["resume"], json!(FIRST_CALL_ID));
     assert!(
-        checkpoint_files(chat.id, SECOND_CALL_ID)
+        checkpoint_files(chat.id, FIRST_CALL_ID)
             .iter()
             .all(|f| f.exists())
     );
@@ -1877,4 +1972,777 @@ fn a_finished_task_shows_its_verdict_once(turns: Vec<Turn>, card_kept: bool, ver
     if card_kept {
         assert_eq!(body.starts_with(&shown.join("\n")), failed, "{body}");
     }
+}
+
+// --- Feature 1: Bounded Subagent Responses ---------------------------------
+
+#[test]
+fn prose_report_spills_to_file_and_stays_within_max_report_bytes_with_utf8_safety() {
+    let mut opts = serde_json::Map::new();
+    opts.insert("max_report_bytes".into(), json!(1024));
+    let (reg, _host) = load_task_host_with_opts(opts);
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+
+    // Per-call max_report_bytes < 512 is rejected before opening a session.
+    let (ctx_bad, _) = call_ctx(&reg, chat.id, &run, "toolu_bad_cap");
+    let mut bad = task_input(SCENARIO_PLAIN, None);
+    bad["max_report_bytes"] = json!(200);
+    let (bad_reply, bad_err) = done_text(&exec(&reg, TASK_TOOL, bad, &ctx_bad));
+    assert!(bad_err && bad_reply.contains("512"), "{bad_reply}");
+
+    // Oversized UTF-8 prose (using live provider so we control exact output).
+    let (live_reg, _live_host) = load_live_host();
+    let oversized_utf8 = "中".repeat(400); // 1200 UTF-8 bytes
+    struct HugeProvider(String);
+    impl Provider for HugeProvider {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            messages: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            _: &'a UnboundedSender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            let last_prompt = messages
+                .last()
+                .and_then(Message::first_text_content)
+                .unwrap_or_default();
+            assert!(
+                last_prompt.contains("[Report limit: keep your final response under 600 bytes.]"),
+                "budget prompt missing: {last_prompt}"
+            );
+            let text = self.0.clone();
+            Box::pin(async move {
+                Ok(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text { text }],
+                        ..Default::default()
+                    },
+                    usage: TokenUsage::default(),
+                    stop_reason: Some(StopReason::EndTurn),
+                    input_transformations: Vec::new(),
+                })
+            })
+        }
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    let (mut ctx, _events) = call_ctx(&live_reg, chat.id, &run, FIRST_CALL_ID);
+    ctx.provider = Arc::new(HugeProvider(oversized_utf8.clone()));
+    let mut input = task_input(LIVE_NAME, None);
+    input["max_report_bytes"] = json!(600);
+    input["agent"] = json!("prose-worker");
+    let (reply, failed) = done_text(&exec(&live_reg, TASK_TOOL, input, &ctx));
+    assert!(!failed, "{reply}");
+    assert!(
+        reply.len() <= 600,
+        "reply exceeded 600-byte limit ({} bytes): {reply}",
+        reply.len()
+    );
+    assert!(
+        reply.contains("[Report truncated (1200 -> "),
+        "missing truncation notice: {reply}"
+    );
+    assert!(
+        reply.contains(&format!("[agent: prose-worker ({FIRST_CALL_ID})]")),
+        "missing named agent footer: {reply}"
+    );
+    let report_file = saved_dir(chat.id).join(format!("{FIRST_CALL_ID}.1.report.md"));
+    assert!(
+        reply.contains(&report_file.display().to_string()),
+        "reply should cite spill path: {reply}"
+    );
+    assert_eq!(fs::read_to_string(&report_file).unwrap(), oversized_utf8);
+}
+
+#[test]
+fn partial_error_output_spills_and_preserves_reason_and_resume_hint() {
+    let (reg, _host) = load_task_host();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+    let (ctx, _events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
+    let mut input = task_input(SCENARIO_LONG_PARTIAL, None);
+    input["max_report_bytes"] = json!(512);
+    let (reply, failed) = done_text(&exec(&reg, TASK_TOOL, input, &ctx));
+    assert!(failed, "{reply}");
+    assert!(
+        reply.len() <= 512,
+        "partial error reply exceeded 512 bytes ({} bytes): {reply}",
+        reply.len()
+    );
+    assert!(reply.starts_with(RESUME_LEAD), "missing resume hint: {reply}");
+    assert!(
+        reply.contains(SUB_AGENT_INTERRUPTED_PREFIX),
+        "missing reason: {reply}"
+    );
+    assert!(
+        reply.contains("[Report truncated (600 -> "),
+        "missing truncation notice: {reply}"
+    );
+    let report_file = saved_dir(chat.id).join(format!("{FIRST_CALL_ID}.1.report.md"));
+    assert!(report_file.exists(), "partial error did not spill report file");
+    assert_eq!(
+        fs::read_to_string(&report_file).unwrap(),
+        "x".repeat(LONG_LINE_BYTES)
+    );
+}
+
+#[test]
+fn structured_output_over_budget_is_rejected_inline_and_condensed_retry_succeeds() {
+    let (reg, _host) = load_live_host();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+
+    struct OversizedThenSmall(Mutex<usize>);
+    impl Provider for OversizedThenSmall {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            messages: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            _: &'a UnboundedSender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            let mut turn = self.0.lock().unwrap();
+            *turn += 1;
+            let step = *turn;
+            drop(turn);
+            let (content, stop) = match step {
+                1 => (
+                    vec![ContentBlock::tool_use(
+                        "toolu_so_1",
+                        STRUCTURED_OUTPUT_TOOL,
+                        json!({ "answer": "a".repeat(700) }),
+                    )],
+                    StopReason::ToolUse,
+                ),
+                2 => {
+                    // Verify the inline tool error reported actual vs limit bytes.
+                    let err_text = messages
+                        .iter()
+                        .flat_map(|m| &m.content)
+                        .find_map(|b| match b {
+                            ContentBlock::ToolResult {
+                                content,
+                                is_error: true,
+                                ..
+                            } => Some(content.clone()),
+                            _ => None,
+                        })
+                        .expect("expected inline structured_output size error");
+                    assert!(
+                        err_text.contains("limit 512 bytes")
+                            && err_text.contains("Condense fields"),
+                        "unexpected inline error: {err_text}"
+                    );
+                    (
+                        vec![ContentBlock::tool_use(
+                            "toolu_so_2",
+                            STRUCTURED_OUTPUT_TOOL,
+                            json!({ "answer": "short" }),
+                        )],
+                        StopReason::ToolUse,
+                    )
+                }
+                _ => (
+                    vec![ContentBlock::Text {
+                        text: "done".into(),
+                    }],
+                    StopReason::EndTurn,
+                ),
+            };
+            Box::pin(async move {
+                Ok(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content,
+                        ..Default::default()
+                    },
+                    usage: TokenUsage::default(),
+                    stop_reason: Some(stop),
+                    input_transformations: Vec::new(),
+                })
+            })
+        }
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    let (mut ctx, _events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
+    ctx.provider = Arc::new(OversizedThenSmall(Mutex::new(0)));
+    let mut input = task_input(LIVE_NAME, Some(answer_schema()));
+    input["max_report_bytes"] = json!(512);
+    let (reply, failed) = done_text(&exec(&reg, TASK_TOOL, input, &ctx));
+    assert!(!failed, "{reply}");
+    assert!(reply.len() <= 512, "reply exceeded 512 bytes: {reply}");
+    // Pure validated JSON with NO wrapper or agent footer.
+    let parsed: Value = serde_json::from_str(&reply).expect("structured reply must be pure JSON");
+    assert_eq!(parsed, json!({ "answer": "short" }));
+}
+
+#[test]
+fn expired_report_spill_files_are_cleaned_up_by_keep_days() {
+    let (reg, _host) = load_task_host();
+    let expired_chat = MakiId::generate();
+    let expired_report = saved_dir(expired_chat).join(format!("{FIRST_CALL_ID}.1.report.md"));
+    fs::create_dir_all(expired_report.parent().unwrap()).unwrap();
+    let file = fs::File::create(&expired_report).unwrap();
+    file.set_modified(SystemTime::now() - EXPIRED).unwrap();
+
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+    let (ctx, _events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
+    exec(&reg, TASK_TOOL, task_input(SCENARIO_PLAIN, None), &ctx);
+
+    poll_until("expired report file was never cleaned up", || {
+        (!expired_report.exists()).then_some(())
+    });
+}
+
+// --- Feature 2: Persistent Agent Identities & Multi-Turn Resume ------------
+
+#[test]
+fn persistent_named_agent_survives_three_turns_and_simulated_process_restart() {
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+
+    struct EchoTurnProvider {
+        reply: &'static str,
+        expect_prior: Vec<&'static str>,
+    }
+    impl Provider for EchoTurnProvider {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            messages: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            _: &'a UnboundedSender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            for needle in &self.expect_prior {
+                assert!(
+                    messages.iter().any(|m| {
+                        m.first_text_content()
+                            .is_some_and(|t| t.contains(needle))
+                    }),
+                    "expected prior text {needle:?} in history: {messages:?}"
+                );
+            }
+            let reply = self.reply.to_owned();
+            Box::pin(async move {
+                Ok(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text { text: reply }],
+                        ..Default::default()
+                    },
+                    usage: TokenUsage::default(),
+                    stop_reason: Some(StopReason::EndTurn),
+                    input_transformations: Vec::new(),
+                })
+            })
+        }
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    // Turn 1 on Host 1: create named agent "auth-reviewer".
+    let (reg1, _host1) = load_live_host();
+    let (mut ctx1, _) = call_ctx(&reg1, chat.id, &run, FIRST_CALL_ID);
+    ctx1.provider = Arc::new(EchoTurnProvider {
+        reply: "turn 1 findings",
+        expect_prior: vec![],
+    });
+    let turn1 = exec(
+        &reg1,
+        TASK_TOOL,
+        json!({
+            "description": "review auth",
+            "prompt": "inspect auth.rs",
+            "agent": "auth-reviewer",
+        }),
+        &ctx1,
+    );
+    assert_eq!(
+        reply_text(turn1),
+        with_named_agent_footer("turn 1 findings", "auth-reviewer", FIRST_CALL_ID)
+    );
+
+    // Duplicate alias creation is rejected cleanly with instructions to resume.
+    let (ctx_dup, _) = call_ctx(&reg1, chat.id, &run, "toolu_dup");
+    let (dup_out, dup_err) = done_text(&exec(
+        &reg1,
+        TASK_TOOL,
+        json!({
+            "description": "dup",
+            "prompt": "again",
+            "agent": "auth-reviewer",
+        }),
+        &ctx_dup,
+    ));
+    assert!(
+        dup_err && dup_out.contains("already exists") && dup_out.contains("resume"),
+        "{dup_out}"
+    );
+
+    // Turn 2 on Host 1: resume by alias without description.
+    let (mut ctx2, _) = call_ctx(&reg1, chat.id, &run, SECOND_CALL_ID);
+    ctx2.provider = Arc::new(EchoTurnProvider {
+        reply: "turn 2 findings",
+        expect_prior: vec!["inspect auth.rs", "turn 1 findings"],
+    });
+    let turn2 = exec(
+        &reg1,
+        TASK_TOOL,
+        json!({
+            "resume": "auth-reviewer",
+            "prompt": "check token rotation too",
+        }),
+        &ctx2,
+    );
+    assert_eq!(
+        reply_text(turn2),
+        with_named_agent_footer("turn 2 findings", "auth-reviewer", FIRST_CALL_ID)
+    );
+
+    // Simulate full process restart: brand new PluginHost (empty in-memory SavedSubagents).
+    drop(_host1);
+    let (reg2, _host2) = load_live_host();
+    let (mut ctx3, _) = call_ctx(&reg2, chat.id, &run, THIRD_CALL_ID);
+    ctx3.provider = Arc::new(EchoTurnProvider {
+        reply: "turn 3 findings",
+        expect_prior: vec![
+            "inspect auth.rs",
+            "turn 1 findings",
+            "check token rotation too",
+            "turn 2 findings",
+        ],
+    });
+    let turn3 = exec(
+        &reg2,
+        TASK_TOOL,
+        json!({
+            "resume": "auth-reviewer",
+            "prompt": "summarize all findings",
+            "max_report_bytes": 2048,
+        }),
+        &ctx3,
+    );
+    assert_eq!(
+        reply_text(turn3),
+        with_named_agent_footer("turn 3 findings", "auth-reviewer", FIRST_CALL_ID)
+    );
+
+    // Metadata on disk reflects canonical id, alias, 3 turns, and "done" status.
+    let [_, task_file] = checkpoint_files(chat.id, FIRST_CALL_ID);
+    let meta: Value = serde_json::from_str(&fs::read_to_string(&task_file).unwrap()).unwrap();
+    assert_eq!(meta["agent_id"], json!(FIRST_CALL_ID));
+    assert_eq!(meta["agent"], json!("auth-reviewer"));
+    assert_eq!(meta["turns"], json!(3));
+    assert_eq!(meta["status"], json!("done"));
+    assert_eq!(meta["was_error"], json!(false));
+}
+
+#[test]
+fn concurrent_alias_and_id_resume_is_blocked_by_single_writer_claim() {
+    let (reg, _host) = load_task_host();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+
+    // First run creates a named saved agent ("worker-a") that fails so next resume parks.
+    let (first, _) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
+    let mut input = task_input(SCENARIO_ERROR_THEN_PARKED, None);
+    input["agent"] = json!("worker-a");
+    exec(&reg, TASK_TOOL, input, &first);
+
+    // Start resuming by alias ("worker-a"); it parks mid-run holding the canonical claim.
+    let resumed_by_alias = ModelCall::start(
+        &reg,
+        &chat,
+        &run,
+        SECOND_CALL_ID,
+        json!({ "resume": "worker-a", "prompt": CONTINUE_PROMPT }),
+    );
+    wait(&reg, json!({ "parked": SCENARIO_ERROR_THEN_PARKED }));
+
+    // A concurrent resume targeting the raw canonical ID must be rejected as still running!
+    let (other, _) = call_ctx(&reg, chat.id, &run, THIRD_CALL_ID);
+    let (refused, failed) = done_text(&exec(
+        &reg,
+        TASK_TOOL,
+        json!({ "resume": FIRST_CALL_ID, "prompt": CONTINUE_PROMPT }),
+        &other,
+    ));
+    assert!(failed && refused.contains(STILL_RUNNING), "{refused}");
+
+    release(&reg, SCENARIO_ERROR_THEN_PARKED);
+    assert_eq!(
+        reply_text(resumed_by_alias.finish()),
+        with_named_agent_footer(PLAIN_TEXT, "worker-a", FIRST_CALL_ID)
+    );
+}
+
+#[test]
+fn structured_output_follow_up_turn_resets_capture_value_instead_of_returning_stale_json() {
+    let (reg, _host) = load_live_host();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+
+    struct TwoStructuredTurns(Mutex<usize>);
+    impl Provider for TwoStructuredTurns {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            _: &'a UnboundedSender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            let mut step = self.0.lock().unwrap();
+            *step += 1;
+            let n = *step;
+            drop(step);
+            let (content, stop) = match n {
+                1 => (
+                    vec![ContentBlock::tool_use(
+                        "toolu_s1",
+                        STRUCTURED_OUTPUT_TOOL,
+                        json!({ "answer": "turn-1" }),
+                    )],
+                    StopReason::ToolUse,
+                ),
+                2 => (
+                    vec![ContentBlock::Text { text: "ok1".into() }],
+                    StopReason::EndTurn,
+                ),
+                3 => (
+                    vec![ContentBlock::tool_use(
+                        "toolu_s2",
+                        STRUCTURED_OUTPUT_TOOL,
+                        json!({ "answer": "turn-2" }),
+                    )],
+                    StopReason::ToolUse,
+                ),
+                _ => (
+                    vec![ContentBlock::Text { text: "ok2".into() }],
+                    StopReason::EndTurn,
+                ),
+            };
+            Box::pin(async move {
+                Ok(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content,
+                        ..Default::default()
+                    },
+                    usage: TokenUsage::default(),
+                    stop_reason: Some(stop),
+                    input_transformations: Vec::new(),
+                })
+            })
+        }
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    let provider = Arc::new(TwoStructuredTurns(Mutex::new(0)));
+    let (mut ctx1, _) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
+    ctx1.provider = Arc::clone(&provider) as Arc<dyn Provider>;
+    let mut input = task_input(LIVE_NAME, Some(answer_schema()));
+    input["agent"] = json!("json-worker");
+    let r1 = reply_text(exec(&reg, TASK_TOOL, input, &ctx1));
+    assert_eq!(serde_json::from_str::<Value>(&r1).unwrap(), json!({ "answer": "turn-1" }));
+
+    // Follow-up turn on the succeeded agent MUST capture fresh JSON ("turn-2"), not stale "turn-1".
+    let (mut ctx2, _) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
+    ctx2.provider = provider;
+    let r2 = reply_text(exec(
+        &reg,
+        TASK_TOOL,
+        json!({ "resume": "json-worker", "prompt": "give turn 2 answer" }),
+        &ctx2,
+    ));
+    assert_eq!(serde_json::from_str::<Value>(&r2).unwrap(), json!({ "answer": "turn-2" }));
+}
+
+// --- P1 Audit Regression Tests ---------------------------------------------
+
+#[test]
+fn concurrent_same_name_agent_creation_in_batch_rejects_second_caller_immediately() {
+    let (reg, _host) = load_task_host();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+
+    // First caller reserves alias "dup-race" and parks during session open (before register_live_alias).
+    let mut first_input = task_input(SCENARIO_OPEN_PARKED, None);
+    first_input["agent"] = json!("dup-race");
+    let first = ModelCall::start(&reg, &chat, &run, FIRST_CALL_ID, first_input);
+    wait(&reg, json!({ "parked": SCENARIO_OPEN_PARKED }));
+
+    // Second concurrent caller requesting the exact same alias must fail immediately with duplicate error,
+    // even though the first caller has not yet registered a live alias or written a file to disk.
+    let (second_ctx, _) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
+    let mut second_input = task_input(SCENARIO_PLAIN, None);
+    second_input["agent"] = json!("dup-race");
+    let (dup_out, dup_err) = done_text(&exec(&reg, TASK_TOOL, second_input, &second_ctx));
+    assert!(
+        dup_err && dup_out.contains("already exists") && dup_out.contains("resume"),
+        "{dup_out}"
+    );
+
+    release(&reg, SCENARIO_OPEN_PARKED);
+    assert_eq!(
+        reply_text(first.finish()),
+        with_named_agent_footer(PLAIN_TEXT, "dup-race", FIRST_CALL_ID)
+    );
+}
+
+#[test]
+fn background_fallback_keeps_structured_json_pure_and_bounds_prose_within_max_report_bytes() {
+    let (reg, _host) = load_background_host();
+
+    // Structured output with background = true falling back to foreground must stay pure valid JSON
+    // (no foreground_note prepended) and within max_report_bytes.
+    let mut structured = background_input(SCENARIO_HAPPY, Some(answer_schema()));
+    structured["max_report_bytes"] = json!(512);
+    let json_out = exec_tool(&reg, TASK_TOOL, structured).unwrap();
+    assert!(
+        json_out.len() <= 512,
+        "structured output exceeded 512 bytes: {json_out}"
+    );
+    let parsed: Value =
+        serde_json::from_str(&json_out).expect("foreground fallback broke structured JSON");
+    assert_eq!(parsed, json!({ "answer": "42" }));
+
+    // Non-JSON prose with background = true falling back to foreground must include foreground_note
+    // inside the max_report_bytes budget BEFORE truncation.
+    let (live_reg, _live_host) = load_live_host();
+    struct LongProseProvider;
+    impl Provider for LongProseProvider {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            _: &'a UnboundedSender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                Ok(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: "z".repeat(900),
+                        }],
+                        ..Default::default()
+                    },
+                    usage: TokenUsage::default(),
+                    stop_reason: Some(StopReason::EndTurn),
+                    input_transformations: Vec::new(),
+                })
+            })
+        }
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    let mut ctx = stub_ctx();
+    ctx.provider = Arc::new(LongProseProvider);
+    let mut prose = background_input(LIVE_NAME, None);
+    prose["max_report_bytes"] = json!(512);
+    let prose_out = exec_tool_with_ctx(&live_reg, TASK_TOOL, prose, &ctx).unwrap();
+    assert!(
+        prose_out.starts_with(FOREGROUND_NOTE_HEAD),
+        "expected foreground note on prose output: {prose_out}"
+    );
+    assert!(
+        prose_out.len() <= 512,
+        "prose + foreground_note exceeded 512 bytes ({} bytes): {prose_out}",
+        prose_out.len()
+    );
+    assert!(
+        prose_out.contains("Report truncated"),
+        "expected proper truncation notice inside budget: {prose_out}"
+    );
+}
+
+#[test]
+fn resuming_interrupted_structured_task_with_tighter_budget_re_requests_condensed_json() {
+    let (reg, _host) = load_live_host();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+
+    struct CaptureLargeThenFailThenCondense(Mutex<usize>);
+    impl Provider for CaptureLargeThenFailThenCondense {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            messages: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            _: &'a UnboundedSender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            let mut step = self.0.lock().unwrap();
+            *step += 1;
+            let n = *step;
+            drop(step);
+            match n {
+                // Turn 1, round 1: record an 800-byte structured output (fits under default 8192).
+                1 => Box::pin(async move {
+                    Ok(StreamResponse {
+                        message: Message {
+                            role: Role::Assistant,
+                            content: vec![ContentBlock::tool_use(
+                                "toolu_so_big",
+                                STRUCTURED_OUTPUT_TOOL,
+                                json!({ "answer": "a".repeat(800) }),
+                            )],
+                            ..Default::default()
+                        },
+                        usage: TokenUsage::default(),
+                        stop_reason: Some(StopReason::ToolUse),
+                        input_transformations: Vec::new(),
+                    })
+                }),
+                // Turn 1, round 2: fail mid-run after structured_output was captured (non-retryable error).
+                2 => Box::pin(async move {
+                    Err(AgentError::Tool {
+                        tool: FAULT_TOOL.into(),
+                        message: "boom after capture".into(),
+                    })
+                }),
+                // Turn 2 (resumed with max_report_bytes = 512): prompt MUST warn that prior
+                // structured output exceeds the new 512-byte limit and ask for a condensed call.
+                3 => {
+                    let last_prompt = messages
+                        .last()
+                        .and_then(Message::first_text_content)
+                        .unwrap_or_default();
+                    assert!(
+                        last_prompt.contains("exceeds the new 512-byte limit")
+                            && last_prompt.contains("structured_output"),
+                        "missing condensation instruction on resume: {last_prompt}"
+                    );
+                    Box::pin(async move {
+                        Ok(StreamResponse {
+                            message: Message {
+                                role: Role::Assistant,
+                                content: vec![ContentBlock::tool_use(
+                                    "toolu_so_small",
+                                    STRUCTURED_OUTPUT_TOOL,
+                                    json!({ "answer": "condensed" }),
+                                )],
+                                ..Default::default()
+                            },
+                            usage: TokenUsage::default(),
+                            stop_reason: Some(StopReason::ToolUse),
+                            input_transformations: Vec::new(),
+                        })
+                    })
+                }
+                _ => Box::pin(async move {
+                    Ok(StreamResponse {
+                        message: Message {
+                            role: Role::Assistant,
+                            content: vec![ContentBlock::Text {
+                                text: "done".into(),
+                            }],
+                            ..Default::default()
+                        },
+                        usage: TokenUsage::default(),
+                        stop_reason: Some(StopReason::EndTurn),
+                        input_transformations: Vec::new(),
+                    })
+                }),
+            }
+        }
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    let provider = Arc::new(CaptureLargeThenFailThenCondense(Mutex::new(0)));
+    let (mut ctx1, _) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
+    ctx1.provider = Arc::clone(&provider) as Arc<dyn Provider>;
+    let input = task_input(LIVE_NAME, Some(answer_schema()));
+    let (failure, failed) = done_text(&exec(&reg, TASK_TOOL, input, &ctx1));
+    assert!(failed, "{failure}");
+
+    // Resume with a tighter 512-byte cap: must NOT return the cached 800-byte JSON.
+    let (mut ctx2, _) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
+    ctx2.provider = provider;
+    let (reply, failed2) = done_text(&exec(
+        &reg,
+        TASK_TOOL,
+        json!({
+            "resume": FIRST_CALL_ID,
+            "prompt": CONTINUE_PROMPT,
+            "max_report_bytes": 512,
+        }),
+        &ctx2,
+    ));
+    assert!(!failed2, "{reply}");
+    assert!(reply.len() <= 512, "resumed JSON exceeded 512 bytes: {reply}");
+    let parsed: Value = serde_json::from_str(&reply).expect("resumed reply must be JSON");
+    assert_eq!(parsed, json!({ "answer": "condensed" }));
+}
+
+#[test]
+fn failed_final_checkpoint_flush_does_not_promote_stale_staged_transcript() {
+    let (reg, _host) = load_task_host();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+
+    // Turn 1 fails after saving an intact generation 1 checkpoint.
+    let (first, _) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
+    exec(&reg, TASK_TOOL, task_input(SCENARIO_CLOSE_SAVE_ERROR, None), &first);
+    let [transcript, record_path] = checkpoint_files(chat.id, FIRST_CALL_ID);
+    let gen1_transcript = fs::read_to_string(&transcript).unwrap();
+    let gen1_record: Value =
+        serde_json::from_str(&fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(gen1_record["turns"], json!(1));
+    assert_eq!(gen1_record["status"], json!("error"));
+
+    // Turn 2 resumes, writes a mid-run staged file, then fails its final `:close()` flush.
+    // The stale staged file must NOT be promoted over gen 1's intact transcript, and
+    // `.task.json` must NOT advance to `status = "done"`.
+    let (second, _) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
+    let (reply, failed) = done_text(&exec(&reg, TASK_TOOL, resume_input(FIRST_CALL_ID), &second));
+    assert!(!failed, "{reply}");
+    assert_eq!(reply, with_agent_footer(PLAIN_TEXT, FIRST_CALL_ID));
+
+    assert_eq!(
+        fs::read_to_string(&transcript).unwrap(),
+        gen1_transcript,
+        "stale staged file must not overwrite intact prior transcript"
+    );
+    let after_record: Value =
+        serde_json::from_str(&fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(after_record["turns"], json!(1));
+    assert_eq!(after_record["status"], json!("error"));
+    assert_eq!(
+        saved_files(chat.id),
+        checkpoint_files(chat.id, FIRST_CALL_ID),
+        "staged transcript file must be cleaned up"
+    );
 }

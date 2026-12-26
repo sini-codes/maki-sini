@@ -362,6 +362,10 @@ impl App {
         } = event
         {
             self.set_context_size(chat_idx, *context_size_after);
+            if chat_idx == MAIN_CHAT {
+                self.state.has_compaction_history = true;
+                self.state.has_durable_history = true;
+            }
         }
     }
 

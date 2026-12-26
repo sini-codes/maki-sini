@@ -37,6 +37,33 @@ impl App {
                 self.mouse_paste_rx.push(spawn_read(clipboard::read_text));
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.tree_navigator.is_open() {
+                    let pos = Position::new(event.column, event.row);
+                    if self.tree_navigator.contains(pos) {
+                        let action = self.tree_navigator.handle_mouse_click(pos);
+                        let actions = self.handle_tree_nav_action(action);
+                        self.pending_actions.extend(actions);
+                    }
+                    return;
+                }
+                if self.history_overlay.is_open() {
+                    let pos = Position::new(event.column, event.row);
+                    if self.history_overlay.contains(pos) {
+                        let action = self.history_overlay.handle_mouse_click(pos);
+                        let actions = self.handle_history_overlay_action(action);
+                        self.pending_actions.extend(actions);
+                    }
+                    return;
+                }
+                if self.session_search_modal.is_open() {
+                    let pos = Position::new(event.column, event.row);
+                    if self.session_search_modal.contains(pos) {
+                        let action = self.session_search_modal.handle_mouse_click(pos);
+                        let actions = self.handle_session_search_action(action);
+                        self.pending_actions.extend(actions);
+                    }
+                    return;
+                }
                 if self.has_modal_overlay()
                     && self
                         .zone_at(event.row, event.column)
@@ -122,6 +149,9 @@ impl App {
             ScrollOwner::Float(id) => self.float_mgr.scroll_to(*id, position),
             ScrollOwner::FilePicker => self.file_picker.scroll_to(position),
             ScrollOwner::RewindPicker => self.rewind_picker.scroll_to(position),
+            ScrollOwner::TreeNavigator => self.tree_navigator.scroll_to(position),
+            ScrollOwner::SessionSearch => self.session_search_modal.scroll_to(position),
+            ScrollOwner::HistoryOverlay => self.history_overlay.scroll_to(position),
             ScrollOwner::ThemePicker => self.theme_picker.scroll_to(position),
             ScrollOwner::ModelPicker => self.model_picker.scroll_to(position),
             ScrollOwner::LoginPicker => self.login_picker.scroll_to(position),
@@ -144,7 +174,7 @@ impl App {
         self.handle_click_outcome(outcome);
     }
 
-    pub(super) fn handle_click_outcome(&mut self, outcome: ClickOutcome) {
+    pub(crate) fn handle_click_outcome(&mut self, outcome: ClickOutcome) {
         match outcome {
             ClickOutcome::OpenTask(id) => {
                 if let Err(e) = self.focus_task(&id) {
@@ -153,6 +183,10 @@ impl App {
             }
             ClickOutcome::MoveCall(id) => {
                 self.move_to_background(Some(&id));
+            }
+            ClickOutcome::OpenHistory => {
+                self.pending_actions
+                    .push(crate::components::Action::OpenHistoryOverlay { epoch_index: None });
             }
             ClickOutcome::Handled | ClickOutcome::None => {}
         }

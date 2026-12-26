@@ -2475,13 +2475,14 @@ impl Drop for SessionCancellation {
 impl LuaSession {
     /// A task of its own, because the host can drop a handler that awaits
     /// `:close()` on a slow disk, and the history would never reach the parent.
-    fn finish(&self) -> JoinHandle<()> {
+    fn finish(&self) -> JoinHandle<Result<(), String>> {
         let inner = Arc::clone(&self.inner);
         let checkpoints = Arc::clone(&self.cancellation.checkpoints);
         tokio::spawn(async move {
             let mut state = inner.lock().await;
-            checkpoints.finish().await;
+            let flush = checkpoints.finish().await;
             state.run.close();
+            flush
         })
     }
 }
@@ -2913,9 +2914,13 @@ async fn save_to(
 /// transcript already shows. Without one it ends on `llm_output`.
 ///
 /// @param result table? `{ llm_output, is_error, reason? }`, the shape a tool handler returns, plus the reason.
-/// @return
+/// @return (true?, string?) `true` if the final checkpoint flush succeeded (or no checkpoint file was active), or `nil` and the flush error.
 #[lua_fn]
-async fn close(_lua: Lua, this: UserDataRef<LuaSession>, result: Option<Table>) -> LuaResult<()> {
+async fn close(
+    _lua: Lua,
+    this: UserDataRef<LuaSession>,
+    result: Option<Table>,
+) -> LuaResult<Pair<bool>> {
     if let Some(table) = result {
         let text = table.opt::<String>("llm_output")?.unwrap_or_default();
         let result = if table.opt_bool("is_error") == Some(true) {
@@ -2929,7 +2934,8 @@ async fn close(_lua: Lua, this: UserDataRef<LuaSession>, result: Option<Table>) 
     this.cancellation.close();
     let finished = this.finish();
     drop(this);
-    finished.await.map_err(mlua::Error::external)
+    let flush = finished.await.map_err(mlua::Error::external)?;
+    Ok(pair(flush.map(|()| true)))
 }
 
 /// The task id of this session. A session opened by chat session id goes by

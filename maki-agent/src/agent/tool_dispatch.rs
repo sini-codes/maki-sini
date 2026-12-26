@@ -11,6 +11,7 @@ use serde_json::Value;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, warn};
 
+use super::{HistoryOp, HistorySink};
 use crate::agent::CallInstructions;
 use crate::call_scope::{CallGuard, CallScope};
 use crate::cancel::CancelToken;
@@ -783,6 +784,17 @@ async fn execute_mcp_tool(
     )
 }
 
+fn record_output(sink: Option<&HistorySink>, name: &str, done: &ToolDoneEvent) {
+    if let Some(sink) = sink {
+        sink.emit(HistoryOp::ToolOutput {
+            tool_use_id: done.id.clone(),
+            tool_name: name.to_owned(),
+            is_error: done.is_error,
+            output: Arc::clone(&done.output),
+        });
+    }
+}
+
 /// Deduplicates doom-loop repeats, then runs remaining calls in parallel.
 /// `true` when one of them moved to the background.
 pub(super) async fn process_tool_calls(
@@ -812,7 +824,12 @@ pub(super) async fn process_tool_calls(
     for (id, name, input, input_error) in tool_uses {
         if recent_calls.is_doom_loop(&name, &input) {
             warn!(tool = %name, "doom loop detected, skipping execution");
-            immediate_errors.push(ToolDoneEvent::error(id.clone(), DOOM_LOOP_MESSAGE));
+            immediate_errors.push(ToolDoneEvent::new(
+                id,
+                Arc::from(name.as_str()),
+                ToolOutput::Plain(DOOM_LOOP_MESSAGE.into()),
+                true,
+            ));
         } else if let Some(error) = input_error {
             warn!(tool = %name, error = %error, "tool call arguments were not valid JSON");
             let text = format!(
@@ -837,6 +854,7 @@ pub(super) async fn process_tool_calls(
     }
 
     for err in &immediate_errors {
+        record_output(history.sink(), &err.tool, err);
         ctx.event_tx
             .try_send(AgentEvent::ToolDone(Box::new(err.clone())));
     }
@@ -845,6 +863,7 @@ pub(super) async fn process_tool_calls(
     let mut calls = Vec::with_capacity(runnable.len());
     for (id, name, input) in runnable {
         let event_tx_clone = ctx.event_tx.clone();
+        let sink = history.sink().cloned();
         let scope = Arc::new(CallScope::new(id.clone(), &ctx.cancel));
         let tool_ctx = ToolContext {
             tool_use_id: Some(id.clone()),
@@ -854,11 +873,12 @@ pub(super) async fn process_tool_calls(
             ..ctx.clone()
         };
         let guard = CallGuard::new(scope);
-        ids.push(id.clone());
+        ids.push((id.clone(), history.sink().map(|_| name.clone())));
         // Abort on drop, so a run that ends mid-turn takes its calls with it.
         calls.push(AbortOnDropHandle::new(tokio::spawn(async move {
             let _guard = guard;
             let done = run(id, &name, &input, &tool_ctx, CallOrigin::Model).await;
+            record_output(sink.as_ref(), &name, &done);
             event_tx_clone.try_send(AgentEvent::ToolDone(Box::new(done.clone())));
             done
         })));
@@ -869,10 +889,14 @@ pub(super) async fn process_tool_calls(
         .await
         .into_iter()
         .zip(ids)
-        .map(|(joined, id)| {
+        .map(|(joined, (id, name))| {
             joined.unwrap_or_else(|e| {
                 error!(error = %e, "tool task panicked");
-                ToolDoneEvent::error(id, format!("internal error: tool panicked: {e}"))
+                let done = ToolDoneEvent::error(id, format!("internal error: tool panicked: {e}"));
+                if let Some(name) = name {
+                    record_output(history.sink(), &name, &done);
+                }
+                done
             })
         })
         .collect();

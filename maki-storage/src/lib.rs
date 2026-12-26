@@ -3,18 +3,24 @@
 //! `atomic_write_permissions` sets file mode before persist (for auth keys at 0600).
 
 pub mod auth;
+pub mod catalog;
 pub mod frame;
+pub mod history_store;
 pub mod id;
 pub mod input_history;
 pub mod intern;
+pub mod journal;
 pub mod lock;
 pub mod log;
 pub mod model;
+pub mod pack;
 pub mod paths;
 pub mod plans;
+pub mod search;
 pub mod sessions;
 pub mod stdin;
 pub mod theme;
+pub mod tree_index;
 pub mod trusted_folders;
 pub mod usage;
 pub mod version;

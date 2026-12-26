@@ -53,7 +53,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 
-const BUILTIN_COMMANDS: &[&str] = &["/sessions", "/rename", "/tasks"];
+const BUILTIN_COMMANDS: &[&str] = &["/rename", "/tasks"];
 const SNAPSHOT_ENVIRONMENT: &str =
     "Environment:\n- Working directory: /example\n- Platform: example\n- Date: 2000-01-01";
 const SNAPSHOT_INSTRUCTIONS: &str = "\n\nEXAMPLE_INSTRUCTIONS";

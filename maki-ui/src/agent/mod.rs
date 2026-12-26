@@ -12,12 +12,14 @@ use arc_swap::ArcSwap;
 use maki_agent::mcp::McpSession;
 use maki_agent::session::Resumed;
 use maki_agent::{
-    AgentConfig, AgentSeed, CancelMap, Envelope, HistorySnapshot, HostPrompt, McpCommand,
-    McpConfigErrors, McpHandle, McpSnapshotReader, SessionMailbox, SharedMessages, ToolOutputLines,
+    AgentConfig, AgentSeed, CancelMap, Envelope, HistorySink, HistorySnapshot, HostPrompt,
+    McpCommand, McpConfigErrors, McpHandle, McpSnapshotReader, SessionMailbox, SharedMessages,
+    ToolOutputLines,
 };
 use maki_config::ModelPolicy;
 use maki_lua::EventHandle;
 use maki_storage::id::SessionRef;
+use maki_storage::journal::BranchId;
 use maki_storage::usage::UsageLog;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
@@ -114,6 +116,7 @@ pub(crate) struct AgentHandles {
 
 impl AgentHandles {
     /// Only the agent loop task lives here, see [`AgentDeps`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(
         model_slot: &Arc<ArcSwap<ModelSlot>>,
         resumed: Resumed,
@@ -121,9 +124,20 @@ impl AgentHandles {
         tool_output_lines: ToolOutputLines,
         lua_handle: EventHandle,
         deps: AgentDeps,
+        history_sink: Option<HistorySink>,
+        initial_branch: Option<BranchId>,
     ) -> Self {
         let seed = deps.seed(&resumed, model_slot, config, tool_output_lines);
-        spawn_agent_internal(unbounded_channel(), seed, resumed, lua_handle, deps, false)
+        spawn_agent_internal(
+            unbounded_channel(),
+            seed,
+            resumed,
+            lua_handle,
+            deps,
+            false,
+            history_sink,
+            initial_branch,
+        )
     }
 
     pub(crate) fn mcp_reader(&self) -> McpSnapshotReader {
@@ -213,6 +227,8 @@ impl AgentHandles {
             session: None,
         };
         let seed = self.deps.seed(&resumed, model_slot, config, tool_output_lines);
+        let history_sink = app.history_sink();
+        let active_branch = Some(app.state.active_branch);
         let new = spawn_agent_internal(
             (
                 self.agent_tx.clone(),
@@ -223,6 +239,8 @@ impl AgentHandles {
             app.lua_event_handle.clone(),
             self.deps.clone(),
             true,
+            history_sink,
+            active_branch,
         );
         let old = mem::replace(self, new);
         // Repoint the app at the new queue before dropping `old`, otherwise the app keeps
@@ -271,6 +289,7 @@ pub(crate) async fn join_all(tasks: Vec<AbortOnDropHandle<()>>, timeout: Duratio
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_agent_internal(
     (agent_tx, agent_rx): (UnboundedSender<Envelope>, UnboundedReceiver<Envelope>),
     seed: AgentSeed,
@@ -278,6 +297,8 @@ fn spawn_agent_internal(
     lua_handle: EventHandle,
     deps: AgentDeps,
     reload_auth: bool,
+    history_sink: Option<HistorySink>,
+    initial_branch: Option<BranchId>,
 ) -> AgentHandles {
     let (answer_tx, answer_rx) = unbounded_channel::<String>();
     let (queue_tx, queue_rx, notify_rx) = shared_queue::queue();
@@ -289,6 +310,11 @@ fn spawn_agent_internal(
     let cancels = RunCancels::new();
     let subagent_cancels: Arc<CancelMap<String>> = Arc::new(CancelMap::new());
     let mailbox = SessionMailbox::register(resumed.id.id());
+    if let Some(branch) = initial_branch
+        && branch != mailbox.active_branch()
+    {
+        mailbox.switch_branch(branch);
+    }
 
     // Built per spawn rather than held on the deps, because a respawn clones
     // the deps and would otherwise keep appending to the session it replaced.
@@ -314,6 +340,7 @@ fn spawn_agent_internal(
             cancels: Arc::clone(&cancels),
             mailbox: mailbox.clone(),
             subagent_cancels: Arc::clone(&subagent_cancels),
+            history_sink,
         },
         lua_handle,
         Arc::clone(&deps.host_prompt),
@@ -475,6 +502,8 @@ mod tests {
             ToolOutputLines::default(),
             EventHandle::disconnected_for_test(),
             deps,
+            None,
+            None,
         )
     }
 

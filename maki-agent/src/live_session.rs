@@ -5,6 +5,7 @@ use arc_swap::ArcSwap;
 use maki_config::ModelPolicy;
 use maki_providers::{Message, RequestOptions, TaskAnswer, TaskEnd, TaskSettled, Timeouts};
 use maki_storage::id::{MakiId, SessionRef};
+use maki_storage::journal::{BranchId, MAIN_BRANCH_ID};
 use thiserror::Error;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::unbounded_channel;
@@ -35,8 +36,11 @@ static LIVE_SESSIONS: LazyLock<Mutex<HashMap<MakiId, Weak<LiveSession>>>> =
 static LIVE_TASKS: LazyLock<Mutex<HashMap<String, TaskEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+type Origin = (BranchId, u64);
+
 struct TaskEntry {
     parent: MakiId,
+    origin: Origin,
     mailbox: SessionMailbox,
 }
 
@@ -58,13 +62,15 @@ struct LiveSession {
 /// answer is not read yet, so it still counts. Whatever is unsettled when the
 /// process ends is what the session meta keeps, so a resumed model learns the
 /// result is lost instead of waiting for it.
-#[derive(Default)]
 struct Mailbox {
+    active_branch: BranchId,
+    execution_generation: u64,
+    branch_notices: HashMap<BranchId, Vec<Message>>,
     pending: VecDeque<Message>,
     wake: bool,
     /// Compaction a plugin queued. Notice drains leave it alone.
     compact: Option<CompactRequest>,
-    outstanding: Vec<String>,
+    outstanding: Vec<(String, Origin)>,
     /// No run reads it again, so it takes no new receipts.
     closed: bool,
 }
@@ -138,7 +144,45 @@ pub struct BackgroundNotice<'a> {
     pub markdown: bool,
 }
 
+impl Default for Mailbox {
+    fn default() -> Self {
+        Self {
+            active_branch: MAIN_BRANCH_ID,
+            execution_generation: 0,
+            branch_notices: HashMap::new(),
+            pending: VecDeque::new(),
+            wake: false,
+            compact: None,
+            outstanding: Vec::new(),
+            closed: false,
+        }
+    }
+}
+
 impl Mailbox {
+    fn origin(&self) -> Origin {
+        (self.active_branch, self.execution_generation)
+    }
+
+    fn push_from(&mut self, origin: Origin, notice: Message, wake: bool) -> bool {
+        if origin == self.origin() {
+            self.push(notice, wake);
+            true
+        } else {
+            self.branch_notices
+                .entry(origin.0)
+                .or_default()
+                .push(notice);
+            false
+        }
+    }
+
+    fn active_tasks(&self) -> impl Iterator<Item = &String> {
+        self.outstanding
+            .iter()
+            .filter_map(|(id, origin)| (*origin == self.origin()).then_some(id))
+    }
+
     /// A full mailbox drops its oldest notice that answers no receipt. One
     /// that answers a receipt, even in part, is never dropped: the model waits
     /// for it, and nothing would tell it the result was lost. Each one comes
@@ -163,8 +207,7 @@ impl Mailbox {
 
     fn unsettled(&self) -> impl Iterator<Item = &String> {
         let queued = self.pending.iter().filter_map(Message::settles);
-        self.outstanding
-            .iter()
+        self.active_tasks()
             .chain(queued.map(|settled| &settled.task))
     }
 
@@ -186,17 +229,18 @@ impl Mailbox {
         }
     }
 
-    fn tracks(&self, id: &str) -> bool {
-        self.outstanding.iter().any(|tracked| tracked == id)
+    fn tracked_origin(&self, id: &str) -> Option<Origin> {
+        self.outstanding
+            .iter()
+            .find_map(|(tracked, origin)| (tracked == id).then_some(*origin))
     }
 
-    /// Stops tracking `id` as running work. False when nothing tracked it.
-    fn untrack(&mut self, id: &str) -> bool {
-        let Some(index) = self.outstanding.iter().position(|tracked| tracked == id) else {
-            return false;
-        };
-        self.outstanding.swap_remove(index);
-        true
+    fn untrack(&mut self, id: &str) -> Option<Origin> {
+        let index = self
+            .outstanding
+            .iter()
+            .position(|(tracked, _)| tracked == id)?;
+        Some(self.outstanding.swap_remove(index).1)
     }
 }
 
@@ -388,9 +432,9 @@ impl SessionMailbox {
             .get(task_id)
             .filter(|entry| entry.parent == session_id)
             .ok_or_else(|| MailboxError::Task(task_id.to_owned()))?;
-        entry
-            .mailbox
-            .change(|state| state.push(observation(text, display), wake));
+        entry.mailbox.change(|state| {
+            state.push_from(entry.origin, observation(text, display), wake);
+        });
         Ok(())
     }
 
@@ -400,6 +444,7 @@ impl SessionMailbox {
             task_id.to_owned(),
             TaskEntry {
                 parent,
+                origin: lock(&self.live.mailbox).origin(),
                 mailbox: self.clone(),
             },
         );
@@ -423,10 +468,7 @@ impl SessionMailbox {
         session_id: MakiId,
         instructions: Option<String>,
     ) -> Result<(), MailboxError> {
-        Self::open(session_id)?.queue_compact(CompactRequest {
-            instructions,
-            deferred: false,
-        })
+        Self::open(session_id)?.queue_compact(instructions, None)
     }
 
     /// [`Self::request_compact`] for a live subagent of `session_id`, whose
@@ -441,21 +483,27 @@ impl SessionMailbox {
             .get(task_id)
             .filter(|entry| entry.parent == session_id)
             .ok_or_else(|| MailboxError::Task(task_id.to_owned()))?;
-        entry.mailbox.queue_compact(CompactRequest {
-            instructions,
-            deferred: false,
-        })
+        entry
+            .mailbox
+            .queue_compact(instructions, Some(entry.origin))
     }
 
-    fn queue_compact(&self, request: CompactRequest) -> Result<(), MailboxError> {
+    fn queue_compact(
+        &self,
+        instructions: Option<String>,
+        origin: Option<Origin>,
+    ) -> Result<(), MailboxError> {
         self.change(|mailbox| {
-            if mailbox.closed {
+            if mailbox.closed || origin.is_some_and(|origin| origin != mailbox.origin()) {
                 return Err(MailboxError::Session(self.session_id));
             }
             if mailbox.compact.is_some() {
                 return Err(MailboxError::AlreadyPending);
             }
-            mailbox.compact = Some(request);
+            mailbox.compact = Some(CompactRequest {
+                instructions,
+                deferred: false,
+            });
             Ok(())
         })
     }
@@ -515,6 +563,75 @@ impl SessionMailbox {
         self.session_id
     }
 
+    pub fn active_branch(&self) -> BranchId {
+        lock(&self.live.mailbox).active_branch
+    }
+
+    pub fn execution_generation(&self) -> u64 {
+        lock(&self.live.mailbox).execution_generation
+    }
+
+    pub fn incompatible_tasks_for_branch(
+        &self,
+        target_branch: BranchId,
+    ) -> Vec<(Arc<str>, String)> {
+        self.incompatible_tasks_for_checkout(target_branch, false)
+    }
+
+    pub fn incompatible_tasks_for_checkout(
+        &self,
+        target_branch: BranchId,
+        diverged: bool,
+    ) -> Vec<(Arc<str>, String)> {
+        let state = lock(&self.live.mailbox);
+        state
+            .outstanding
+            .iter()
+            .filter(|(_, origin)| diverged || *origin != (target_branch, state.execution_generation))
+            .map(|(id, (branch, generation))| {
+                (
+                    Arc::from(id.as_str()),
+                    format!("branch {branch}, generation {generation}"),
+                )
+            })
+            .collect()
+    }
+
+    pub fn switch_branch(&self, target_branch: BranchId) -> u64 {
+        self.switch_branch_checked(target_branch, true)
+    }
+
+    /// Switch the active branch; only bumps `execution_generation` (and stashes
+    /// current branch notices) when `target_branch != active_branch` or `diverged`
+    /// is true. Non-divergent same-branch operations preserve compatible tasks.
+    pub fn switch_branch_checked(&self, target_branch: BranchId, diverged: bool) -> u64 {
+        self.change(|state| {
+            if state.active_branch == target_branch && !diverged {
+                return state.execution_generation;
+            }
+            let notices = state.take();
+            if !notices.is_empty() {
+                state
+                    .branch_notices
+                    .entry(state.active_branch)
+                    .or_default()
+                    .extend(notices);
+            }
+            state.compact = None;
+            state.active_branch = target_branch;
+            state.execution_generation += 1;
+            state.execution_generation
+        })
+    }
+
+    /// Inspection only: even a return to the same branch starts a new generation.
+    pub fn take_branch_notices(&self, branch: BranchId) -> Vec<Message> {
+        lock(&self.live.mailbox)
+            .branch_notices
+            .remove(&branch)
+            .unwrap_or_default()
+    }
+
     pub fn drain(&self) -> Vec<Message> {
         lock(&self.live.mailbox).take()
     }
@@ -531,10 +648,14 @@ impl SessionMailbox {
     /// once [`Self::close`]d: nobody would read the result.
     pub fn track(&self, id: &str) -> bool {
         self.change(|state| {
-            if !state.closed && !state.tracks(id) {
-                state.outstanding.push(id.to_owned());
+            if state.closed {
+                return false;
             }
-            !state.closed
+            if let Some(origin) = state.tracked_origin(id) {
+                return origin == state.origin();
+            }
+            state.outstanding.push((id.to_owned(), state.origin()));
+            true
         })
     }
 
@@ -548,13 +669,14 @@ impl SessionMailbox {
     /// longer made.
     pub fn settle(&self, id: &str, notice: Option<BackgroundNotice<'_>>) {
         self.change(|state| {
-            if !state.untrack(id) {
+            let Some(origin) = state.untrack(id) else {
                 tracing::debug!(id, "result of a background task nobody waits for");
                 return;
-            }
+            };
             if let Some(notice) = notice {
                 let answer = TaskAnswer::Settles(settled(id, notice.end));
-                state.push(
+                state.push_from(
+                    origin,
                     answering(answer, notice.text, notice.display, notice.markdown),
                     notice.wake,
                 );
@@ -567,16 +689,16 @@ impl SessionMailbox {
     /// says `false`.
     pub fn report_part(&self, id: &str, notice: BackgroundNotice<'_>) -> bool {
         self.change(|state| {
-            if !state.tracks(id) {
+            let Some(origin) = state.tracked_origin(id) else {
                 tracing::debug!(id, "part of a background task nobody waits for");
                 return false;
-            }
+            };
             let answer = TaskAnswer::Part(settled(id, notice.end));
-            state.push(
+            state.push_from(
+                origin,
                 answering(answer, notice.text, notice.display, notice.markdown),
                 notice.wake,
-            );
-            true
+            )
         })
     }
 
@@ -609,18 +731,18 @@ impl SessionMailbox {
 
     /// Background work still running for this mailbox's receipts.
     pub fn outstanding(&self) -> usize {
-        lock(&self.live.mailbox).outstanding.len()
+        lock(&self.live.mailbox).active_tasks().count()
     }
 
     /// A copy, so nobody calls back into the mailbox while it is locked.
     pub fn outstanding_receipts(&self) -> Vec<String> {
-        lock(&self.live.mailbox).outstanding.clone()
+        lock(&self.live.mailbox).active_tasks().cloned().collect()
     }
 
     pub fn backlog(&self) -> Backlog {
         let mailbox = lock(&self.live.mailbox);
         Backlog {
-            running: !mailbox.outstanding.is_empty(),
+            running: mailbox.active_tasks().next().is_some(),
             wake: mailbox.wake,
         }
     }
@@ -644,16 +766,20 @@ impl SessionMailbox {
                 let (label, header) = TaskLabel::of_receipt(history, id);
                 state.push_lost(id, &label);
                 if let Some(header) = header {
-                    late.push((id.clone(), label.tool, header));
+                    late.push((state.origin(), id.clone(), label.tool, header));
                 }
             }
             late
         });
-        for (id, tool, header) in late {
+        for (origin, id, tool, header) in late {
             let mailbox = self.clone();
             tokio::spawn(async move {
                 let label = TaskLabel::new(&tool, Some(&header.await.text()));
-                mailbox.change(|state| state.relabel_lost(&id, &label));
+                mailbox.change(|state| {
+                    if state.origin() == origin {
+                        state.relabel_lost(&id, &label);
+                    }
+                });
             });
         }
     }
@@ -662,8 +788,8 @@ impl SessionMailbox {
     /// ran it (`/reload`, exit). Nothing else would ever settle it.
     pub fn lose(&self, id: &str, label: &TaskLabel) {
         self.change(|state| {
-            if state.untrack(id) {
-                state.push_lost(id, label);
+            if let Some(origin) = state.untrack(id) {
+                state.push_from(origin, lost_notice(id, label), false);
             }
         });
     }
@@ -691,7 +817,7 @@ impl SessionMailbox {
                 if mailbox.wake {
                     return Some(mailbox.take());
                 }
-                if mailbox.outstanding.is_empty() {
+                if mailbox.active_tasks().next().is_none() {
                     return (take_quiet && !mailbox.pending.is_empty()).then(|| mailbox.take());
                 }
             }
@@ -1001,6 +1127,67 @@ mod tests {
             wake,
             end: TaskEnd::Finished,
         })
+    }
+
+    #[test_case(false ; "different_branch")]
+    #[test_case(true ; "same_branch_new_generation")]
+    fn stale_tasks_cannot_wake_or_feed_another_execution(return_to_origin: bool) {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        let target = MAIN_BRANCH_ID + 1;
+        assert_eq!(mailbox.active_branch(), MAIN_BRANCH_ID);
+        assert_eq!(mailbox.execution_generation(), 0);
+        assert!(mailbox.track(TASK_ID));
+        assert_eq!(
+            mailbox.incompatible_tasks_for_branch(target)[0].0.as_ref(),
+            TASK_ID
+        );
+        SessionMailbox::request_compact(id, None).unwrap();
+        SessionMailbox::notify(id, NOTICE_BODY.into(), None, true).unwrap();
+        assert_eq!(mailbox.switch_branch(target), 1);
+        if return_to_origin {
+            assert_eq!(mailbox.switch_branch(MAIN_BRANCH_ID), 2);
+        }
+        assert!(mailbox.take_compact().is_none());
+        assert!(mailbox.unsettled().is_empty());
+        assert!(!mailbox.backlog().running);
+        assert!(!mailbox.report_part(TASK_ID, result(true).unwrap()));
+        assert!(mailbox.track(OTHER_TASK_ID));
+        mailbox.settle(TASK_ID, result(true));
+        assert_eq!(mailbox.outstanding_receipts(), [OTHER_TASK_ID]);
+        assert!(mailbox.claim_wake().is_empty());
+        assert!(mailbox.drain().is_empty());
+        let notices = mailbox.take_branch_notices(MAIN_BRANCH_ID);
+        assert_eq!(notices.len(), 3);
+        assert_eq!(notices[2].settles().unwrap().task, TASK_ID);
+        mailbox.settle(OTHER_TASK_ID, result(true));
+        assert_eq!(
+            mailbox.claim_wake()[0].settles().unwrap().task,
+            OTHER_TASK_ID
+        );
+    }
+
+    #[test_case(true ; "after_switch")]
+    #[test_case(false ; "before_switch")]
+    fn task_notifications_stay_in_the_registered_execution(late: bool) {
+        let parent = MakiId::generate();
+        let task = parent.to_string();
+        let mailbox = SessionMailbox::register(MakiId::generate());
+        mailbox.track_task(&task, parent);
+        if late {
+            mailbox.switch_branch(MAIN_BRANCH_ID + 1);
+        }
+        SessionMailbox::notify_task(parent, &task, NOTICE_BODY.into(), None, true).unwrap();
+        if !late {
+            mailbox.switch_branch(MAIN_BRANCH_ID + 1);
+        }
+        assert!(SessionMailbox::request_compact_task(parent, &task, None).is_err());
+        mailbox.untrack_task(&task);
+        assert!(mailbox.drain().is_empty());
+        assert_eq!(
+            text(&mailbox.take_branch_notices(MAIN_BRANCH_ID)[0]),
+            NOTICE_BODY
+        );
     }
 
     #[test]
@@ -1602,5 +1789,41 @@ mod tests {
             deferred: false,
         });
         assert!(mailbox.take_compact().unwrap().instructions.is_none());
+    }
+
+    #[test]
+    fn p1_2_same_branch_non_divergent_switch_preserves_tasks_and_generation() {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        assert!(mailbox.track("task-1"));
+        let gen_before = mailbox.execution_generation();
+
+        // Same branch, non-divergent: preserves tasks & generation.
+        assert!(
+            mailbox
+                .incompatible_tasks_for_checkout(MAIN_BRANCH_ID, false)
+                .is_empty()
+        );
+        assert_eq!(
+            mailbox.switch_branch_checked(MAIN_BRANCH_ID, false),
+            gen_before
+        );
+        assert!(
+            mailbox
+                .incompatible_tasks_for_checkout(MAIN_BRANCH_ID, false)
+                .is_empty()
+        );
+
+        // Divergent checkout on same branch: reports task incompatible and bumps generation.
+        assert_eq!(
+            mailbox
+                .incompatible_tasks_for_checkout(MAIN_BRANCH_ID, true)
+                .len(),
+            1
+        );
+        assert_eq!(
+            mailbox.switch_branch_checked(MAIN_BRANCH_ID, true),
+            gen_before + 1
+        );
     }
 }
