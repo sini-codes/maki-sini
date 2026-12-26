@@ -206,7 +206,7 @@ fn lines(_lua: &Lua, this: &BufHandle, lines: Table) -> LuaResult<()> {
 /// streams in the task's tab. Without a head the row keeps just its title.
 ///
 /// @param lines table Sequence of line values, each the same format accepted by `buf:line`.
-/// @param opts table|nil Options: `head` = number of leading lines (default 0).
+/// @param opts table|nil Options: `head` = number of leading lines (default 0), `expanded` = show all wrapped shell output rows (default false).
 /// @return
 /// @example
 /// buf:set_lines({ "new content", "replaces everything" })
@@ -218,11 +218,14 @@ fn set_lines(_lua: &Lua, this: &BufHandle, lines: Table, opts: Option<Table>) ->
         let val: LuaValue = lines.raw_get(i)?;
         parsed.push(parse_line(&val)?);
     }
-    let head = match opts {
-        Some(opts) => opts.opt::<usize>("head")?.unwrap_or(0),
-        None => 0,
+    let (head, expanded) = match opts {
+        Some(opts) => (
+            opts.opt::<usize>("head")?.unwrap_or(0),
+            opts.opt_bool("expanded").unwrap_or(false),
+        ),
+        None => (0, false),
     };
-    this.buf.set_lines_with_head(parsed, head);
+    this.buf.set_lines_with_opts(parsed, head, expanded);
     Ok(())
 }
 
@@ -836,9 +839,10 @@ mod tests {
         assert_eq!(store.live_buf().unwrap().len(), 1);
     }
 
-    #[test_case(r#"buf:set_lines({ "cmd", "--", "out" }, { head = 2 })"#, 2 ; "kept")]
-    #[test_case(r#"buf:set_lines({ "cmd" }, { head = 1 }) buf:set_lines({ "out" })"#, 0 ; "cleared_by_a_redraw_without_it")]
-    fn set_lines_head_names_the_leading_lines(script: &str, head: usize) {
+    #[test_case(r#"buf:set_lines({ "cmd", "--", "out" }, { head = 2 })"#, 2, false ; "collapsed")]
+    #[test_case(r#"buf:set_lines({ "cmd", "out" }, { head = 1, expanded = true })"#, 1, true ; "expanded")]
+    #[test_case(r#"buf:set_lines({ "cmd" }, { head = 1, expanded = true }) buf:set_lines({ "out" })"#, 0, false ; "cleared_on_redraw")]
+    fn set_lines_commits_view_options(script: &str, head: usize, expanded: bool) {
         let lua = test_lua();
         let handle = lua.app_data_mut::<BufferStore>().unwrap().create();
         let buf = Arc::clone(&handle.buf);
@@ -848,7 +852,8 @@ mod tests {
 
         lua.load(script).exec().unwrap();
 
-        assert_eq!(buf.take().head, head);
+        let snapshot = buf.take();
+        assert_eq!((snapshot.head, snapshot.expanded), (head, expanded));
     }
 
     #[test]

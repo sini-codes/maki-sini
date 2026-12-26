@@ -37,11 +37,13 @@ mod windows {
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::Mutex;
 
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use maki_config::ShellPreference;
 
+    static CACHED_AUTO_PWSH: Mutex<Option<PathBuf>> = Mutex::new(None);
     const PWSH_EXE: &str = "pwsh.exe";
     const LOCAL_PWSH_DIR: &str = "maki-sini";
     const PWSH_SUBDIR: &str = "pwsh";
@@ -76,7 +78,7 @@ exit 0";
                     Err(format!("configured shell not found: {}", program.display()))
                 }
             }
-            ShellPreference::Auto => {
+            ShellPreference::Auto => cached_pwsh(&CACHED_AUTO_PWSH, || {
                 let exe_dir = env::current_exe()
                     .ok()
                     .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -87,9 +89,20 @@ exit 0";
                     env::var_os("ProgramFiles").as_deref(),
                     env::var_os("ProgramW6432").as_deref(),
                 )
-                .ok_or_else(|| MISSING_PWSH_ERR.to_owned())
-            }
+            })
+            .ok_or_else(|| MISSING_PWSH_ERR.to_owned()),
         }
+    }
+
+    fn cached_pwsh(
+        cache: &Mutex<Option<PathBuf>>,
+        search: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !cached.as_ref().is_some_and(|path| path.is_file()) {
+            *cached = search();
+        }
+        cached.clone()
     }
 
     fn find_pwsh(
@@ -183,6 +196,27 @@ exit 0";
         fn touch(path: &Path) {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, []).unwrap();
+        }
+
+        #[test]
+        fn auto_pwsh_reuses_existing_path_and_retries_after_removal_or_miss() {
+            let dir = tempfile::tempdir().unwrap();
+            let first = dir.path().join(PWSH_EXE);
+            let second = dir.path().join(PWSH_SUBDIR).join(PWSH_EXE);
+            let cache = Mutex::new(None);
+            touch(&first);
+            assert_eq!(
+                cached_pwsh(&cache, || Some(first.clone())),
+                Some(first.clone())
+            );
+            assert_eq!(
+                cached_pwsh(&cache, || panic!("rescanned PATH")),
+                Some(first.clone())
+            );
+            fs::remove_file(first).unwrap();
+            assert_eq!(cached_pwsh(&cache, || None), None);
+            touch(&second);
+            assert_eq!(cached_pwsh(&cache, || Some(second.clone())), Some(second));
         }
 
         #[test]

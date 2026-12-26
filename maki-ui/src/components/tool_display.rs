@@ -2,7 +2,7 @@ use super::{BackgroundBadge, BackgroundOutcome, DisplayMessage, ToolStatus};
 
 use super::code_view;
 use crate::animation::spinner_str;
-use crate::theme;
+use crate::{theme, wrap};
 use code_view::RenderLimits;
 use code_view::SectionFlags;
 use maki_config::{ClockFormat, ToolOutputLines};
@@ -19,8 +19,11 @@ use unicode_width::UnicodeWidthStr;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
-use crate::markdown::{should_truncate, text_to_lines, truncate_output, truncation_notice};
-use maki_agent::tools::is_timeout_annotation;
+use crate::markdown::{
+    EXPAND_HINT, TRUNCATION_PREFIX, should_truncate, text_to_lines, truncate_lines,
+    truncation_notice,
+};
+use maki_agent::tools::{BASH_TOOL_NAME, PWSH_TOOL_NAME, is_timeout_annotation};
 use maki_agent::{
     BufferSnapshot, InstructionBlock, SnapshotSpan, SpanColor, SpanStyle, ToolInput, ToolOutput,
 };
@@ -52,6 +55,8 @@ pub(crate) const SPINNER_STYLE_NAME: &str = "spinner";
 pub(crate) const SPINNER_STYLE_PREFIX: &str = "spinner:";
 
 const CODE_OUTPUT_DIVIDER: &str = "────────────";
+const TOOL_VIEW_SEPARATOR: &str = "──────";
+const MAX_COLLAPSED_SHELL_OUTPUT_ROWS: u16 = 5;
 const ANNOTATION_SEP: &str = " · ";
 /// Instruction blocks have no tool of their own, so they render under this name.
 const INSTRUCTIONS_TOOL: &str = "load";
@@ -415,49 +420,27 @@ fn resolve_output<'a>(
     pre_truncated: usize,
     limits: RenderLimits,
 ) -> ResolvedOutput<'a> {
-    let full_text: Option<Cow<'a, str>> = output.and_then(plain_output_text).map(Cow::Borrowed);
-
-    let expanded = limits.is_output_expanded();
-    let (raw_text, already_truncated): (Option<Cow<'a, str>>, usize) = if expanded {
-        match &full_text {
-            Some(t) => (Some(t.clone()), 0),
-            None if output.is_some() => {
-                return ResolvedOutput {
-                    text: None,
-                    skipped: 0,
-                };
-            }
-            None => match live_output {
-                Some(live) => (Some(Cow::Borrowed(live)), 0),
-                None => match body {
-                    Some(b) => (Some(Cow::Borrowed(b)), pre_truncated),
-                    None => (None, 0),
-                },
-            },
-        }
+    let use_source = limits.is_output_expanded();
+    let (raw_text, already_truncated) = if !use_source && body.is_some() {
+        (body, pre_truncated)
+    } else if let Some(output) = output {
+        (plain_output_text(output), 0)
+    } else if use_source && live_output.is_some() {
+        (live_output, 0)
     } else {
-        match (body, &full_text) {
-            (Some(b), _) => (Some(Cow::Borrowed(b)), pre_truncated),
-            (None, Some(t)) => (Some(t.clone()), 0),
-            (None, None) if output.is_some() => {
-                return ResolvedOutput {
-                    text: None,
-                    skipped: 0,
-                };
-            }
-            (None, None) => (None, 0),
-        }
+        (body, pre_truncated)
     };
 
     let (text, skipped) = match raw_text {
         Some(t) if !t.is_empty() => {
-            let tr = truncate_output(&t, limits.output);
+            let tr = truncate_lines(t, limits.output);
+            let text = maki_markdown::render::truncate_long_lines(tr.kept);
             let s = if tr.skipped > 0 {
                 tr.skipped
             } else {
                 already_truncated
             };
-            (Some(Cow::Owned(tr.kept.into_owned())), s)
+            (Some(text), s)
         }
         _ => (None, already_truncated),
     };
@@ -572,10 +555,10 @@ impl ToolLineBuilder {
         self.content_range = (start, self.lines.len());
     }
 
-    fn push_resolved_output(&mut self, resolved: &ResolvedOutput<'_>) {
-        if resolved.text.is_none() {
-            return;
-        }
+    fn push_resolved_output(&mut self, resolved: &ResolvedOutput<'_>) -> usize {
+        let Some(text) = &resolved.text else {
+            return self.lines.len();
+        };
 
         if self.content_range.1 > self.content_range.0 {
             self.lines.push(Line::from(Span::styled(
@@ -584,14 +567,14 @@ impl ToolLineBuilder {
             )));
         }
 
-        if let Some(text) = &resolved.text {
-            if self.markdown {
-                self.push_markdown_body(text);
-            } else {
-                push_text_lines(&mut self.lines, text);
-            }
-            self.push_truncation_count(resolved.skipped);
+        let start = self.lines.len();
+        if self.markdown {
+            self.push_markdown_body(text);
+        } else {
+            push_text_lines(&mut self.lines, text);
         }
+        self.push_truncation_count(resolved.skipped);
+        start
     }
 
     fn push_markdown_body(&mut self, text: &str) {
@@ -614,6 +597,53 @@ impl ToolLineBuilder {
             self.lines
                 .push(Line::from(Span::styled(text, theme::current().tool_dim)));
         }
+    }
+
+    fn cap_shell_output(&mut self, start: usize) {
+        if self.limits.output == 0 {
+            self.truncation.output = self.lines.len() > start;
+            self.lines.truncate(start);
+            self.spinner_lines.retain(|&(line, _)| line < start);
+            return;
+        }
+        if wrap::total_rows(&self.lines[start..], self.width) <= MAX_COLLAPSED_SHELL_OUTPUT_ROWS {
+            return;
+        }
+
+        // Rust appends a physical-line notice; a tail-keeping ToolView prepends
+        // one. Neither should take up rows in the retained output.
+        if self.truncation.output {
+            self.lines.pop();
+        }
+        let leading_notice = self.lines.get(start).is_some_and(|line| {
+            matches!(line.spans.as_slice(), [span] if span.content.starts_with("... (")
+                && span.content.ends_with(" lines) (click to expand)"))
+        });
+        let mut tail = self.lines.split_off(start + usize::from(leading_notice));
+        let (removed, spans) =
+            wrap::retain_tail(&mut tail, self.width, MAX_COLLAPSED_SHELL_OUTPUT_ROWS - 1);
+        let first = self.lines.len() + removed;
+        self.spinner_lines.retain_mut(|(line, span)| {
+            if *line < start {
+                return true;
+            }
+            if (*line, *span) < (first, spans) {
+                return false;
+            }
+            if *line == first {
+                *span -= spans;
+            }
+            *line = start + 1 + (*line - first);
+            true
+        });
+        self.lines.truncate(start);
+        let notice = format!("{TRUNCATION_PREFIX} ({EXPAND_HINT})");
+        self.lines.push(Line::from(Span::styled(
+            wrap::first_row_prefix(&notice, self.width).to_owned(),
+            theme::current().tool_dim,
+        )));
+        self.lines.extend(tail);
+        self.truncation.output = true;
     }
 
     fn push_snapshot(&mut self, snapshot: &BufferSnapshot, started_at: Instant) {
@@ -789,7 +819,7 @@ pub fn build_tool_lines(
     msg: &DisplayMessage,
     status: ToolStatus,
     rctx: &RenderCtx,
-    expanded: SectionFlags,
+    mut expanded: SectionFlags,
 ) -> ToolLines {
     let tool_name = msg.role.tool_name().unwrap_or(UNNAMED_TOOL);
     let (header, body) = match msg.text.split_once('\n') {
@@ -797,6 +827,10 @@ pub fn build_tool_lines(
         None => (msg.text.as_str(), None),
     };
 
+    let shell = matches!(tool_name, BASH_TOOL_NAME | PWSH_TOOL_NAME);
+    if shell && let Some(snapshot) = &msg.render_snapshot {
+        expanded.output = snapshot.expanded;
+    }
     let mut b = ToolLineBuilder::new(
         rctx.width,
         expanded,
@@ -837,15 +871,22 @@ pub fn build_tool_lines(
             msg.tool_output.as_deref()
         },
     );
+    let mut output_start = b.lines.len();
     let show_output = if let Some(ref snapshot) = msg.render_snapshot {
         b.push_snapshot(snapshot, rctx.started_at);
+        output_start += snapshot.head.min(snapshot.lines.len());
+        if snapshot.head > 0 && b.lines.get(output_start).is_some_and(|line| {
+            matches!(line.spans.as_slice(), [span] if span.content == TOOL_VIEW_SEPARATOR)
+        }) {
+            output_start += 1;
+        }
         // A denial can land while the snapshot still shows only the
         // pre-permission script preview, so the error goes below it.
         // But a collapsed snapshot keeps just a window of the output,
         // so checking the full text would duplicate long outputs. The
         // last line is a reliable probe: a tail-keep view always shows
         // it, a bare script preview never does.
-        matches!(status, ToolStatus::Error) && {
+        matches!(status, ToolStatus::Error) && !snapshot.expanded && {
             let err_text = msg.tool_output.as_deref().map(|o| o.as_text());
             let tail = err_text
                 .as_deref()
@@ -867,7 +908,13 @@ pub fn build_tool_lines(
             msg.truncated_lines,
             b.limits,
         );
-        b.push_resolved_output(&resolved);
+        let start = b.push_resolved_output(&resolved);
+        if !has_snapshot {
+            output_start = start;
+        }
+    }
+    if shell && !expanded.output {
+        b.cap_shell_output(output_start);
     }
     b.finish(
         rctx.started_at,
@@ -1042,9 +1089,9 @@ mod tests {
 
     const TOL: ToolOutputLines = ToolOutputLines::DEFAULT;
     use crate::components::{DisplayRole, ToolRole};
-    use crate::markdown::TRUNCATION_PREFIX;
+    use crate::markdown::truncate_output;
     use crate::theme::Theme;
-    use maki_agent::tools::{BASH_TOOL_NAME, READ_TOOL_NAME, TASK_TOOL_NAME};
+    use maki_agent::tools::{READ_TOOL_NAME, TASK_TOOL_NAME};
     use maki_agent::types::{DefaultColor, InlineStyle};
     use maki_agent::{SnapshotLine, SnapshotSpan, TextOutput, ToolInput, ToolOutput};
     use std::time::Duration;
@@ -1266,6 +1313,7 @@ mod tests {
                 SnapshotLine::plain(MOVED_OUTPUT.into()),
             ]),
             head,
+            expanded: false,
         });
 
         let tl = build_tool_lines(
@@ -1808,6 +1856,125 @@ mod tests {
             detail_expanded: false,
             task_end: None,
         }
+    }
+
+    #[test_case(BASH_TOOL_NAME, true ; "bash_snapshot")]
+    #[test_case(PWSH_TOOL_NAME, true ; "pwsh_snapshot")]
+    #[test_case(BASH_TOOL_NAME, false ; "bash_plain")]
+    #[test_case(PWSH_TOOL_NAME, false ; "pwsh_plain")]
+    fn shell_output_reserves_one_notice_row(name: &str, snapshot: bool) {
+        let command = "echo command";
+        let mut msg = bash_msg(command, ToolStatus::Success, None, None);
+        let DisplayRole::Tool(role) = &mut msg.role else {
+            unreachable!()
+        };
+        role.name = name.into();
+        for text in [
+            "one\ntwo\nthree".to_owned(),
+            "x".repeat(500),
+            "y".repeat(2_000),
+            format!("{}\n{}\nEND", "你好🎉".repeat(60), "more ".repeat(60)),
+        ] {
+            let start = if snapshot {
+                let mut lines = vec![
+                    SnapshotLine::plain(command.into()),
+                    SnapshotLine::plain(TOOL_VIEW_SEPARATOR.into()),
+                ];
+                lines.extend(text.lines().map(|s| SnapshotLine::plain(s.into())));
+                msg.render_snapshot = Some(BufferSnapshot {
+                    lines: Arc::new(lines),
+                    head: 1,
+                    expanded: false,
+                });
+                3
+            } else {
+                msg.text = format!("{command}\n{text}");
+                1
+            };
+            let expected_expanded = if snapshot {
+                text.clone()
+            } else {
+                maki_markdown::render::truncate_long_lines(&text).into_owned()
+            };
+            for width in [1, 2, 3, 7, 20, 80] {
+                let ctx = test_rctx(width);
+                let tl = build_tool_lines(&msg, ToolStatus::Success, &ctx, exp(false));
+                let output = &tl.lines[start..];
+                assert!(wrap::total_rows(output, width) <= MAX_COLLAPSED_SHELL_OUTPUT_ROWS);
+                if let Some(view) = &mut msg.render_snapshot {
+                    view.expanded = true;
+                }
+                let full = build_tool_lines(&msg, ToolStatus::Success, &ctx, exp(!snapshot));
+                let all = &full.lines[start..];
+                assert_eq!(
+                    all.iter()
+                        .map(Line::to_string)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    expected_expanded
+                );
+                assert_eq!(tl.lines[..start], full.lines[..start]);
+                if wrap::total_rows(all, width) > MAX_COLLAPSED_SHELL_OUTPUT_ROWS {
+                    assert!(tl.truncation.output);
+                    assert!(output[0].to_string().starts_with('.'));
+                    assert!(expected_expanded.ends_with(&output.last().unwrap().to_string()));
+                } else {
+                    assert_eq!(output, all);
+                }
+                if let Some(view) = &mut msg.render_snapshot {
+                    view.expanded = false;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_shell_replaces_notices_and_includes_error_but_batch_does_not_collapse() {
+        let mut msg = bash_msg(
+            "cmd",
+            ToolStatus::Error,
+            None,
+            Some(ToolOutput::Plain("failure".into())),
+        );
+        msg.render_snapshot = Some(BufferSnapshot::from_arc(Arc::new(vec![
+            SnapshotLine::plain("... (12 lines) (click to expand)".into()),
+            SnapshotLine::plain("one".into()),
+            SnapshotLine::plain("two".into()),
+            SnapshotLine::plain("three".into()),
+        ])));
+        let ctx = test_rctx(20);
+        let tl = build_tool_lines(&msg, ToolStatus::Error, &ctx, exp(false));
+        assert_eq!(wrap::total_rows(&tl.lines[1..], ctx.width), 5);
+        assert_eq!(lines_text(&tl).matches(EXPAND_HINT).count(), 1);
+        assert!(lines_text(&tl).ends_with("onetwothreefailure"));
+        let DisplayRole::Tool(role) = &mut msg.role else {
+            unreachable!()
+        };
+        role.name = "batch".into();
+        let batch = build_tool_lines(&msg, ToolStatus::Error, &ctx, exp(false));
+        assert!(wrap::total_rows(&batch.lines[1..], ctx.width) > 5);
+        assert!(lines_text(&batch).contains("12 lines"));
+    }
+
+    #[test_case(0, 0 ; "hidden")]
+    #[test_case(10, 5 ; "large_physical_limit")]
+    #[test_case(3, 4 ; "notice_would_wrap")]
+    fn shell_visual_limit_includes_physical_notice(bash: usize, expected: u16) {
+        let limits = ToolOutputLines { bash, ..TOL };
+        let ctx = RenderCtx {
+            tool_output_lines: &limits,
+            ..test_rctx(10)
+        };
+        let msg = bash_msg(
+            "cmd",
+            ToolStatus::Success,
+            None,
+            Some(ToolOutput::Plain(n_lines(20).into())),
+        );
+        let tl = build_tool_lines(&msg, ToolStatus::Success, &ctx, exp(false));
+        assert!(tl.truncation.output);
+        assert_eq!(wrap::total_rows(&tl.lines[1..], ctx.width), expected);
+        assert!(!lines_text(&tl).contains("lines)"));
     }
 
     #[test]

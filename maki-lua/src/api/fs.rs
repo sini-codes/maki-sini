@@ -884,18 +884,28 @@ async fn write(_lua: Lua, path: String, content: Value) -> LuaResult<Pair<bool>>
 async fn append(_lua: Lua, path: String, content: Value) -> LuaResult<Pair<bool>> {
     let content = bytes_arg(&content, "fs.append")?;
     let abs = try_pair!(make_absolute(&path));
-    let appended = abs.clone();
-    let result = spawn_blocking(move || {
+    let result = spawn_blocking(move || -> IoResult<bool> {
         use std::io::Write;
+        let existed = abs.exists();
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&abs)
-            .and_then(|mut f| f.write_all(&content))
+            .open(&abs)?
+            .write_all(&content)?;
+        // The picker indexes paths, not bytes added to an existing log, except
+        // ignore files whose contents alter which sibling paths are indexed.
+        let is_ignore_file = abs
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| matches!(n, ".gitignore" | ".ignore"));
+        if !existed || is_ignore_file {
+            maki_agent::invalidate_for(&resolved(&abs));
+        }
+        Ok(true)
     })
     .await
     .map_err(mlua::Error::external)?;
-    Ok(pair(touched(appended, result).await.map(|()| true)))
+    Ok(pair(result))
 }
 
 /// Atomically replace {path} with {content}. The parent directory must exist.
@@ -2528,6 +2538,25 @@ mod tests {
             std::fs::read_to_string(&file).unwrap(),
             format!("{FIRST_CONTENT}{REPLACEMENT_CONTENT}")
         );
+    }
+
+    #[test_case(NEW_FILE, true; "new_file")]
+    #[test_case(PICKER_README, false; "existing_file")]
+    #[tokio::test]
+    async fn append_invalidates_index_only_on_creation(name: &str, created: bool) {
+        let tmp = small_tree(&cwd_root().unwrap());
+        walked(tmp.path());
+        let index = maki_agent::file_index(tmp.path());
+        let lua = Lua::new();
+        let append: mlua::Function = fs_table(&lua).get("append").unwrap();
+        let file = tmp.path().join(name);
+        let (ok, err): (Option<bool>, Option<String>) = append
+            .call_async((file.to_str().unwrap(), FIRST_CONTENT))
+            .await
+            .unwrap();
+        assert_eq!((ok, err), (Some(true), None));
+        index.expire();
+        assert_eq!(index.reader().scanning(), created);
     }
 
     #[tokio::test]

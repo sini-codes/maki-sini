@@ -271,6 +271,107 @@ case("tool_view_expanded_shows_lines_appended_past_the_cap", function()
   end
 end)
 
+local function with_flush_timer(test)
+  local spawn, sleep, on_cancel = maki.async.spawn, maki.async.sleep, maki.async.on_cancel
+  local timers = {}
+  maki.async.spawn = function(run)
+    table.insert(timers, run)
+  end
+  maki.async.sleep = function(ms)
+    timers.delay = ms
+  end
+  maki.async.on_cancel = function(cancel)
+    timers.cancel = cancel
+  end
+  local ok, err = pcall(test, timers)
+  maki.async.spawn, maki.async.sleep, maki.async.on_cancel = spawn, sleep, on_cancel
+  assert(ok, tostring(err))
+end
+
+case("tool_view_throttles_expanded_output_past_the_cap", function()
+  with_flush_timer(function(timers)
+    local buf = mock_buf()
+    local view = ToolView.new(buf, { max_expand_lines = 2, flush_interval_ms = 10000 })
+    view:set_header({ "cmd" })
+    view:toggle()
+    view:append("first")
+    eq(buf.lines[3], "first")
+    for i = 2, 100 do
+      view:append(tostring(i))
+    end
+    eq(view.all_skipped, 98)
+    eq(buf.call_count, 3)
+    eq(#timers, 1)
+    timers[1]()
+    assert(timers.delay > 0 and timers.delay <= 10000)
+    eq(buf.call_count, 4)
+    eq(buf.lines[5][1][1], "98 lines omitted")
+    eq(view.flush_pending, false)
+    view.last_flush_ms = view.last_flush_ms - 10000
+    view:append("later")
+    eq(buf.call_count, 5)
+  end)
+end)
+
+case("tool_view_forced_flushes_do_not_wait_for_timer", function()
+  with_flush_timer(function(timers)
+    local buf = mock_buf()
+    local view = ToolView.new(buf, { max_lines = 1, flush_interval_ms = 10000 })
+    view:append("one")
+    view:append("two")
+    view:append("three")
+    eq(buf.call_count, 1)
+    view:finish()
+    eq(buf.lines[2], "three")
+    view:append("four")
+    view:toggle()
+    eq(buf.lines[4], "four")
+    view:append("five")
+    view:clear()
+    eq(#buf.lines, 0)
+    view:append("new")
+    eq(buf.lines[1], "new")
+    eq(#timers, 1)
+    timers[1]()
+    eq(buf.call_count, 5)
+    eq(view.flush_pending, false)
+  end)
+end)
+
+case("tool_view_cancelled_timer_does_not_block_later_flushes", function()
+  with_flush_timer(function(timers)
+    local buf = mock_buf()
+    local view = ToolView.new(buf, { flush_interval_ms = 10000 })
+    view:append("one")
+    view:append("two")
+    maki.async.sleep = coroutine.yield
+    local timer = coroutine.create(timers[1])
+    assert(coroutine.resume(timer))
+    eq(view.flush_pending, true)
+    timers.cancel()
+    eq(view.flush_pending, false)
+    view:append("three")
+    eq(#timers, 2)
+    view:finish()
+    eq(buf.lines[3], "three")
+  end)
+end)
+
+case("tool_view_flushes_synchronously_when_spawn_fails", function()
+  with_flush_timer(function()
+    maki.async.spawn = function()
+      error("no async context")
+    end
+    local buf = mock_buf()
+    local view = ToolView.new(buf, { flush_interval_ms = 10000 })
+    view:append("one")
+    view:append("two")
+    eq(buf.lines[2], "two")
+    eq(view.flush_pending, false)
+    eq(view.dirty, false)
+  end)
+end)
+
 case("tool_view_finish_flushes_head_skipped", function()
   local buf = mock_buf()
   local view = ToolView.new(buf, { max_lines = 2, keep = "head" })

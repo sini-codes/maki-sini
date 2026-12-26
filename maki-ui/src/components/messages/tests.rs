@@ -1302,6 +1302,64 @@ fn panel_with_long_tool(line_count: usize) -> MessagesPanel {
     panel
 }
 
+#[test_case(false ; "plain_shell")]
+#[test_case(true ; "snapshot")]
+fn collapsed_shell_reflows_at_body_width(snapshot: bool) {
+    const HEIGHT: u16 = 32;
+    const NARROW: u16 = 40;
+    let id = "t1";
+    let output = "x".repeat(190);
+    let mut panel = panel_with_tools(&[(id, BASH_TOOL_NAME)]);
+    let buf = Arc::new(SharedBuf::new());
+    if snapshot {
+        buf.set_lines(vec![snap_line(&output)]);
+        panel.register_live_buf(id.into(), Arc::clone(&buf));
+        let _ = panel.poll_live_bufs();
+    } else {
+        panel.tool_output(id, &output);
+    }
+    let output_rows = |panel: &MessagesPanel| {
+        let seg = panel
+            .cache
+            .get(panel.cache.find_by_tool_id(id).unwrap())
+            .unwrap();
+        wrap::total_rows(&seg.lines()[1..], seg.body_width(panel.viewport_width))
+    };
+    render(&mut panel, 120, HEIGHT);
+    assert_eq!(output_rows(&panel), 2);
+    render(&mut panel, NARROW, HEIGHT);
+    assert_eq!(output_rows(&panel), 5);
+    assert!(seg_text(&panel, id).contains(EXPAND_HINT));
+    panel.tool_done(ToolDoneEvent {
+        output: Arc::new(ToolOutput::Plain(output.clone().into())),
+        ..done(id)
+    });
+    if snapshot {
+        panel.tool_snapshot(id, buf.take(), Some(panel.theme_generation));
+    }
+    render(&mut panel, NARROW, HEIGHT);
+    assert_eq!(output_rows(&panel), 5);
+    let area = Rect::new(0, 0, NARROW, HEIGHT);
+    assert!(panel.toggle_at(4, area));
+    if snapshot {
+        assert_eq!(panel.lua_clicks[id], [1]);
+        buf.set_lines_with_opts(vec![snap_line(&output)], 0, true);
+        panel.tool_snapshot(id, buf.take(), Some(panel.theme_generation));
+    }
+    render(&mut panel, NARROW, HEIGHT);
+    assert_eq!(output_rows(&panel), 6);
+    assert!(seg_text(&panel, id).contains(&output));
+    assert!(panel.toggle_at(0, area));
+    if snapshot {
+        buf.set_lines(vec![snap_line(&output)]);
+        panel.tool_snapshot(id, buf.take(), Some(panel.theme_generation));
+    }
+    render(&mut panel, NARROW, HEIGHT);
+    assert_eq!(output_rows(&panel), 5);
+    render(&mut panel, 120, HEIGHT);
+    assert_eq!(output_rows(&panel), 2);
+}
+
 #[test]
 fn toggle_expand_collapse_truncated_tool() {
     let mut panel = panel_with_long_tool(200);

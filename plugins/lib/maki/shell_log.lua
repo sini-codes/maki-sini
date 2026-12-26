@@ -7,6 +7,8 @@ local UTF8_CONTINUATION = "^[\128-\191]"
 -- Queued output beyond this makes the pusher write it itself, so a writer that
 -- is stuck or slow cannot let the queue grow without bound.
 local PENDING_LIMIT_BYTES = 1024 * 1024
+local BATCH_BYTES = 32 * 1024
+local BATCH_WAIT_MS = 25
 
 local M = {}
 
@@ -52,7 +54,12 @@ function Log:write_behind()
   maki.async.on_cancel(function()
     self.draining = false
   end)
-  local ok, err = pcall(self.drain, self)
+  local ok, err = pcall(function()
+    if self.pending_bytes > 0 and self.pending_bytes < BATCH_BYTES then
+      maki.async.sleep(BATCH_WAIT_MS)
+    end
+    self:drain()
+  end)
   self.draining = false
   if not ok then
     maki.log.warn(("%s: writing %s failed: %s"):format(self.tag, self.path, tostring(err)))

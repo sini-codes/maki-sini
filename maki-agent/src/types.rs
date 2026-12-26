@@ -1044,9 +1044,14 @@ impl SharedBuf {
 
     /// See [`BufferSnapshot::head`].
     pub fn set_lines_with_head(&self, lines: Vec<SnapshotLine>, head: usize) {
+        self.set_lines_with_opts(lines, head, false);
+    }
+
+    pub fn set_lines_with_opts(&self, lines: Vec<SnapshotLine>, head: usize, expanded: bool) {
         self.committed.send_replace(BufferSnapshot {
             lines: Arc::new(lines),
             head,
+            expanded,
         });
         self.notify_change();
     }
@@ -1121,11 +1126,17 @@ pub struct BufferSnapshot {
     /// only these, because the rest now streams in the task's tab.
     #[serde(skip)]
     pub head: usize,
+    /// An expanded tool view bypasses the UI's collapsed row limit.
+    #[serde(skip)]
+    pub expanded: bool,
 }
 
 impl BufferSnapshot {
     pub fn from_arc(lines: Arc<Vec<SnapshotLine>>) -> Self {
-        Self { lines, head: 0 }
+        Self {
+            lines,
+            ..Self::default()
+        }
     }
 
     /// The [`Self::head`] lines alone, or `None` when there are none.
@@ -1134,6 +1145,7 @@ impl BufferSnapshot {
         (head > 0).then(|| Self {
             lines: Arc::new(self.lines[..head].to_vec()),
             head,
+            expanded: self.expanded,
         })
     }
 

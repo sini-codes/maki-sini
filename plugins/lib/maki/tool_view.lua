@@ -11,6 +11,7 @@
 -- runtime runs those tasks inline before snapshotting.
 local ToolView = {}
 ToolView.__index = ToolView
+ToolView.STREAM_INTERVAL_MS = 50
 
 -- The shape of a task's reply lives here, because the task and batch plugins
 -- both load this file and must read a reply the same way. A reply may open
@@ -55,12 +56,19 @@ export type Opts = {
   max_expand_lines: number?,
   max_line_bytes: number?,
   width: number?,
+  flush_interval_ms: number?,
 }
 type Buf = {
-  set_lines: (self: Buf, lines: { Line }, opts: { head: number }?) -> (),
+  set_lines: (self: Buf, lines: { Line }, opts: { head: number?, expanded: boolean? }?) -> (),
   on: (self: Buf, event: string, handler: () -> ()) -> (),
 }
-type Fields = {
+type FlushState = {
+  last_flush_ms: number?,
+  flush_pending: boolean,
+  dirty: boolean,
+}
+type Fields = FlushState & {
+  flush_interval_ms: number?,
   buf: Buf,
   max: number,
   keep: "head" | "tail",
@@ -183,6 +191,9 @@ function ToolView.new(buf: Buf, opts: Opts?): ToolView
     keep = (opts and opts.keep) or "tail",
     max_expand_lines = (opts and opts.max_expand_lines) or 2000,
     max_line_bytes = opts and opts.max_line_bytes,
+    flush_interval_ms = opts and opts.flush_interval_ms,
+    flush_pending = false,
+    dirty = false,
     header = {},
     ring = {},
     ring_start = 1,
@@ -240,7 +251,66 @@ function ToolView.append(self: ToolView, line: Line)
     self.ring_start = (self.ring_start % self.max) + 1
     self.skipped = self.skipped + 1
   end
-  self:flush()
+  self:schedule_flush()
+end
+
+-- Shared with batch. Luau's os.clock is monotonic, in seconds.
+function ToolView.defer_flush(state: FlushState, interval_ms: number, flush: () -> ())
+  local function remaining_ms()
+    local last = state.last_flush_ms
+    return last and math.ceil(last + interval_ms - os.clock() * 1000) or 0
+  end
+  if remaining_ms() <= 0 then
+    flush()
+    return
+  end
+
+  state.flush_pending = true
+  local function reset()
+    state.flush_pending = false
+  end
+  local started = pcall(maki.async.spawn, function()
+    pcall(function()
+      maki.async.on_cancel(reset)
+      -- A click or header change can move the deadline during sleep.
+      while state.dirty do
+        local last = state.last_flush_ms
+        local remaining = remaining_ms()
+        if remaining <= 0 then
+          break
+        end
+        maki.async.sleep(remaining)
+        if last == state.last_flush_ms then
+          break
+        end
+      end
+    end)
+    reset()
+    if state.dirty then
+      flush()
+    end
+  end)
+  if not started then
+    reset()
+    flush()
+  end
+end
+
+function ToolView.schedule_flush(self: ToolView)
+  local interval = self.flush_interval_ms
+  if not interval or self.ring_count + self.skipped == 1 then
+    self:flush()
+    return
+  end
+  self.dirty = true
+  -- If a timer was cancelled before its on_cancel hook ran, flush_pending
+  -- could outlive the deadline; re-arming once the interval expires recovers.
+  local last = self.last_flush_ms
+  if not self.flush_pending or (last and os.clock() * 1000 >= last + interval) then
+    ToolView.defer_flush(self, interval, function()
+      self:flush()
+    end)
+  end
 end
 
 function ToolView.append_text(self: ToolView, text: string)
@@ -304,6 +374,10 @@ function ToolView.toggle(self: ToolView)
 end
 
 function ToolView.flush(self: ToolView)
+  self.dirty = false
+  if self.flush_interval_ms then
+    self.last_flush_ms = os.clock() * 1000
+  end
   local lines: { Line } = {}
 
   for _, h in ipairs(self.header) do
@@ -345,7 +419,7 @@ function ToolView.flush(self: ToolView)
 
   -- The header says what runs, so a row that moved to the background keeps
   -- it. The separator stays out: with the output gone it divides nothing.
-  self.buf:set_lines(lines, { head = #self.header })
+  self.buf:set_lines(lines, { head = #self.header, expanded = self.expanded })
 end
 
 function ToolView.update_line(self: ToolView, all_idx: number, line: Line)
@@ -361,7 +435,7 @@ end
 
 -- Call once after the last append so the collapsed notice renders.
 function ToolView.finish(self: ToolView)
-  if (self.keep == "head" or self.max == 0) and self.skipped > 0 then
+  if self.dirty or ((self.keep == "head" or self.max == 0) and self.skipped > 0) then
     self:flush()
   end
 end

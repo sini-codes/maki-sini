@@ -554,6 +554,10 @@ function Batch.new(children, cctx, moved)
 end
 
 function Batch:rerender()
+  if self.dirty then
+    self.last_flush_ms = os.clock() * 1000
+    self.dirty = false
+  end
   self.moved = self.moved or (self.ctx ~= nil and self.ctx:backgrounded())
   local lines, ranges = render_children(self.children, self.moved)
   self.ranges = ranges
@@ -561,15 +565,29 @@ function Batch:rerender()
   self.buf:set_lines(lines, { head = #lines })
 end
 
--- A child's buf keeps changing after we get it (async highlights land
--- later), so watch it and recompose the batch on every change.
+function Batch:schedule_rerender()
+  self.dirty = true
+  local last = self.last_flush_ms
+  if not self.flush_pending or (last and os.clock() * 1000 >= last + ToolView.STREAM_INTERVAL_MS) then
+    ToolView.defer_flush(self, ToolView.STREAM_INTERVAL_MS, function()
+      self:rerender()
+    end)
+  end
+end
+
+-- Only live output can come in bursts. Late highlights and restored
+-- children must be rendered before the host snapshots the batch.
 function Batch:watch(c, buf)
   c.buf = buf
   c.body_lines = nil
   buf:on("change", function()
     c.body_lines = nil
     if not self.muted then
-      self:rerender()
+      if self.ctx and c.status == STATUS.RUNNING then
+        self:schedule_rerender()
+      else
+        self:rerender()
+      end
     end
   end)
 end
@@ -773,6 +791,9 @@ local function all_markdown(children)
 end
 
 function Batch:reply()
+  if self.dirty then
+    self:rerender()
+  end
   local note = self.foreground_reason and string.format(FOREGROUND_NOTE, tostring(self.foreground_reason)) or ""
   local children = self:unreported()
   return {

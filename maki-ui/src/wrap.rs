@@ -10,7 +10,8 @@ use std::mem;
 
 use ratatui::buffer::CellWidth;
 use ratatui::style::Style;
-use ratatui::text::Line;
+use ratatui::text::{Line, StyledGrapheme};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Why a row ended: `Word` when the renderer swallowed whitespace at the
 /// boundary, `Char` when the break cut through a word.
@@ -29,6 +30,79 @@ pub fn total_rows(lines: &[Line<'_>], width: u16) -> u16 {
     lines
         .iter()
         .fold(0, |rows, line| rows.saturating_add(measure.rows(line)))
+}
+
+/// A single row of a notice, without splitting a grapheme.
+pub(crate) fn first_row_prefix(text: &str, width: u16) -> &str {
+    let mut remaining = width;
+    for (i, symbol) in text.grapheme_indices(true) {
+        let Some(rest) = remaining.checked_sub(symbol.cell_width()) else {
+            return &text[..i];
+        };
+        remaining = rest;
+    }
+    text
+}
+
+/// Keep the last `rows` visual rows. Returns the number of whole lines and
+/// spans removed so callers can rebase positions in the surviving text.
+pub(crate) fn retain_tail(lines: &mut Vec<Line<'_>>, width: u16, rows: u16) -> (usize, usize) {
+    let mut measure = Measure::new(width);
+    let mut remaining = rows;
+    let mut start = lines.len();
+    let mut spans = 0;
+    while start > 0 && remaining > 0 {
+        start -= 1;
+        let line = &mut lines[start];
+        let mut height = measure.rows(line);
+        if height <= remaining {
+            remaining -= height;
+            continue;
+        }
+        // A carried wide glyph can overflow the old row by a cell. Its
+        // suffix may therefore wrap differently when drawn on its own.
+        while height > remaining {
+            spans += skip_rows(line, width, height - remaining);
+            height = measure.rows(line);
+        }
+        break;
+    }
+    lines.drain(..start);
+    (start, spans)
+}
+
+fn skip_rows(line: &mut Line<'_>, width: u16, mut rows: u16) -> usize {
+    let mut scan = Scan::new(u32::from(width));
+    // The wrapper can carry a pending word onto the next row. Count back
+    // from the grapheme that triggered the break to find its actual start.
+    let mut positions = line.spans.iter().enumerate().flat_map(|(span, s)| {
+        s.content
+            .grapheme_indices(true)
+            .filter_map(move |(byte, symbol)| {
+                (!symbol.contains(char::is_control) && symbol.cell_width() <= width)
+                    .then_some((span, byte, symbol))
+            })
+    });
+    let mut skip = 0;
+    for (i, (_, _, symbol)) in positions.clone().enumerate() {
+        let g = StyledGrapheme::new(symbol, Style::default());
+        scan.step(
+            u32::from(symbol.cell_width()),
+            g.is_whitespace(),
+            &mut |_, carried| {
+                rows -= 1;
+                skip = i + 1 - carried;
+            },
+        );
+        if rows == 0 {
+            break;
+        }
+    }
+    let (span, byte, _) = positions.nth(skip).expect("a retained row");
+    line.spans.drain(..span);
+    let content = &mut line.spans[0].content;
+    *content = content[byte..].to_owned().into();
+    span
 }
 
 /// Measures one line at a time, keeping the scan machine between them, so a
@@ -82,14 +156,13 @@ pub(crate) fn breaks(line: &Line<'_>, width: u16, mut on_break: impl FnMut(Break
 }
 
 /// The whitespace widths ratatui parks in a `VecDeque`, plus the scalars its
-/// `process_input` keeps on the stack. The `_empty` flags stand in for
-/// `Vec::is_empty` on ratatui's grapheme buffers, which is not the same as a
+/// `process_input` keeps on the stack. Empty grapheme buffers differ from a
 /// zero width: a zero width grapheme fills no cell yet still fills a buffer.
 struct Scan {
     whitespace: Vec<u32>,
     whitespace_width: u32,
     word_width: u32,
-    word_empty: bool,
+    word_len: usize,
     line_width: u32,
     line_empty: bool,
     prev_was_word: bool,
@@ -102,7 +175,7 @@ impl Scan {
             whitespace: Vec::new(),
             whitespace_width: 0,
             word_width: 0,
-            word_empty: true,
+            word_len: 0,
             line_width: 0,
             line_empty: true,
             prev_was_word: false,
@@ -124,7 +197,7 @@ impl Scan {
         self.reset();
 
         let mut rows = 0u16;
-        let mut broke = |kind| {
+        let mut broke = |kind, _| {
             rows = rows.saturating_add(1);
             on_break(kind);
         };
@@ -149,13 +222,18 @@ impl Scan {
             }
         }
 
-        if !self.line_empty || !self.whitespace.is_empty() || !self.word_empty {
+        if !self.line_empty || !self.whitespace.is_empty() || self.word_len != 0 {
             rows = rows.saturating_add(1);
         }
         rows.max(1)
     }
 
-    fn step(&mut self, symbol_width: u32, is_whitespace: bool, on_break: &mut impl FnMut(Break)) {
+    fn step(
+        &mut self,
+        symbol_width: u32,
+        is_whitespace: bool,
+        on_break: &mut impl FnMut(Break, usize),
+    ) {
         if symbol_width > self.max {
             return;
         }
@@ -192,14 +270,15 @@ impl Scan {
             // A row ending on whitespace swallows it, and swallows the grapheme
             // that forced the break too when that one is whitespace as well.
             if is_whitespace && self.whitespace.is_empty() {
-                on_break(Break::Word);
+                on_break(Break::Word, 0);
                 return;
             }
-            on_break(if dropped > 0 {
+            let kind = if dropped > 0 {
                 Break::Word
             } else {
                 Break::Char
-            });
+            };
+            on_break(kind, self.whitespace.len() + self.word_len + 1);
         }
 
         if is_whitespace {
@@ -207,26 +286,29 @@ impl Scan {
             self.whitespace.push(symbol_width);
         } else {
             self.word_width += symbol_width;
-            self.word_empty = false;
+            self.word_len += 1;
         }
         self.prev_was_word = !is_whitespace;
     }
 
     fn flush_segment(&mut self) {
         self.line_width += self.whitespace_width + self.word_width;
-        self.line_empty &= self.whitespace.is_empty() && self.word_empty;
+        self.line_empty &= self.whitespace.is_empty() && self.word_len == 0;
         self.whitespace.clear();
         self.whitespace_width = 0;
         self.word_width = 0;
-        self.word_empty = true;
+        self.word_len = 0;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Break, breaks, total_rows};
+    use super::{Break, breaks, first_row_prefix, retain_tail, total_rows};
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::style::Stylize;
     use ratatui::text::{Line, Span};
-    use ratatui::widgets::{Paragraph, Wrap};
+    use ratatui::widgets::{Paragraph, Widget, Wrap};
     use std::slice;
     use test_case::test_case;
 
@@ -301,6 +383,59 @@ mod tests {
                 "corpus at width {width}"
             );
         }
+    }
+
+    #[test]
+    fn retained_rows_match_scrolled_paragraph() {
+        let mut lines = corpus_lines();
+        lines.push(Line::from(vec![
+            Span::raw("123456789 ").green(),
+            Span::raw("and more ").bold(),
+            Span::raw("ab\tcd ef  g").red(),
+        ]));
+        lines.push(Line::from(vec![
+            Span::raw("123456789 你好 ").green(),
+            Span::raw("👨‍👩‍👧‍👦 and more ").bold(),
+            Span::raw("ab\tcd ef  g").red(),
+        ]));
+        for width in 1..=40 {
+            for line in &lines {
+                let text = line.to_string();
+                let original = vec![line.clone()];
+                let height = ratatui_rows(&original, width);
+                for rows in 1..=height.min(4) {
+                    let mut tail = original.clone();
+                    retain_tail(&mut tail, width, rows);
+                    assert!(total_rows(&tail, width) <= rows, "{line:?} at {width}");
+                    assert!(ratatui_rows(&tail, width) <= rows);
+                    // A carried double-width glyph can overrun ratatui's
+                    // right edge, so compare painted cells for ASCII only.
+                    if !text.is_ascii() {
+                        continue;
+                    }
+                    let area = Rect::new(0, 0, width, rows);
+                    let render = |lines, skip| {
+                        let mut buf = Buffer::empty(area);
+                        Paragraph::new(lines)
+                            .wrap(Wrap { trim: false })
+                            .scroll((skip, 0))
+                            .render(area, &mut buf);
+                        buf
+                    };
+                    assert_eq!(
+                        render(tail, 0),
+                        render(original.clone(), height - rows),
+                        "{line:?} at {width}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn first_row_stops_at_grapheme_boundaries() {
+        assert_eq!(first_row_prefix("a🎉b", 2), "a");
+        assert_eq!(first_row_prefix("a🎉b", 3), "a🎉");
     }
 
     /// Canaries for a ratatui change the differential test would happily follow,

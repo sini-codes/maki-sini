@@ -129,13 +129,14 @@ local function description_of(input)
   return description
 end
 
-local function create_pwsh_view(command, ctx)
+local function create_pwsh_view(command, ctx, flush_interval_ms)
   local tol = ctx:tool_output_lines()
   local buf = maki.ui.buf()
   local view = ToolView.new(buf, {
     max_lines = (tol and tol.bash) or 3,
     keep = "tail",
     max_line_bytes = output_limits.DEFAULT_MAX_LINE_BYTES,
+    flush_interval_ms = flush_interval_ms,
   })
   view:set_header(maki.split(command, "\n"))
   maki.async.run(function()
@@ -258,7 +259,7 @@ maki.api.register_tool({
     ctx:set_deadline(timeout_secs, opts.background_on_timeout and EXPIRE_BACKGROUND or nil)
 
     local notes = {}
-    local buf, view = create_pwsh_view(command, ctx)
+    local buf, view = create_pwsh_view(command, ctx, ToolView.STREAM_INTERVAL_MS)
 
     local collected = output_limits.collector(max_lines, max_bytes)
     local tail, log, log_err
@@ -369,6 +370,7 @@ maki.api.register_tool({
         view:append({ { log_line, "dim" } })
         llm_output = llm_output .. "\n" .. log_line
       end
+      view:finish()
       return table.concat(notes, "\n") .. (#notes > 0 and "\n" or "") .. llm_output
     end
 
@@ -414,7 +416,6 @@ maki.api.register_tool({
         view:append({ { output_limits.FULL_LIMIT_NOTE, "dim" } })
       end
       local reply = reply_text(llm_output)
-      view:finish()
 
       ctx:finish({ llm_output = reply, is_error = is_error, body = buf })
     end

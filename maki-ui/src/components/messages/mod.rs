@@ -951,17 +951,17 @@ impl MessagesPanel {
                 || self.try_toggle_cached_notice(pos.seg, width);
         };
         // A moved row unfolds in its task's tab, not here.
-        if self
-            .find_tool_msg(tool_id)
-            .is_some_and(|msg| msg.background.is_some())
-        {
+        let msg = self.find_tool_msg(tool_id);
+        if msg.is_some_and(|msg| msg.background.is_some()) {
             return false;
         }
 
-        if self.has_snapshot(tool_id) {
+        if let Some(snapshot) = msg.and_then(|msg| msg.render_snapshot.as_ref()) {
+            // A synthetic truncation notice can add a line to the snapshot.
             let buf_row = seg
                 .source_line_at(pos.row, width)
-                .map_or(0, |l| seg.buf_row(l));
+                .map_or(0, |l| seg.buf_row(l))
+                .min(snapshot.lines.len());
             if self.tool_in_progress(tool_id) {
                 self.lua_event_handle
                     .request_click(tool_id.to_owned(), buf_row);
@@ -1416,13 +1416,6 @@ impl MessagesPanel {
             }
         }
         true
-    }
-
-    fn has_snapshot(&self, tool_id: &str) -> bool {
-        self.messages
-            .iter()
-            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))
-            .is_some_and(|m| m.render_snapshot.is_some())
     }
 
     fn lua_restore_item(&self, tool_id: &str) -> Option<maki_lua::RestoreItem> {
