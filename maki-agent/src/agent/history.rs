@@ -14,7 +14,7 @@ use serde_json::Value;
 use strum::Display;
 use tracing::warn;
 
-use super::frame::{LiveFrame, NewFrame};
+use super::frame::{LiveFrame, NewFrame, RunContext, fingerprint};
 use crate::InputSource;
 use crate::mcp::{McpSession, ToolDeferral};
 use crate::session::SessionHeader;
@@ -194,6 +194,31 @@ impl History {
     /// Call before [`Self::with_mirror`], which publishes.
     pub fn with_frame(mut self, frame: Option<Arc<StoredFrame>>) -> Self {
         self.snapshot.frame = frame;
+        self
+    }
+
+    /// For a fork: starts under what a live session sends right now, its
+    /// `frame` and its whole tool array, `wire`. The fingerprint comes from
+    /// `context`, this session's own, so its runs keep the frame like one
+    /// they built.
+    pub fn with_live_frame(
+        mut self,
+        frame: &StoredFrame,
+        wire: Arc<Value>,
+        context: &RunContext,
+        mcp: Option<&McpSession>,
+        model: &Model,
+    ) -> Self {
+        let mut stored = frame.clone();
+        stored.fingerprint = fingerprint(context, mcp, model);
+        self.set_frame(NewFrame {
+            stored,
+            live: LiveFrame {
+                tools: context.tools.clone(),
+                wire,
+                model: model.spec(),
+            },
+        });
         self
     }
 

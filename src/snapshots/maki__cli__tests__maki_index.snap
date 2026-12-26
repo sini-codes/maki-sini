@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 Run the index tool on a file to see how it looks like
 
-Usage: maki index <PATH>
+Usage: maki-sini index <PATH>
 
 Arguments:
   <PATH>

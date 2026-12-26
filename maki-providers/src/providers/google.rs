@@ -29,6 +29,7 @@ use crate::{
 use super::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth, SseBody, http_client, ok_sse, ok_text};
 
 pub(crate) const SLUG: &str = "google";
+const RECITATION: &str = "RECITATION";
 const DISPLAY_NAME: &str = "Google";
 const BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const ENV_VAR: &str = "GEMINI_API_KEY";
@@ -36,6 +37,7 @@ const DEFAULT_MODEL: &str = "google/gemini-2.5-pro";
 const LOGIN_URL: &str = "https://aistudio.google.com/apikey";
 const FEATURES: &str = "Native Gemini API with thinking support";
 pub(crate) const API_KEY_HEADER: &str = "x-goog-api-key";
+const KEY_HEADER: KeyHeader = KeyHeader::Raw(API_KEY_HEADER);
 const FLASH_MAX_THINKING: u32 = 24_576;
 const PRO_MAX_THINKING: u32 = 32_768;
 
@@ -105,18 +107,6 @@ fn create_with_auth(
 
 inventory::submit!(SPEC.config_row());
 
-fn resolve_google_base_url() -> Option<String> {
-    let config = maki_config::providers::ProvidersConfig::load();
-    maki_config::providers::resolve_base_url(SLUG, config.get(SLUG))
-}
-
-fn resolve_auth_from_key(key: &str, base_url: Option<String>) -> Result<ResolvedAuth, AgentError> {
-    Ok(
-        ResolvedAuth::new(SLUG, vec![(API_KEY_HEADER.into(), key.to_string())])?
-            .with_base_url(base_url),
-    )
-}
-
 pub struct Google {
     client: Client,
     auth: Arc<Mutex<ResolvedAuth>>,
@@ -132,8 +122,10 @@ pub struct Google {
 impl Google {
     pub fn new(timeouts: super::Timeouts) -> Result<Self, AgentError> {
         let pool = KeyPool::resolve(SLUG, ENV_VAR)?;
-        let resolved_base_url = resolve_google_base_url();
-        let resolved = resolve_auth_from_key(pool.current(), resolved_base_url.clone())?;
+        let resolved_base_url = super::resolve_base_url(SLUG);
+        let resolved = KEY_HEADER
+            .auth(SLUG, pool.current())?
+            .with_base_url(resolved_base_url.clone());
         Ok(Self {
             client: http_client(timeouts),
             auth: Arc::new(Mutex::new(resolved)),
@@ -148,13 +140,12 @@ impl Google {
         auth: Arc<Mutex<super::ResolvedAuth>>,
         timeouts: super::Timeouts,
     ) -> Self {
-        let resolved_base_url = auth.lock().unwrap().base_url.clone();
         Self {
             client: http_client(timeouts),
             auth,
             key_pool: None,
             stream_timeout: timeouts.stream,
-            resolved_base_url,
+            resolved_base_url: None,
             fallback_base_url: None,
         }
     }
@@ -218,7 +209,7 @@ impl Google {
         }
 
         let tool_decls = convert_tools(tools);
-        if !tool_defs_empty(&tool_decls) {
+        if !tool_decls.is_empty() {
             body["tools"] = json!([{"functionDeclarations": tool_decls}]);
         }
 
@@ -304,14 +295,15 @@ impl Provider for Google {
                 return Ok(());
             }
             let pool = blocking(|| KeyPool::resolve(SLUG, ENV_VAR)).await?;
-            *self.auth.lock().unwrap() =
-                resolve_auth_from_key(pool.current(), self.resolved_base_url.clone())?;
+            *self.auth.lock().unwrap() = KEY_HEADER
+                .auth(SLUG, pool.current())?
+                .with_base_url(self.resolved_base_url.clone());
             Ok(())
         })
     }
 
     fn keys(&self) -> Option<KeyRotation<'_>> {
-        KeyRotation::over(&self.key_pool, &self.auth, KeyHeader::Raw(API_KEY_HEADER))
+        KeyRotation::over(&self.key_pool, &self.auth, KEY_HEADER)
     }
 }
 
@@ -359,7 +351,9 @@ fn convert_messages(messages: &[Message]) -> Vec<Value> {
                     }
                     parts.push(part);
                 }
-                ContentBlock::RedactedThinking { .. } | ContentBlock::Unknown(_) => {}
+                ContentBlock::RedactedThinking { .. }
+                | ContentBlock::EncryptedReasoning { .. }
+                | ContentBlock::Unknown(_) => {}
                 ContentBlock::ToolUse {
                     id: _,
                     name,
@@ -468,12 +462,6 @@ fn tool_parameters(tool: &Value) -> Option<Value> {
         .is_some_and(|props| !props.is_empty());
     has_properties.then(|| schema.clone())
 }
-
-fn tool_defs_empty(tool_decls: &[Value]) -> bool {
-    tool_decls.is_empty()
-}
-
-// --- SSE response types ---
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -587,6 +575,7 @@ async fn parse_sse(
     let mut content_blocks: Vec<ContentBlock> = Vec::new();
     let mut usage = TokenUsage::default();
     let mut stop_reason: Option<StopReason> = None;
+    let mut recited = false;
 
     while let Some(event) = events.try_next().await? {
         let Some(data) = event.data else {
@@ -618,6 +607,7 @@ async fn parse_sse(
 
         for candidate in candidates {
             if let Some(reason) = candidate.finish_reason {
+                recited |= reason == RECITATION;
                 stop_reason = Some(StopReason::from_google(&reason)).or(stop_reason);
             }
 
@@ -631,7 +621,7 @@ async fn parse_sse(
             for part in parts {
                 if let Some(func_call) = part.function_call {
                     let id = format!("call_{}_{}", func_call.name, MakiId::generate());
-                    let input = func_call.args.unwrap_or_default();
+                    let input = func_call.args.unwrap_or_else(|| json!({}));
                     let thought_signature = func_call.thought_signature.or(part.thought_signature);
                     event_tx.send(ProviderEvent::ToolUseStart {
                         id: id.clone(),
@@ -644,7 +634,9 @@ async fn parse_sse(
                         thought_signature,
                         input_error: None,
                     });
-                    stop_reason = Some(StopReason::ToolUse);
+                    if stop_reason != Some(StopReason::Refusal) {
+                        stop_reason = Some(StopReason::ToolUse);
+                    }
                 } else if let Some(text) = part.text {
                     if part.thought.unwrap_or(false) {
                         if !text.is_empty() {
@@ -659,6 +651,18 @@ async fn parse_sse(
                 }
             }
         }
+    }
+
+    // What came before the cut is worth keeping, but an empty turn would be
+    // nudged again and again, and each retry sends the whole prompt.
+    let replied = content_blocks.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::Text { .. } | ContentBlock::ToolUse { .. }
+        )
+    });
+    if recited && !replied {
+        stop_reason = Some(StopReason::Refusal);
     }
 
     Ok(assistant_response(content_blocks, usage, stop_reason))
@@ -874,8 +878,9 @@ mod tests {
 
     #[test_case("STOP", StopReason::EndTurn ; "stop")]
     #[test_case("MAX_TOKENS", StopReason::MaxTokens ; "max_tokens")]
-    #[test_case("SAFETY", StopReason::EndTurn ; "safety")]
-    #[test_case("RECITATION", StopReason::EndTurn ; "recitation")]
+    #[test_case("SAFETY", StopReason::Refusal ; "safety")]
+    #[test_case(RECITATION, StopReason::EndTurn ; "recitation")]
+    #[test_case("PROHIBITED_CONTENT", StopReason::Refusal ; "prohibited_content")]
     #[test_case("unknown", StopReason::EndTurn ; "unknown")]
     fn stop_reason_from_google(input: &str, expected: StopReason) {
         assert_eq!(StopReason::from_google(input), expected);
@@ -1078,6 +1083,21 @@ mod tests {
         ));
     }
 
+    #[test_case(json!([{"text": "partial"}]), StopReason::EndTurn ; "text_is_kept")]
+    #[test_case(json!([{"text": "hm", "thought": true}]), StopReason::Refusal ; "only_thinking")]
+    #[test_case(json!([]), StopReason::Refusal ; "empty")]
+    #[tokio::test]
+    async fn parse_sse_recitation_refuses_only_without_a_reply(parts: Value, expected: StopReason) {
+        let chunk = json!({
+            "candidates": [{"content": {"parts": parts}, "finishReason": RECITATION}]
+        });
+        let (tx, _rx) = unbounded_channel();
+        let result = parse_sse(sse_body(format!("data: {chunk}\n\n")), &tx)
+            .await
+            .unwrap();
+        assert_eq!(result.stop_reason, Some(expected));
+    }
+
     #[tokio::test]
     async fn parse_sse_coalesces_text_deltas_into_one_block() {
         let event = |text: &str| {
@@ -1167,17 +1187,33 @@ mod tests {
         ));
     }
 
+    #[test_case("STOP", StopReason::ToolUse   ; "stop")]
+    #[test_case("SAFETY", StopReason::Refusal ; "refused")]
     #[tokio::test]
-    async fn parse_sse_tool_call() {
-        let data = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"bash\",\"args\":{\"cmd\":\"ls\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":15}}\n\n";
-        let response = sse_body(data);
+    async fn parse_sse_tool_call(finish_reason: &str, expected: StopReason) {
+        let payload = json!({"candidates": [{
+            "content": {"parts": [{"functionCall": {"name": "bash", "args": {"cmd": "ls"}}}]},
+            "finishReason": finish_reason,
+        }]});
+        let response = sse_body(format!("data: {payload}\n\n"));
         let (tx, _rx) = unbounded_channel();
         let result = parse_sse(response, &tx).await.unwrap();
-        assert_eq!(result.stop_reason, Some(StopReason::ToolUse));
+        assert_eq!(result.stop_reason, Some(expected));
         assert!(matches!(
             &result.message.content[0],
             ContentBlock::ToolUse { name, .. } if name == "bash"
         ));
+    }
+
+    #[tokio::test]
+    async fn parse_sse_tool_call_without_args_has_an_empty_object() {
+        let data = r#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"todo_read"}}]}}]}"#;
+        let (tx, _rx) = unbounded_channel();
+        let result = parse_sse(sse_body(format!("{data}\n\n")), &tx)
+            .await
+            .unwrap();
+        let inputs: Vec<_> = result.message.tool_uses().map(|(_, _, i)| i).collect();
+        assert_eq!(inputs, [&json!({})]);
     }
 
     #[test_case(

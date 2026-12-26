@@ -1,4 +1,3 @@
-use crate::agent::UnboundedSender;
 use std::sync::Arc;
 
 use maki_agent::agent;
@@ -10,38 +9,20 @@ use maki_agent::template;
 use maki_agent::template::Vars;
 use maki_agent::tools::{RequestTools, ToolAudience, ToolRegistry};
 use maki_agent::{
-    Agent, AgentConfig, AgentEvent, AgentInput, AgentParams, AgentRunParams, AgentSeed, CancelMap,
-    CancelToken, DoneReason, Envelope, EventSender, History, HostPrompt, Instructions, McpCommand,
+    Agent, AgentEvent, AgentInput, AgentParams, AgentRunParams, AgentSeed, CancelMap, CancelToken,
+    DoneReason, Envelope, EventSender, History, HostPrompt, Instructions, McpCommand,
     RunContextBuilder, RunLedger, RunTotals, SessionMailbox, SharedMessages,
 };
 use maki_lua::EventHandle;
-use maki_providers::{AgentError, ContextGauge, Model};
+use maki_providers::{AgentError, ContextGauge};
 use maki_storage::blocking;
+use maki_storage::usage::UsageLog;
 use tokio::sync::Mutex;
-use tokio::sync::mpsc::{Receiver, UnboundedReceiver};
+use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender};
 use tracing::error;
 
 use super::run_cancels::RunCancels;
 use super::shared_queue::{self, Compaction, QueueReceiver, QueueRun};
-
-async fn base_tools(
-    vars: &Vars,
-    model: &Model,
-    config: &AgentConfig,
-    has_mcp: bool,
-    workflow: bool,
-) -> RequestTools {
-    RequestTools::build(
-        ToolRegistry::global(),
-        vars,
-        model,
-        config,
-        &[],
-        workflow,
-        has_mcp,
-    )
-    .await
-}
 
 /// The loop's side of everything it shares with its `AgentHandles`.
 pub(super) struct LoopEnds {
@@ -74,6 +55,7 @@ pub(super) struct AgentLoop {
     lua_handle: EventHandle,
     subagent_cancels: Arc<CancelMap<String>>,
     host_prompt: Arc<HostPrompt>,
+    usage: Option<Arc<UsageLog>>,
 }
 
 impl AgentLoop {
@@ -92,6 +74,7 @@ impl AgentLoop {
         }: LoopEnds,
         lua_handle: EventHandle,
         host_prompt: Arc<HostPrompt>,
+        usage: Option<Arc<UsageLog>>,
     ) -> Self {
         let seed = mailbox.publish_seed(seed);
         Self {
@@ -111,6 +94,7 @@ impl AgentLoop {
             lua_handle,
             subagent_cancels,
             host_prompt,
+            usage,
         }
     }
 
@@ -138,7 +122,7 @@ impl AgentLoop {
 
     async fn process_run(&mut self, run: QueueRun, run_id: u64) {
         let live = self.cancels.start(run_id);
-        let ledger = Arc::new(RunLedger::default());
+        let ledger = Arc::new(RunLedger::default().with_usage(self.usage.clone()));
         let result = self.dispatch_run(run, run_id, live.token(), &ledger).await;
         // A `tool_use_id` only names work inside the run that issued the call,
         // so the run ending is what stops whatever still hangs off one, rather
@@ -239,7 +223,16 @@ impl AgentLoop {
             let (spec, model) = (Arc::clone(&spec), model.clone());
             Box::pin(async move {
                 let (vars, instructions, slots, config, host_prompt) = &*spec;
-                let tools = base_tools(vars, &model, config, has_mcp, workflow).await;
+                let tools = RequestTools::build(
+                    ToolRegistry::global(),
+                    vars,
+                    &model,
+                    config,
+                    &[],
+                    workflow,
+                    has_mcp,
+                )
+                .await;
                 host_prompt.context(vars, instructions, slots, &model, tools)
             })
         });
@@ -305,6 +298,10 @@ impl AgentLoop {
         // name the model that is current now.
         let slot = self.seed.model_slot.load();
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "runs on a tokio worker, which has a parker of its own"
+        )]
         while self.answer_rx.lock().await.try_recv().is_ok() {}
 
         let mut agent = Agent::new(

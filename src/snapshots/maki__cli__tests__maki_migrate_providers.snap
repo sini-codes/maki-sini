@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 Print a prompt that ports your old provider scripts to Lua plugins
 
-Usage: maki migrate providers
+Usage: maki-sini migrate providers
 
 Options:
   -h, --help

@@ -3,6 +3,7 @@ mod migrate;
 mod session;
 mod subcmd;
 mod tui;
+mod usage;
 
 use std::env;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use color_eyre::eyre::Context;
 
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, TrustMode};
-use maki_config::{Config, install_context_ceiling, load_env_files};
+use maki_config::{Config, install_model_settings, load_env_files};
 use maki_lua::{DiscoveredPackage, InitFiles, Interaction, PluginHost};
 use maki_storage::StateDir;
 
@@ -192,7 +193,10 @@ async fn cli_stack(
                 .into_config(&names(host)?)
                 .context("invalid config")?;
             config.validate()?;
-            install_context_ceiling(config.context_window);
+            install_model_settings(
+                config.context_window,
+                config.provider.model_defaults.clone(),
+            );
             Ok(config)
         },
     )
@@ -265,6 +269,35 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
                 SessionAction::Export { session_id } => session::export(&session_id, &storage)?,
                 SessionAction::Import { file } => session::import(file.as_deref(), &storage)?,
             }
+        }
+        Some(Command::Usage {
+            by,
+            global,
+            project,
+            model,
+            provider,
+            since,
+            before,
+            json,
+        }) => {
+            let storage = StateDir::resolve().context("resolve data directory")?;
+            // Pricing resolves each session's model against the registry, so
+            // plugin providers and the catalog must load first, as in `maki
+            // models`.
+            let _host = cli_stack(cli.no_plugins, cli.no_jit, trust_mode).await?;
+            usage::run(
+                usage::Options {
+                    period: by,
+                    global,
+                    project,
+                    model,
+                    provider,
+                    since,
+                    before,
+                    json,
+                },
+                &storage,
+            )?;
         }
         Some(Command::Mcp { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;

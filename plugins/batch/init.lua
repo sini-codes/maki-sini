@@ -15,9 +15,13 @@ local ToolView = require("maki.tool_view")
 
 local MAX_BATCH_SIZE = 25
 local BODY_INDENT = "  "
--- Matches card.rs LINE_COLS: with the row gutter and BODY_INDENT, a board row
--- still fits one line of an 80-column terminal.
-local BOARD_ROW_COLS = 72
+-- The chat's gutter takes 2 columns on the left, and the right edge keeps the
+-- same free, as in card.rs.
+local ROW_CHROME_COLS = 4
+local MIN_ROW_COLS = 20
+-- The user wants to read why a child failed, so that row may wrap. But some
+-- servers answer with a whole HTML page, and that would bury the batch.
+local FAILED_SCREEN_LINES = 4
 local ELLIPSIS = "…"
 local RULE_CHAR = "─"
 local ANNOTATION_SEP = " · "
@@ -35,6 +39,7 @@ local WAITING_FMT = "batch is waiting on %s"
 local NOTHING_RUNNING = "batch has no running tool left to move"
 local MOVED_HEADER = "Still running in the background, each reports back as it finishes:"
 local BACKGROUND_PARAM = "background"
+local COMPACT = { compact = true }
 local FOREGROUND_NOTE = "[Could not start in the background (%s). Ran in the foreground.]\n\n"
 local MOVED_ITEM_FMT = "- %s"
 local MOVED_ITEM_HEADER_FMT = ": %s"
@@ -174,11 +179,19 @@ end
 
 --- Child presentation ------------------------------------------------------
 
+local function line_text(line)
+  local parts = {}
+  for _, s in ipairs(line) do
+    parts[#parts + 1] = s[1] or ""
+  end
+  return table.concat(parts)
+end
+
 -- Let the child tool draw its own header. A tool with none, or a broken
 -- one, comes back nil; either way the plain tool name is enough.
-local function header_spans(tool, params)
+local function header_spans(tool, params, opts)
   local t = maki.api.get_tool(tool)
-  local spans = t and t.header and t.header(params)
+  local spans = t and t.header and t.header(params, opts)
   return spans or { { tool, "tool" } }
 end
 
@@ -241,6 +254,10 @@ local function prepare_children(tool_calls)
       c.status, c.output = STATUS.ERROR, NESTED_ERROR
     end
     c.header = header_spans(c.tool, c.params)
+    c.compact_header = header_spans(c.tool, c.params, COMPACT)
+    -- A bash call without a description has an empty header.
+    local title = line_text(c.header)
+    c.label = title ~= "" and title or line_text(c.compact_header)
     children[i] = c
   end
   return children
@@ -291,11 +308,7 @@ end
 -- Cuts inside the span that crosses {cols} and drops the ones after it, so
 -- every span left keeps its style, the way card.rs clips its rows.
 local function clipped(line, cols)
-  local width = 0
-  for _, s in ipairs(line) do
-    width = width + maki.ui.display_width(s[1] or "")
-  end
-  if width <= cols then
+  if maki.ui.display_width(line_text(line)) <= cols then
     return line
   end
   local out, room = {}, cols - maki.ui.display_width(ELLIPSIS)
@@ -321,28 +334,27 @@ local function any_running(children)
   return false
 end
 
-local function header_text(c)
-  local parts = {}
-  for _, s in ipairs(c.header or {}) do
-    parts[#parts + 1] = s[1] or ""
-  end
-  return table.concat(parts)
-end
-
-local function child_header_line(c)
+-- A bash body shows the command and its header does not, so a child whose
+-- body is cut takes the compact header, which names the command. Then the
+-- header is clipped, so the row and its annotation fit in {cut_cols}.
+local function child_header_line(c, cut_cols)
+  local header = cut_cols and c.compact_header or c.header
   local ind = c.stopped and CANCELLED_INDICATOR or INDICATOR[c.status]
-  local prefix = header_text(c) == "" and TOOL_PREFIX_BARE_FMT or TOOL_PREFIX_FMT
+  local prefix = line_text(header) == "" and TOOL_PREFIX_BARE_FMT or TOOL_PREFIX_FMT
   local spans = { { ind[1], ind[2] }, { prefix:format(c.tool), "tool_prefix" } }
-  for _, s in ipairs(c.header or {}) do
-    spans[#spans + 1] = s
-  end
+  local notes = {}
   if c.annotation then
-    spans[#spans + 1] = { " (" .. c.annotation .. ")", "tool_annotation" }
+    notes[#notes + 1] = { " (" .. c.annotation .. ")", "tool_annotation" }
   end
   if c.usage then
-    spans[#spans + 1] = { "  " .. c.usage, "dim" }
+    notes[#notes + 1] = { "  " .. c.usage, "dim" }
   end
-  return spans
+  if cut_cols then
+    local taken = maki.ui.display_width(line_text(spans) .. line_text(notes))
+    header = clipped(header, math.max(cut_cols - taken, MIN_ROW_COLS))
+  end
+  table.move(header, 1, #header, #spans + 1, spans)
+  return table.move(notes, 1, #notes, #spans + 1, spans)
 end
 
 -- nil doubles as the dirty flag: watch() sets it on buf swap and on
@@ -365,14 +377,14 @@ local function is_subagent(c)
   return c.task_id ~= nil or c.subagent == true
 end
 
--- A folded child shows few rows, each cut to one screen line, so six busy
--- children still fit a screen. A running subagent shows its whole card,
--- which keeps only as many rows as `plugins.task.live_lines` asks. Any
--- other running child shows what it does now, and a child that failed on
--- its own shows why. The rest show just their header until a click opens
--- them. Returns the rows, the first row's place in the child buf while it
+-- A folded child shows few rows, and while it runs each is cut to one screen
+-- line, so six busy children still fit a screen. A running subagent shows its
+-- whole card, which keeps only as many rows as `plugins.task.live_lines`
+-- asks. Any other running child shows what it does now, and a child that
+-- failed on its own shows why. The rest show just their header until a click
+-- opens them. Returns the rows, the first row's place in the child buf while it
 -- runs, and whether the whole body is drawn.
-local function child_rows(c, folds)
+local function child_rows(c, folds, cols)
   local body = c.buf and child_body_lines(c) or {}
   if not folds or c.open then
     return body, nil, true
@@ -383,9 +395,10 @@ local function child_rows(c, folds)
     return {}, nil, false
   end
   local first = running and is_subagent(c) and first_row(body) or last
+  local room = running and cols or cols * FAILED_SCREEN_LINES
   local rows = {}
   for row = first, last do
-    rows[#rows + 1] = clipped(body[row], #BODY_INDENT + BOARD_ROW_COLS)
+    rows[#rows + 1] = clipped(body[row], room)
   end
   return rows, running and first or nil, false
 end
@@ -398,19 +411,21 @@ end
 -- stays one for good: each result already came back as a notice, so
 -- unfolding would only repeat them and make the row jump. A batch that
 -- settled in place reads as a report, where only subagent children fold.
--- A blank line parts every two children, the way the chat parts its own
--- tool rows, so the spacing never shifts under the reader's eye.
+-- A rule parts every two children, so the spacing never shifts under the
+-- reader's eye. It lies outside every range, so a click on it does nothing.
 local function render_children(children, moved)
   local board = moved or any_running(children)
+  local cols = math.max(maki.ui.terminal_size().cols - ROW_CHROME_COLS, MIN_ROW_COLS)
+  local rule = { { RULE_CHAR:rep(cols), "dim" } }
   local lines, ranges = {}, {}
   for i, c in ipairs(children) do
     if i > 1 then
-      lines[#lines + 1] = {}
+      lines[#lines + 1] = rule
     end
     local folds = board or is_subagent(c)
-    local rows, now, full = child_rows(c, folds)
+    local rows, now, full = child_rows(c, folds, cols)
     local first = #lines + 1
-    lines[first] = child_header_line(c)
+    lines[first] = child_header_line(c, not full and cols or nil)
     for _, l in ipairs(rows) do
       lines[#lines + 1] = l
     end
@@ -600,13 +615,22 @@ end
 -- runs. A row inside a child's range becomes that child's buffer row, and
 -- a folded running child shows only its newest rows, so a click counts from
 -- the first of them.
--- Row 0 (the header, or the expand replay on restore) and unmapped rows
--- go to every child drawn in full, since a cut one would toggle out of
--- sight. A finished child that folds opens on any click and folds again on
--- a click on its header. Clicks made while the batch runs are never
--- replayed, so the state keeps which children are open. Replayed clicks
--- then land on the layout they were measured against.
+-- Row 0 (the header, or the expand replay on restore) goes to every child
+-- drawn in full, since a cut one would toggle out of sight. A rule between
+-- children is in no range, so a click on it does nothing. A finished child
+-- that folds opens on any click and folds again on a click on its header.
+-- Clicks made while the batch runs are never replayed, so the state keeps
+-- which children are open. Replayed clicks then land on the layout they
+-- were measured against.
 function Batch:route_click(row)
+  if row < 1 then
+    for i, c in ipairs(self.children) do
+      if c.buf and self.ranges[i].full then
+        c.buf:click({ row = 0 })
+      end
+    end
+    return
+  end
   for i, r in ipairs(self.ranges) do
     if row >= r.first and row <= r.last then
       local c = self.children[i]
@@ -617,11 +641,6 @@ function Batch:route_click(row)
         c.buf:click({ row = child_row > 0 and r.now and r.now + child_row - 1 or child_row })
       end
       return
-    end
-  end
-  for i, c in ipairs(self.children) do
-    if c.buf and self.ranges[i].full then
-      c.buf:click({ row = 0 })
     end
   end
 end
@@ -815,11 +834,9 @@ function Batch:publish_parts()
   local parts = {}
   for i, c in ipairs(self.children) do
     if not c.task_id then
-      -- A bash call without a description has an empty title.
-      local header = header_text(c)
       parts[#parts + 1] = {
         id = tostring(i),
-        name = header ~= "" and header or c.tool,
+        name = c.label ~= "" and c.label or c.tool,
         tool = c.tool,
         status = c.stopped and CANCELLED_PART or PART_STATUS[c.status],
         body = c.buf,
@@ -855,7 +872,7 @@ function Batch:report_finished()
     if TERMINAL[c.status] and not c.reported then
       c.reported = self.ctx:report_part({
         tool = c.tool,
-        name = header_text(c),
+        name = c.label,
         task = c.task_id,
         output = c.output,
         is_error = c.status == STATUS.ERROR,
@@ -887,9 +904,8 @@ function Batch:hand_over()
   end
   local items = {}
   for i, c in ipairs(running) do
-    local header = header_text(c)
     items[i] = string.format(MOVED_ITEM_FMT, tool_label(c))
-      .. (header ~= "" and string.format(MOVED_ITEM_HEADER_FMT, header) or "")
+      .. (c.label ~= "" and string.format(MOVED_ITEM_HEADER_FMT, c.label) or "")
   end
   local sections = render_sections(finished)
   for _, c in ipairs(finished) do

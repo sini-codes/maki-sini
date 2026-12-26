@@ -393,9 +393,15 @@ impl SessionStore {
             pending_background: self.mailbox.unsettled(),
             ..self.session.meta.clone()
         };
-        StoredSession::checkpoint(&mut self.session, Some(snapshot), meta, usage, |m| {
-            m.tool_uses().map(|(id, _, _)| id.to_owned()).collect()
-        });
+        // No running tasks to name: only the TUI stores what they do.
+        StoredSession::checkpoint(
+            &mut self.session,
+            Some(snapshot),
+            meta,
+            usage,
+            |m| m.tool_uses().map(|(id, _, _)| id.to_owned()).collect(),
+            Vec::new,
+        );
         self.claim.persist(&self.session)
     }
 }
@@ -418,6 +424,7 @@ mod tests {
     use super::*;
     use crate::agent::testing::sync_builder;
     use crate::agent::{live_header, live_history};
+    use std::collections::BTreeMap;
 
     const SESSION_ID: &str = "01965087-4c71-7f00-8000-000000000000";
     const CWD: &str = "/project";
@@ -531,8 +538,48 @@ mod tests {
             PROMPT.into(),
             Vec::new(),
             defaults,
+            MODEL_SPEC,
             InputSource::Headless,
         )
+    }
+
+    /// Every `AgentInput::from_defaults` call in this module reads the
+    /// installed settings for `MODEL_SPEC`, so a test that installs one has to
+    /// put the empty table back. Leaving it behind makes the tests depend on
+    /// the order the runner picks them in.
+    struct RestoreEmptyModels;
+
+    impl Drop for RestoreEmptyModels {
+        fn drop(&mut self) {
+            maki_config::install_model_settings(None, BTreeMap::new());
+        }
+    }
+
+    #[test]
+    fn from_defaults_lets_a_model_entry_beat_the_configured_level() {
+        let _restore = RestoreEmptyModels;
+        maki_config::install_model_settings(
+            None,
+            BTreeMap::from([(
+                MODEL_SPEC.to_string(),
+                maki_config::ModelDefaults {
+                    thinking: Some(StoredThinking::Off),
+                    context_window: None,
+                },
+            )]),
+        );
+        let defaults = SessionDefaults {
+            thinking: Some(THINKING),
+            ..Default::default()
+        };
+        let input = AgentInput::from_defaults(
+            PROMPT.into(),
+            Vec::new(),
+            defaults,
+            MODEL_SPEC,
+            InputSource::Headless,
+        );
+        assert_eq!(StoredThinking::from(input.thinking), StoredThinking::Off);
     }
 
     fn run_params<'a>(turn: &'a mut SessionTurn<'_>) -> AgentRunParams<'a> {

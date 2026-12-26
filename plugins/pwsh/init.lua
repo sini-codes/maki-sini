@@ -197,7 +197,7 @@ maki.api.register_tool({
       description = { type = "string", description = "What the command does in 3-5 words, not the command itself" },
       background = {
         type = "boolean",
-        description = "Run in the background. The result arrives as a message. Prefer for slow commands whose result your next step doesn't need.",
+        description = "Run the command in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the command and returns its output in this turn. Prefer for slow commands whose result your next step doesn't need.",
         needs_background = true,
       },
     },
@@ -212,7 +212,7 @@ maki.api.register_tool({
     if dir and dir ~= "." then
       title = title == "" and "in " .. dir or title .. " in " .. dir
     end
-    return title
+    return { header = title, compact = input.command }
   end,
 
   restore = function(input, output, is_error, ctx)

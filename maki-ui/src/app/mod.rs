@@ -47,7 +47,7 @@ use crate::components::mcp_picker::{McpPicker, McpPickerAction};
 use crate::components::model_picker::{ModelPicker, ModelPickerAction, PickerMemory};
 use crate::components::pack_review::{PackReview, PackReviewAction};
 use crate::components::rewind_picker::{RewindPicker, RewindPickerAction};
-use crate::components::scrollbar;
+use crate::components::scrollbar::{self, ScrollOwner, ScrollTarget};
 use crate::components::search_modal::{SearchAction, SearchModal};
 use crate::components::status_bar::{Motion, StatusBar};
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
@@ -58,14 +58,14 @@ use crate::components::{
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
 use crate::text_buffer::{RuleSet, TextBuffer, Writers, normalize_line_endings, sanitize};
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use maki_agent::{
     AgentEvent, Envelope, McpConfigErrors, McpSnapshotReader, RunTracker, SessionMailbox,
     SharedBuf, SharedMessages, ToolPart,
 };
-use maki_config::UiConfig;
 use maki_config::project::{self, GatedFile, TrustState};
+use maki_config::{SessionDefaults, UiConfig};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{
     BuiltinAction, ChatItem, EventHandle, HintReader, HintSnapshot, InputDecorate, InputEdit,
@@ -143,10 +143,6 @@ pub(crate) const HELD_KEYS_ABANDONED: &str = "Dropped keys typed behind a plugin
 
 const MISSING_TOOL_COMPLETION: &str = "Tool did not report completion before the turn ended";
 const NOTIFICATION_PREVIEW_CHARS: usize = 200;
-/// An API error carries the provider's raw response body, sometimes a whole
-/// HTML page from a broken proxy, and the bubble stays for the rest of the
-/// session. Well above any real error message, small enough to not drown chat.
-const ERROR_BUBBLE_MAX_CHARS: usize = 2_000;
 
 /// Depth budget for `maki.api.run_command` chains. Aliases nest a level or two
 /// in practice; the cap only exists so a command aliasing itself reports an
@@ -179,10 +175,9 @@ pub(crate) const UNKNOWN_WRITER: &str = "a plugin";
 /// drifted apart. So a new overlay goes in here, where it answers keys, and the
 /// compiler points at every `match` that has to place it.
 ///
-/// This is not the paint order: the permission prompt, pack review and plan
-/// form sit in the bottom panel under every modal, picker and float, yet
-/// answer before the modals and pickers once no alert or focused floating Lua
-/// window holds the keyboard.
+/// This is not the paint order: the pack review sits in the bottom panel
+/// under every modal, picker and float, yet answers before the modals and
+/// pickers once no alert or focused floating Lua window holds the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter)]
 enum KeyboardOwner {
     /// Drawn above everything else, so it answers keys before anything else.
@@ -484,6 +479,13 @@ struct ExitOnDone {
     background_wait: Option<Duration>,
 }
 
+/// A drag that started on a thumb: what it scrolls and how many rows below the
+/// thumb's top the pointer grabbed it.
+pub(super) struct ScrollDrag {
+    pub(super) owner: ScrollOwner,
+    pub(super) grab: u16,
+}
+
 pub struct App {
     pub(super) chats: Vec<Chat>,
     pub(super) active_chat: usize,
@@ -529,6 +531,8 @@ pub struct App {
     pub(super) retry_info: Option<RetryInfo>,
     pub(super) zones: ZoneRegistry,
     pub(super) selection_state: Option<SelectionState>,
+    pub(super) scroll_targets: Vec<ScrollTarget>,
+    pub(super) scrollbar_drag: Option<ScrollDrag>,
     pub(super) clipboard: ClipboardState,
     pub(super) last_esc: Option<Instant>,
     /// The last key was a `Ctrl+C` that copied, see [`Self::handle_ctrl`].
@@ -557,12 +561,18 @@ pub struct App {
     /// both.
     pub(crate) picking: Option<String>,
     pub(crate) shared_history: Option<SharedMessages>,
+    /// The session's live working directory, shared with its usage ledger so a
+    /// `/cd` re-stamps the rounds that follow. `None` when nothing records it.
+    pub(crate) usage_cwd: Option<Arc<ArcSwap<String>>>,
     pub(crate) paste_rx: Vec<oneshot::Receiver<Result<PastedContent, String>>>,
     pub(crate) mouse_paste_rx: Vec<oneshot::Receiver<Option<String>>>,
     storage_writer: Arc<StorageWriter>,
     last_sent: Option<Sent>,
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
+    /// What the config asks a new session to run with, which a tab keeps so a
+    /// loaded session resolves its level the same way.
+    pub(crate) session_defaults: SessionDefaults,
     pub(crate) lua_event_handle: EventHandle,
     /// The spec Lua was last told about. Seeded with the live model rather
     /// than the session's stored one: a restored session may name another
@@ -611,12 +621,13 @@ impl App {
         input_rules_reader: InputRulesReader,
         storage_writer: Arc<StorageWriter>,
         ui_config: UiConfig,
+        session_defaults: SessionDefaults,
         input_history_size: usize,
         custom_commands: Arc<[maki_agent::command::CustomCommand]>,
         lua_event_handle: EventHandle,
     ) -> Self {
         scrollbar::set_enabled(ui_config.scrollbar);
-        let state = SessionState::from_session(session, model, &storage);
+        let state = SessionState::from_session(session, model, &storage, session_defaults);
         let typewriter = ui_config.typewriter_ms_per_char;
         let flash = ui_config.flash_duration();
         let mut input_box = InputBox::new(
@@ -676,6 +687,8 @@ impl App {
             retry_info: None,
             zones: ZoneRegistry::new(),
             selection_state: None,
+            scroll_targets: Vec::new(),
+            scrollbar_drag: None,
             clipboard: ClipboardState::new(),
             last_esc: None,
             quit_copied: false,
@@ -689,12 +702,14 @@ impl App {
             usage_slot: Arc::new(ArcSwapOption::empty()),
             picking: None,
             shared_history: None,
+            usage_cwd: None,
             paste_rx: vec![],
             mouse_paste_rx: vec![],
             storage_writer,
             last_sent: None,
             shell: shell::ShellState::default(),
             ui_config,
+            session_defaults,
             lua_event_handle,
             announced_model_spec: model.spec(),
             announced_input: InputAt::default(),
@@ -899,6 +914,10 @@ impl App {
             .map_err(str::to_owned)?
             .clamped(&self.state.model);
         self.state.pending_thinking = None;
+        self.state.thinking_explicit = true;
+        // Seeding runs outside the app on tabs it does not own, and reads the
+        // meta, so the pick has to be there and not only in the state.
+        self.state.session_mut().meta.thinking_explicit = true;
         let stored = StoredThinking::from(self.state.thinking);
         self.storage_writer
             .persist(move |dir| persist_thinking(dir, stored));
@@ -1316,10 +1335,24 @@ impl App {
             self.usage_modal.scroll(delta);
             return None;
         }
-        let pos = Position::new(column, row);
+        if self.search_modal.is_open() {
+            self.search_modal.scroll(delta);
+            return None;
+        }
+        if self.scroll_surface_at(Position::new(column, row), delta) {
+            return None;
+        }
+        let zone = self.zone_at(row, column)?.zone;
+        self.scroll_zone(zone, delta);
+        Some(zone)
+    }
+
+    /// A float or picker under {pos} takes the scroll, so it does not leak to
+    /// the zone behind it.
+    fn scroll_surface_at(&mut self, pos: Position, delta: i32) -> bool {
         if self.float_mgr.is_open() && self.float_mgr.contains(pos) {
             self.float_mgr.scroll(delta);
-            return None;
+            return true;
         }
         macro_rules! try_picker {
             ($picker:expr) => {
@@ -1327,16 +1360,17 @@ impl App {
                     if $picker.contains(pos) {
                         $picker.scroll(delta);
                     }
-                    return None;
+                    return true;
                 }
             };
         }
-        try_picker!(self.rewind_picker);
-        try_picker!(self.model_picker);
         try_picker!(self.file_picker);
-        let zone = self.zone_at(row, column)?.zone;
-        self.scroll_zone(zone, delta);
-        Some(zone)
+        try_picker!(self.rewind_picker);
+        try_picker!(self.theme_picker);
+        try_picker!(self.model_picker);
+        try_picker!(self.login_picker);
+        try_picker!(self.mcp_picker);
+        false
     }
 
     fn handle_ctrl(&mut self, key: KeyEvent) -> Option<Vec<Action>> {
@@ -1391,10 +1425,9 @@ impl App {
     }
 
     /// The first holder of the keyboard, in [`KeyboardOwner`] order, answers
-    /// the key. The plan form passes `<Tab>` on to the next holder. The chat
-    /// answers `<C-t>` in plan mode between turns, and the keys its command
-    /// palette takes when no other owner holds the keyboard. For every other
-    /// key this returns `None`, leaving it to the rest of [`Self::handle_key`].
+    /// the key. The chat answers the keys its command palette takes when no
+    /// other owner holds the keyboard. Every other key returns `None`,
+    /// leaving it to the rest of [`Self::handle_key`].
     fn dispatch_overlay(
         &mut self,
         key: KeyEvent,
@@ -1601,8 +1634,9 @@ impl App {
 
     /// Ctrl keys pass the palette by, as they always did: `Ctrl+C` closes it
     /// and the rest belong to the input box and the built-in bindings. So does
-    /// every key while the chat input is not what the keys reach: the `<Tab>` a
-    /// plan form hands on must not complete a `/` command hidden behind it.
+    /// every key while the chat input does not hold the keyboard, and ↑/↓ over
+    /// an untouched recall, or a recalled command would trap the history walk
+    /// in the palette it opens.
     ///
     /// The command an Enter would run is checked first, the way
     /// `maki.api.run_command` checks it, see [`send_refusal`], also for the
@@ -1614,6 +1648,9 @@ impl App {
         caller: Option<&PluginReach>,
     ) -> PaletteKey {
         if !self.input_focused() || is_ctrl(&key) {
+            return PaletteKey::Passthrough;
+        }
+        if matches!(key.code, KeyCode::Up | KeyCode::Down) && self.input_box.is_untouched_recall() {
             return PaletteKey::Passthrough;
         }
         if key.code == KeyCode::Enter
@@ -1631,8 +1668,11 @@ impl App {
             CommandAction::Consumed => PaletteKey::Swallowed,
             CommandAction::Execute(cmd) => {
                 // Commands act on the session, so the main chat comes to
-                // front. Clear the box first, or the command would stay
-                // behind as the subagent chat's draft.
+                // front. Save the line first, then clear the box, or the
+                // command would stay behind as the subagent chat's draft.
+                if !cmd.args.is_empty() {
+                    self.input_box.remember(cmd.line());
+                }
                 self.input_box.discard();
                 self.set_active_chat(MAIN_CHAT);
                 PaletteKey::Handled(self.execute_command(cmd, 0))
@@ -1756,12 +1796,11 @@ impl App {
     ///    [`Self::update`]. `Ctrl+Z` suspends right here. `Ctrl+C` is not
     ///    answered here: no binding can take it and [`Self::reserved_by_host`]
     ///    skips the global bindings for it, but the modals and a focused
-    ///    window still see it. A permission prompt takes it from a focused
-    ///    float over it, so the prompt can always be denied.
+    ///    window still see it.
     /// 2. [`Self::dispatch_overlay`]: the holder of the keyboard, in
     ///    [`KeyboardOwner`] order, which includes the focused window,
     ///    [`Self::dispatch_focused_window`], and for the chat the `/` command
-    ///    list and `<C-t>` in plan mode between turns.
+    ///    list.
     /// 3. Windows on screen, front first, [`Self::dispatch_on_screen_windows`].
     /// 4. `<Esc>` while the agent runs, which [`Self::reserved_by_host`] keeps
     ///    from the global bindings, so it reaches the cancel in step 6.
@@ -1846,12 +1885,14 @@ impl App {
     }
 
     /// A press no notation names is still spent on the window, see
-    /// [`FloatManager::handle_focused_key`].
+    /// [`FloatManager::handle_focused_key`]. A hidden window keeps the focus,
+    /// so a global binding's `ev.fallback()` must not reach it.
     fn send_to_focused_window(&self, pressed: &Pressed) -> bool {
-        match pressed {
-            Pressed::Key(key, _) => self.float_mgr.handle_focused_key(*key),
-            Pressed::Paste(text) => self.float_mgr.handle_paste(text),
-        }
+        self.float_mgr.focused_on_screen()
+            && match pressed {
+                Pressed::Key(key, _) => self.float_mgr.handle_focused_key(*key),
+                Pressed::Paste(text) => self.float_mgr.handle_paste(text),
+            }
     }
 
     /// Step 3. Only keys reach a window's `keys` claims: a paste goes to a
@@ -2411,8 +2452,8 @@ impl App {
         self.stop_task(&id).into_iter().collect()
     }
 
-    /// `None` means the owner has no [`Overlay`] of its own, as for the plan
-    /// form, the queue focus and the chat. A focused split shares the window
+    /// `None` means the owner has no [`Overlay`] of its own, as for the
+    /// queue focus and the chat. A focused split shares the window
     /// manager with [`KeyboardOwner::FocusedFloat`], which alone lists it so
     /// it is closed and asked once.
     fn overlay(&self, owner: KeyboardOwner) -> Option<&dyn Overlay> {
@@ -2516,6 +2557,7 @@ impl App {
             | self.btw_modal.poll()
             | self.status_bar.poll_branch_update()
             | self.status_bar.clear_expired_hint()
+            | self.command_palette.refresh(&self.input_box.buffer)
             | self.mcp_picker.refresh()
             | self.model_picker.refresh()
             | self.usage_modal.poll(&self.usage_slot)
@@ -2551,10 +2593,8 @@ impl App {
 
     /// What a tab nobody is looking at still owes the frame. Its floats have
     /// to drain, or a plugin writing to a window off screen would lose the
-    /// output, and its plan form too, or a draft in a background tab would
-    /// sit unanswered until the user focused it. So do the replies to a
-    /// Ctrl+B pressed just before the user switched away. Nothing it holds
-    /// was announced this frame, because it never diffed its input, so the
+    /// output. So do the replies to a Ctrl+B pressed just before the user
+    /// switched away. This tab did not diff its input this frame, so the
     /// announcement has to speak when this tab takes focus. It holds no keys:
     /// those left with the focus, see [`Self::hand_typeahead_to`].
     pub fn tick_background(&mut self) {
@@ -2604,33 +2644,37 @@ impl App {
         ])
     }
 
+    /// A chat of this session that can ask Lua to restore its tool bodies.
+    fn new_chat(&self, id: Option<&str>, name: String) -> Chat {
+        let mut chat = Chat::new(
+            self.state.session.id,
+            id,
+            name,
+            self.ui_config.clone(),
+            self.lua_event_handle.clone(),
+        );
+        chat.set_restore_channel(self.restore_event_tx.clone());
+        chat
+    }
+
+    /// Marks the subagent chats of the turn that are still running as ended.
     fn finish_subagents(&mut self, outcome: TaskOutcome, text: &str) {
-        self.retain_resolved_subagents(outcome, text);
-        self.chat_index.clear();
+        for (_, idx) in self.chat_index.drain() {
+            if !self.chats[idx].is_finished() {
+                self.chats[idx].mark_finished(outcome, text);
+            }
+        }
+        self.forget_untasked_parts();
     }
 
     /// Terminalizes every tool left in progress when a turn ends, sparing
     /// shell commands that outlive the agent.
     fn terminalize_turn(&mut self, message: &str) {
-        self.retain_resolved_subagents(TaskOutcome::Error, ERROR_TEXT);
+        self.finish_subagents(TaskOutcome::Error, ERROR_TEXT);
         self.chats[MAIN_CHAT].fail_in_progress_except(message.into(), self.shell.active_ids());
         for chat in self.chats.iter_mut().skip(1).filter(|c| c.plugin.is_none()) {
             chat.fail_in_progress_with_message(message.into());
         }
-    }
-
-    /// Marks unfinished subagent chats as ended and drops them from
-    /// `chat_index`.
-    fn retain_resolved_subagents(&mut self, outcome: TaskOutcome, text: &str) {
-        self.chat_index.retain(|_, &mut sub_idx| {
-            if self.chats[sub_idx].is_finished() {
-                true
-            } else {
-                self.chats[sub_idx].mark_finished(outcome, text);
-                false
-            }
-        });
-        self.forget_untasked_parts();
     }
 
     /// A paste walks the steps of [`Self::handle_key`] as the `<Paste>` key.

@@ -514,7 +514,7 @@ as in `start` and restore, it returns `(nil, err)`.
   - `audiences` (`string[]`) Which model audiences see the tool. Values: "main", "sub", "all". Default: all audiences.
   - `kind` (`string`) Optional grouping label (e.g. "filesystem").
   - `timeout` (`number`) Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
-  - `header` (`function`) Optional. Called before execution, returns a string or BufHandle for the one-line header.
+  - `header` (`function`) Optional. `header(input)` returns a string or Buf for the one-line header, or `{ header = string_or_buf, compact = text }`. The optional `compact` string supplies alternate plain text for live subagent cards. Only its first line is used, trimmed. A blank line falls back to the regular header.
   - `restore` (`function`) Optional. Called to re-render a previous tool result. Receives `(tool_name, input, output, ctx)`.
   - `start` (`function`) Optional. Called when the tool call starts, before the handler runs.
   - `describe` (`function`) Optional. Returns a custom description string for the current context.
@@ -815,6 +815,10 @@ tool does not exist. For Lua-registered tools the returned table also
 includes `header` and `restore` handle functions (wrapped so they never
 throw).
 
+`header(input)` returns the first line as a list of spans, or nil. Pass
+`header(input, { compact = true })` for the compact text as a single
+span, or the regular spans if the tool supplies no compact text.
+
 `tool_search` and MCP tools (`server__tool` names) never enter the
 registry. For them the table holds only `name`, `header`, and the
 `format` ("plain" or "markdown") of the standalone call, enough for a
@@ -945,6 +949,11 @@ name the session now running or focused. What each event adds:
   request fires it as well, with the summary as `data.message`. Nothing
   marks it as a summary, and it fires even when the summary comes back
   empty and no `"CompactionDone"` follows. For cost, read `"TurnEnd"`.
+  `data.usage` has the same four token fields as `"TurnEnd"`, for this
+  response only. `data.duration_ms` is how long the request behind it took,
+  without failed attempts or the waits between them. `data.ttft_ms` counts
+  from the same start to the first output, and is absent when nothing was
+  streamed. Tokens per second is `output_tokens / (duration_ms - ttft_ms)`.
 - `"AutoCompacting"`: `data.context_size` and `data.context_window` at
   trigger time.
 - `"CompactionDone"`: `data.context_size_before`,
@@ -1831,6 +1840,24 @@ the next `/reload`. Under `maki -p` and ACP there is no live chat
 session, so opening one fails with "session not live". The
 [maki.agent](#maki-agent) overview has a full monitor.
 
+`fork` opens a side agent that already knows a live chat. It starts from
+the chat's messages and system prompt, and sends the chat's own tool array
+with them, so it reads the chat's prompt cache instead of paying for the
+transcript again. The chat itself never changes.
+A fork of a chat in plan mode is in plan mode too.
+
+So a fork lists every tool of the chat, but it may run only those its
+`audience` can use, narrowed by `only`, and MCP tools only with
+`mcp = true`. Any other call is refused. Tell the fork in its prompt what
+it may use, so it does not waste a turn on the rest. The plugin pays only
+for what may run, so with `only = {}` the tools cost nothing.
+
+A chat that sent nothing since it was resumed has no cache to share, and
+`local_tools` or another `model_spec` miss it. The fork still works, but it
+pays full price for the transcript and lists only what it may run.
+Leave `thinking` out too: on Anthropic, a setting other than the chat's
+drops the cached messages.
+
 **Parameters:**
 
 - `{ctx}` (`LuaCtx|table`) Agent context, or `opts` when called without one.
@@ -1840,9 +1867,17 @@ session, so opening one fails with "session not live". The
     session has ended.
   - `scope` (`string?`) only without a ctx: `"task"` (default) or
     `"session"`, see above.
-  - `checkpoint` (`userdata?`) continue the conversation saved by `Session:checkpoint()`.
-    Requires `session_read`. Tools and permissions still come from the new session.
-  - `model_spec` (`string?`) model spec string to use instead of the parent model.
+  - `checkpoint` (`userdata?`) continue the conversation saved by `Session:checkpoint()`
+    or `maki.agent.load_checkpoint`. Requires `session_read`. Tools and
+    permissions still come from the new session.
+  - `fork` (`string?`) id of a live chat session to start from, see above.
+    Requires `session_read`. Cannot be combined with `checkpoint`, `tools`
+    or `system`, since the chat brings its own.
+  - `only` (`string[]?`) only with `fork`: names of the tools it may run.
+    `{}` means none. Default: every tool `audience` can use. MCP tools
+    follow `mcp` instead.
+  - `model_spec` (`string?`) model spec string to use instead of the parent model. Naming the parent's own model keeps the parent's resolved model, cap included.
+    A `fork` defaults to the model its chat last ran on.
   - `system` (`string?`) system prompt. Defaults to empty.
   - `tools` (`table?`) tool definitions array (from `maki.agent.tools()`).
   - `local_tools` (`table?`) map of `name -> spec` for Lua-backed tools. Each spec
@@ -1855,7 +1890,8 @@ session, so opening one fails with "session not live". The
   - `audience` (`string?`) tool audience for capability gating. Default: `"general_sub"`.
   - `mcp` (`boolean?`) give the session MCP tools. Their definitions are
     injected each turn (deferred behind `tool_search`), so do not put MCP
-    definitions in `tools`. Default: `false`.
+    definitions in `tools`. A `fork` lists the chat's MCP tools either way,
+    and this lets it call them. Default: `false`.
   - `thinking` (`string|integer?`) thinking mode: `"off"`, `"adaptive"`, an
     effort level (`"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`,
     `"max"`), or a budget integer (token count). Inherits the parent
@@ -1879,6 +1915,12 @@ if err then error(err) end
 local result, prompt_err = sess:prompt("Summarize this file.")
 sess:close()
 if prompt_err then error(prompt_err) end
+
+-- Ask about a live chat on its warm cache, with no tools to run.
+local side, fork_err = maki.agent.session(ctx, { fork = id, only = {} })
+if fork_err then error(fork_err) end
+local answer = side:prompt("Answer from this chat only: why sqlite?")
+side:close()
 ```
 
 ---
@@ -1918,6 +1960,36 @@ for _, s in ipairs(maki.agent.list({ session = id })) do
 end
 ```
 
+---
+
+### `maki.agent.load_checkpoint()` {#maki-agent-load_checkpoint}
+
+```lua
+maki.agent.load_checkpoint({path})
+```
+
+Read a conversation a session kept with `Session:save_to()`, in this process
+or an earlier one, to pass as `checkpoint` to `maki.agent.session`. Requires
+`fs_read` and `session_read`.
+
+**Parameters:**
+
+- `{path}` (`string`) The file given to `Session:save_to()`.
+
+**Returns:** (`userdata?`, `string?`) A checkpoint, or `(nil, err)` when the file is
+missing, unreadable or holds no messages.
+
+**Example:**
+
+```lua
+local saved, err = maki.agent.load_checkpoint(path)
+if not saved then return nil, err end
+local sess, open_err = maki.agent.session(ctx, { checkpoint = saved })
+if not sess then return nil, open_err end
+local _, save_err = sess:save_to(path)
+if save_err then maki.log.warn(save_err) end
+```
+
 
 ## maki.agent.Session {#maki-agent-Session}
 
@@ -1945,38 +2017,48 @@ loop runs to completion, calling tools as needed. Conversation history is
 kept across calls, so you can have a multi-turn conversation.
 
 The returned table has fields: `text` (string), `duration_ms` (integer),
-`input_tokens` (integer), `output_tokens` (integer). `text` is an empty
-string when the subagent produced no text block (e.g. it only called
-tools).
+`input_tokens` (integer), `output_tokens` (integer),
+`cache_read_input_tokens` (integer), `cache_creation_input_tokens`
+(integer). `input_tokens` counts every input token, cached ones included.
+`text` is an empty string when the subagent produced no text block (e.g.
+it only called tools). `stats` counts this session's own work since it
+opened, even without a view: `turns` (completed model responses),
+`tool_calls` (completed calls, including errors), and
+`failed_tool_calls`. A new session starts at zero, even when opened from
+a checkpoint or a fork.
 
 A tool call the user moves to the background (Ctrl+B in the session's tab)
 keeps the prompt waiting. When the call finishes, the subagent gets its
 result and runs another turn, and `text` is that last turn's. Closing the
 session, or the end of the task that opened it, stops such calls.
 
-With `view`, maki draws a live card of the run into that buffer, in the
-same marks as the chat's own tool rows. It shows the newest steps of the
-run in the order they happened: each tool call, and the first line of each
-text the model wrote, cut with an ellipsis when it is too long. A call shows
-once it starts, not while the model still writes its input. Before the
-first step the card shows `thinking`, and a retry shows under the steps
-while it lasts. A call or a wait that runs 10 seconds or more shows how
-long it has run. Each line is cut to 72 columns, so it fits one row even
-inside a batch. Show the card on the tool call's row with
-`ctx:live_buf()`. Make the buffer with `maki.ui.buf({ scratch = true })`,
-so the row stays empty until the card has something to show. Pass the same
-buffer to the next prompt to keep its steps. Every run leaves its last
-frame in the buffer, a failed or cancelled one with its unfinished calls
-marked cancelled. So return the answer as the tool reply's `body`: it
-takes the row over from the card in one step.
+`view` draws recent steps into a buffer. Use a scratch buffer and pass
+it to `ctx:live_buf()` to show it on a tool row. Reuse the buffer across
+prompts to keep recent steps. While the prompt runs, clicks expand steps
+unless the buffer has its own click handler. Return `false` from that
+handler to let the view handle the click. The final frame stays until
+you replace it, for example with the tool result's `body`.
+
+`on_event` observes this prompt's own activity, with or without a view.
+It receives a table for each event in order. It must not yield. An error
+disables the callback for the rest of the prompt. Event fields by `kind`:
+
+- `tool_start`: `tool_id`, `tool`.
+- `tool_done`: `tool_id`, `tool`, `is_error`. A rejected call can finish
+  without a start.
+- `turn_complete`: `input_tokens`, `output_tokens`, `context_size` (if
+  known), `context_window`. Fires before the response's tools run.
+- `retry`: `attempt`.
 
 **Parameters:**
 
 - `{message}` (`string`) User message to send.
 - `{opts?}` (`table?`) Optional fields:
+  - `on_event` (`function?`) observe tool calls, model turns and retries.
   - `view` (`Buf?`) buffer from `maki.ui.buf` to draw the live card into.
-  - `lines` (`integer?`) lines the card shows, shared by the steps and the
-    line for a wait. Clamped to 1 to 12. Default: 3.
+  - `lines` (`integer?`) steps the card shows, shared with the line for a
+    wait. The top row and an open step's details come on top. Clamped to 1
+    to 12. Default: 3.
 
 **Returns:** (`table?`, `string?`) Result table on success, or `(nil, err)` on
 failure. A run cut short after streaming some text hands you both: the
@@ -1989,7 +2071,13 @@ it runs in. Every later prompt answers the same.
 **Example:**
 
 ```lua
-local r, err = sess:prompt("What files are in this project?")
+local r, err = sess:prompt("What files are in this project?", {
+  on_event = function(ev)
+    if ev.kind == "tool_done" and ev.is_error then
+      maki.log.warn(ev.tool .. " failed")
+    end
+  end,
+})
 if err then error(err) end
 print(r.text)
 print(r.input_tokens .. " input, " .. r.output_tokens .. " output tokens")
@@ -2058,6 +2146,42 @@ messages and their request prefix, not the running agent or its tools.
 
 ---
 
+### `Session:save_to()` {#Session-save_to}
+
+```lua
+Session:save_to({path})
+```
+
+Keep the conversation in a file while the session runs. The file is
+rewritten after every round and once more at `:close()`, so a process that
+dies mid-run leaves the finished rounds, except possibly the newest one.
+Read it back with `maki.agent.load_checkpoint`. Requires `fs_write`.
+
+Call it before the first prompt. A session opened from a `checkpoint` has
+its messages on disk once this returns. A failed write never stops the
+session, and later rounds try again. A second call moves on to a new file.
+
+**Parameters:**
+
+- `{path}` (`string`) File to write. Only this call creates its missing parent
+  directories, so one removed later stays gone.
+
+**Returns:** (`true?`, `string?`) `true`, or nil and an error, also when the session
+has ended.
+
+**Example:**
+
+```lua
+local sess, err = maki.agent.session(ctx, { tools = tools })
+if not sess then error(err) end
+local _, save_err = sess:save_to(maki.fs.joinpath(dir, sess:id() .. ".json"))
+if save_err then maki.log.warn(save_err) end
+local r, prompt_err = sess:prompt("Find the bug.")
+sess:close()
+```
+
+---
+
 ### `Session:close()` {#Session-close}
 
 ```lua
@@ -2075,10 +2199,12 @@ Close cancels a running prompt before waiting to flush its history. That
 prompt returns `"session closed"` and any partial text.
 
 {result} tells headless clients how the subagent ended and what it found.
+On an error the subagent's tab ends on `reason`, so leave out what its
+transcript already shows. Without one it ends on `llm_output`.
 
 **Parameters:**
 
-- `{result?}` (`table?`) `{ llm_output, is_error }`, the shape a tool handler returns.
+- `{result?}` (`table?`) `{ llm_output, is_error, reason? }`, the shape a tool handler returns, plus the reason.
 
 ---
 
@@ -2697,6 +2823,9 @@ Requires the `run` [plugin permission](#plugin-permissions).
   - `stdout` (`string|false?`) append stdout to this path, or `false` to
     discard it.
   - `stderr` (`string|false?`) same for stderr; both may name one path.
+  - `stdin` (`string?`) `"pipe"` to write to the job with `chansend`.
+    Defaults to `"null"`, no input. Neovim defaults to `"pipe"`, but a
+    job that reads an open pipe with no data hangs.
   - `scope` (`string|table?`) job lifetime. `"task"` (default) ends the job
     with the current call. `"plugin"` keeps it alive until the plugin
     unloads or reloads. `{ session = "<id>" }` keeps it alive until that
@@ -2952,6 +3081,78 @@ local id = maki.fn.jobfind("log-tail")
 if not id then
   id = maki.fn.jobstart("tail -F /tmp/log", { name = "log-tail", scope = "plugin" })
 end
+```
+
+---
+
+### `maki.fn.chansend()` {#maki-fn-chansend}
+
+```lua
+maki.fn.chansend({job_id}, {data})
+```
+
+Write {data} to job {job_id}'s stdin. Start the job with `stdin = "pipe"`.
+Unlike `vim.fn.chansend`, an error returns nil and a message instead of 0.
+List items use newline separators. A newline inside an item becomes NUL.
+The final item has no newline suffix.
+
+Each call is written whole, so two calls never mix. `chansend` never
+yields: data the job has not read yet waits in a queue. Once about 16 MiB
+waits, the queue is full, and `chansend` returns nil and an error and
+queues nothing. Send it again after the job reads.
+
+You can call it in a `maki.async.on_cancel` hook. Give the job a `plugin`
+or `session` scope for that, because a task job is killed with its task.
+
+The job's output still arrives as lines, also when you send raw bytes.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{job_id}` (`integer`) Job id returned by `jobstart`.
+- `{data}` (`string|integer|table`) Text to write, a number, or a list of
+  strings and numbers.
+
+**Returns:** (`integer?`, `string?`) Bytes accepted, or nil and an error.
+
+**Example:**
+
+```lua
+local id = maki.fn.jobstart({ "cat" }, { stdin = "pipe" })
+maki.fn.chansend(id, "hello\n")
+maki.fn.chanclose(id, "stdin")
+maki.fn.jobwait(id)
+```
+
+---
+
+### `maki.fn.chanclose()` {#maki-fn-chanclose}
+
+```lua
+maki.fn.chanclose({job_id}, {stream})
+```
+
+Close job {job_id}'s stdin, so the job reads end of file once it has read
+what `chansend` queued. Like `vim.fn.chanclose`, but only for the
+`"stdin"` stream: without a stream, Neovim closes every stream, while this
+closes stdin. The {stream} argument is kept, so a call written for Neovim
+works unchanged. A later `chansend` answers the no-pipe error.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{job_id}` (`integer`) Job id returned by `jobstart`.
+- `{stream}` (`string?`) `"stdin"`, which is also the default. Any other
+  stream throws.
+
+**Returns:** (`integer?`, `string?`) `1`, as Neovim returns, or nil and an error.
+
+**Example:**
+
+```lua
+maki.fn.chanclose(id, "stdin")
 ```
 
 ---
@@ -4140,7 +4341,9 @@ assert(errs == nil)
 
 ## maki.json.SchemaValidator {#maki-json-SchemaValidator}
 
-A compiled JSON Schema validator. Create one with `maki.json.schema_validator()` and reuse it to validate many values without recompiling the schema each time.
+A compiled JSON Schema validator. Create one with
+`maki.json.schema_validator()` and reuse it to validate many values
+without recompiling the schema each time.
 
 ---
 
@@ -4150,7 +4353,9 @@ A compiled JSON Schema validator. Create one with `maki.json.schema_validator()`
 SchemaValidator:validate({value})
 ```
 
-Check {value} against the compiled schema. Returns nil when the value is valid. When validation fails, returns a list of human-readable error strings.
+Check {value} against the compiled schema. Returns nil when the value is
+valid. When validation fails, returns a list of human-readable error
+strings.
 
 **Parameters:**
 
@@ -4163,7 +4368,7 @@ Check {value} against the compiled schema. Returns nil when the value is valid. 
 ```lua
 local errs = validator:validate({ name = 123 })
 if errs then
-for _, msg in ipairs(errs) do print(msg) end
+  for _, msg in ipairs(errs) do print(msg) end
 end
 ```
 
@@ -5232,8 +5437,8 @@ A hook fails by returning `nil, err`, with `err` from `ctx.get_json` or
 - `replay_reasoning` (`boolean`) Sends past assistant reasoning back as
   `reasoning` input items, so a follow-up keeps what the model
   worked out earlier. Only `codec = "openai-responses"` accepts
-  it, and only a provider that takes plaintext reasoning back
-  should set it. Defaults to `false`.
+  it. Set it when the provider takes reasoning back, plaintext or
+  encrypted. Defaults to `false`.
 - `models` (`table`) Static model rows, read once at registration. They
   describe models and add to the runtime list. See
   [model rows](/docs/providers/#model-rows).
@@ -8416,12 +8621,16 @@ local win = maki.ui.open_win(buf, {
 maki.ui.set_status_hint({spans}, {opts?})
 ```
 
-Shows your plugin's key hints in the status bar. Other plugins' hints are not affected. By default the hints show in every tab, even when set from a tool call. With `opts.session` they show only in that session's tab, replacing your every-tab hints there, and are cleared when the session leaves the tab.
+Shows your plugin's key hints in the status bar. Other plugins' hints are
+not affected. By default the hints show in every tab, even when set from a
+tool call. With `opts.session` they show only in that session's tab,
+replacing your every-tab hints there, and are cleared when the session
+leaves the tab.
 
 **Parameters:**
 
 - `{spans}` (`table|nil`) Sequence of {key, label} pairs, e.g. `{{"q", "quit"}, {"j", "down"}}`. nil clears your hints for `opts.session`, or all your hints if `opts.session` is not set.
-- `{opts}` (`table?`) `session` (string): id of the session whose tab shows the hints, e.g. `ev.data.session_id` or `ctx:session_id()`. Default: every tab.
+- `{opts?}` (`table?`) `session` (string): id of the session whose tab shows the hints, e.g. `ev.data.session_id` or `ctx:session_id()`. Default: every tab.
 
 **Example:**
 
@@ -9229,7 +9438,9 @@ Registers an event handler on the buffer.
 
 Supported events:
 - "click": fires when the user clicks a line. The handler receives
-  a click-event table and may yield or mutate the buffer.
+  a click-event table and may yield or mutate the buffer. Return `false`
+  to pass the click to the default handler, if any. A `Session:prompt()`
+  view uses this to expand a step. Any other return handles the click.
 - "change": fires synchronously after every mutation (`line`,
   `lines`, `set_lines`). Must not yield.
 
@@ -9718,7 +9929,8 @@ M.EMPTY_OLD_STRING = "old_string must not be empty"
 -- one of the error constants above. The third result is true when the
 -- replaced span was matched by `context_aware`, the only fallback that
 -- forgives differing lines, so callers can warn about an edit made
--- against a file the model no longer saw correctly.
+-- against a file the model no longer saw correctly. The fourth is how many
+-- spans it replaced.
 function M.replace(content, old_string, new_string, replace_all)
 ```
 
@@ -10094,11 +10306,15 @@ function Toast.show(text: unknown, opts: Opts?)
 -- with notes only the model reads: how to resume the task, and why it ran in
 -- the foreground. The line after them says why the task ended.
 ToolView.RESUME_LEAD = "After the problem clears, call task with "
+
+-- The cut may be the user's own Esc, so the model has to wait for them.
+ToolView.CUT_RESUME_LEAD = "If the user asks to continue, call task with "
 ToolView.FOREGROUND_LEAD = "[Could not start in the background ("
 
 -- A subagent someone stopped on purpose (Esc in its tab, `/tasks`,
 -- `task_stop`) did not fail, and batch draws it as stopped.
 ToolView.STOPPED_LEAD = "sub-agent stopped by "
+function ToolView.is_resume_hint(line: string): boolean
 
 -- The reason a task's reply gives, past the model's notes, and the lines
 -- that follow it.
@@ -10111,8 +10327,9 @@ function ToolView.line_nr_fmt(max_line_nr: number): string
 
 -- opts: max_lines (default 80) shown while collapsed, keep "head"|"tail"
 -- (default "tail"), max_expand_lines (default 2000) kept for expansion,
--- max_line_bytes (optional) per-line byte cap. Lines are stored already cut,
--- so a run of huge lines costs no more than short ones while kept for expansion.
+-- max_line_bytes (optional) per-line byte cap, footer (optional) lines shown
+-- last, folded or not. Lines are stored already cut, so a run of huge lines
+-- costs no more than short ones while kept for expansion.
 -- With max_lines 0 only the set_header lines show until a click expands the
 -- view. The UI puts the line count in the tool header, so the row still says
 -- how much is hidden.

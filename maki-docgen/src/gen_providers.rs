@@ -94,7 +94,7 @@ Sources rank by how sure they are to describe the exact model you asked for:
 
 A curated row is checked against the provider's own pricing page, so it wins for the id it names. For a relative it loses to models.dev, because a rate nobody checked against the id you typed is only a guess.
 
-A `context_window` in `providers.toml` beats all of these. See [window size](/docs/context/#window-size).
+A `context_window` in `providers.toml`, or under [`provider.models`](/docs/configuration/#provider-models) in `maki.setup`, beats all of these. See [window size](/docs/context/#window-size).
 
 New models start at the **medium** tier until you assign one in the picker."#;
 
@@ -103,14 +103,12 @@ fn providers_toml_section() -> String {
     let mut plan_examples = String::new();
     let mut builtins: Vec<_> = maki_config::providers::all_builtins();
     builtins.sort_by_key(|b| b.slug);
-    let mut wrote_example = false;
     for b in builtins {
         let Some(plans) = b.plans.filter(|p| p.len() > 1) else {
             continue;
         };
-        if !wrote_example {
+        if plan_examples.is_empty() {
             let _ = writeln!(plan_examples, "```toml");
-            wrote_example = true;
         } else {
             let _ = writeln!(plan_examples);
         }
@@ -133,7 +131,7 @@ fn providers_toml_section() -> String {
             let _ = writeln!(plan_rows, "| {} | `{key}` | {detail} |", b.display_name);
         }
     }
-    if wrote_example {
+    if !plan_examples.is_empty() {
         let _ = writeln!(plan_examples, "```");
     }
 
@@ -222,9 +220,9 @@ supports_vision = false
 | `context_window` | u32 | discovered | The model's window in tokens, above or below the discovered one. Ollama and llama.cpp ignore it |
 | `max_output_tokens` | u32 | protocol default | Max completion tokens |
 | `supports_tool_examples` | bool | protocol default | |
-| `supports_thinking` | bool | protocol default | |
-| `requires_thinking` | bool | false | For APIs that reject requests with thinking disabled. Implies `supports_thinking` and raises thinking to minimal effort when off (including compaction). On generic `openai` entries without `thinking_fields` its only wire effect is that the `disabled` block is never sent |
-| `thinking_fields` | table | unset | How this model spells each thinking mode on the wire. The only thinking control on generic `openai` entries, and it implies `supports_thinking` |
+| `supports_thinking` | bool | protocol default | On generic `openai` entries, `true` also sends the effort as `reasoning_effort` |
+| `requires_thinking` | bool | false | For APIs that reject requests with thinking disabled. Implies `supports_thinking` and raises thinking to minimal effort when off (including compaction). On generic `openai` entries without `thinking_fields` it also sends the effort, as `supports_thinking = true` does, and the `disabled` block is never sent |
+| `thinking_fields` | table | unset | How this model spells each thinking mode on the wire. On generic `openai` entries it replaces what `supports_thinking = true` sends, and it implies `supports_thinking` |
 | `supports_vision` | bool | protocol default | When false, image input and `view_image` are off |
 | `pricing_input` / `pricing_output` | f64 | 0 | USD per 1M tokens |
 | `pricing_cache_write` / `pricing_cache_read` | f64 | 0 | USD per 1M tokens |
@@ -233,7 +231,9 @@ supports_vision = false
 
 Custom slugs must not reuse a built-in provider name. Maki exits with code 2 at startup if `providers.toml` does not parse or contains an unknown key, so a typo like `api_key_evn` fails there rather than being silently ignored.
 
-Custom `openai`-protocol models control thinking with `thinking_fields`. Each key is a thinking mode, and its JSON fragment merges into the request body. An effort level without a key uses the closest declared level below it, or the lowest declared level if none is below. `off` and `adaptive` need their own keys and never fall back:
+For a custom `openai`-protocol model, `supports_thinking = true` sends the effort as `reasoning_effort`, with the value `low`, `medium` or `high`. A level outside these goes out as the nearest one. Adaptive sends nothing, so the server uses its own default.
+
+If the server uses another field or other values, set `thinking_fields`. Each key is a thinking mode, and its JSON fragment merges into the request body. An effort level without a key uses the closest declared level below it, or the lowest declared level if none is below. `off` and `adaptive` need their own keys and never fall back:
 
 ```toml
 [[my-ollama.models]]
@@ -251,7 +251,7 @@ max = {{ reasoning_effort = "xhigh" }}
 
 A mode you left out sends nothing. The built-in `ollama` slug needs no thinking keys, because it asks Ollama which levels each model takes (see [Ollama](#ollama)). To override that for a model, set `[ollama].base_url` (or `OLLAMA_HOST`) and give `[[ollama.models]]` the thinking keys. Only `supports_thinking`, `requires_thinking` and `thinking_fields` overlay onto a built-in slug. The rest of the entry stays ignored, and startup names the keys it dropped.
 
-Without `thinking_fields`, maki sends `"thinking": {{"type": "disabled"}}` when thinking is off and nothing when it is on. GLM and Kimi gateways need this block to stop reasoning. Declaring `thinking_fields` replaces it, so add an `off` key if your gateway needs one. Some gateways, such as LiteLLM in front of Azure, reject the block. Maki then retries without it, and if the retry works, leaves the block out for that model until restart.
+Without `thinking_fields`, maki sends `"thinking": {{"type": "disabled"}}` when thinking is off. When it is on, maki sends nothing unless the entry has `supports_thinking = true` or `requires_thinking = true`. GLM and Kimi gateways need this block to stop reasoning. Declaring `thinking_fields` replaces it, so add an `off` key if your gateway needs one. Some gateways, such as LiteLLM in front of Azure, reject the block or the effort. Maki then retries without the rejected field, and if the retry works, leaves it out for that model until restart. For the effort this counts per level, so a model that rejects `high` still gets `low`.
 
 You can also create a custom provider interactively with `maki auth login` and choosing the custom option. That writes a starter entry to this file.
 
@@ -304,7 +304,7 @@ like = "deepseek/deepseek-flash"
 like = "anthropic/claude-opus-5"
 ```
 
-A model without a native route goes out as chat completions, and claims thinking only with `supports_thinking = true`. It then sends the effort as chat's `reasoning_effort`, whatever `like` names. A gateway that refuses the field gets one replay without it, and Maki leaves the field out for that model until restart:
+A model without a native route goes out as chat completions, and claims thinking only with `supports_thinking = true`. It then sends the effort as chat's `reasoning_effort`, whatever `like` names. A gateway that refuses the field gets one replay without it, and Maki leaves that level out for that model until restart:
 
 ```toml
 [aperture.overrides.azureai.models."gpt-6.1-sol"]

@@ -5,7 +5,7 @@ use maki_config::providers::{
     resolve_base_url, resolve_protocol,
 };
 use maki_storage::blocking;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tracing::warn;
 
 use super::anthropic::shared;
@@ -20,8 +20,13 @@ use crate::model_registry::{self, DeclaredTiers};
 use crate::provider::{ModelBatch, Provider, ProviderStatus};
 use crate::providers::Timeouts;
 use crate::spec::{ProviderRegistry, ProviderSpec};
+use crate::types::Effort;
 
-pub(crate) const THINKING_FIELD: &str = "thinking";
+const THINKING_FIELD: &str = "thinking";
+const EFFORT_FIELD: &str = "reasoning_effort";
+/// The levels every `reasoning_effort` API knows. The others go out as the
+/// nearest of these.
+const PINNED_LEVELS: [Effort; 3] = [Effort::Low, Effort::Medium, Effort::High];
 
 /// What an `openai` model without `thinking_fields` spells, which is what the
 /// chat path sent before the fields existed. GLM and Kimi style gateways reason
@@ -35,18 +40,38 @@ static UNDECLARED_THINKING_FIELDS: LazyLock<ThinkingFields> = LazyLock::new(|| T
     ..ThinkingFields::default()
 });
 
-/// Only the block maki adds on its own is ours to drop when a gateway refuses
-/// it. Whatever a user or a plugin put there goes out as they wrote it.
-pub(crate) fn carries_undeclared_thinking(model: &Model, body: &Value) -> bool {
-    let undeclared = &*UNDECLARED_THINKING_FIELDS;
-    let maki_sends = undeclared
-        .off
-        .as_ref()
-        .and_then(|off| off.get(THINKING_FIELD));
-    model.thinking_fields.as_deref() == Some(undeclared)
-        && body
-            .get(THINKING_FIELD)
-            .is_some_and(|sent| maki_sends == Some(sent))
+/// What an `openai` model sends when its entry says that it thinks, with
+/// `supports_thinking` or `requires_thinking`, and no more. Without the effort
+/// the server falls back to its own default, so the level the user picked would
+/// vanish without a trace.
+static PINNED_THINKING_FIELDS: LazyLock<ThinkingFields> = LazyLock::new(|| ThinkingFields {
+    levels: PINNED_LEVELS
+        .into_iter()
+        .map(|level| {
+            let effort = Value::from(level.as_str());
+            (level, Map::from_iter([(EFFORT_FIELD.to_owned(), effort)]))
+        })
+        .collect(),
+    ..UNDECLARED_THINKING_FIELDS.clone()
+});
+
+/// The thinking field in `body` that maki added on its own, which is ours to
+/// drop when a gateway refuses it. Whatever a user or a plugin put there goes
+/// out as they wrote it.
+pub(crate) fn undeclared_thinking_key(model: &Model, body: &Value) -> Option<&'static str> {
+    let fields = model.thinking_fields.as_deref()?;
+    if fields != &*UNDECLARED_THINKING_FIELDS && fields != &*PINNED_THINKING_FIELDS {
+        return None;
+    }
+    [THINKING_FIELD, EFFORT_FIELD].into_iter().find(|key| {
+        body.get(key).is_some_and(|sent| {
+            fields
+                .off
+                .iter()
+                .chain(fields.levels.values())
+                .any(|fragment| fragment.get(*key) == Some(sent))
+        })
+    })
 }
 
 /// Built-in and plugin slugs win in `from_spec` and `create`, so every custom
@@ -91,7 +116,6 @@ fn create_from(
     timeouts: Timeouts,
 ) -> Result<Box<dyn Provider>, AgentError> {
     let protocol = def.protocol.ok_or_else(|| unknown_provider(slug))?;
-    let api_key_env = resolve_api_key_env(slug, Some(def));
     let resolved = ResolvedAuth::bearer(slug, pool.current())?
         .with_base_url(resolve_base_url(slug, Some(def)));
     let auth = Arc::new(Mutex::new(resolved));
@@ -100,10 +124,7 @@ fn create_from(
     // `auth.base_url`, which outranks anything the config could carry here, so
     // restating it would be the same string twice. The slug is what matters,
     // since that is how the compat layer finds `<SLUG>_BASE_URL` at all.
-    let options = CodecOptions {
-        api_key_env: api_key_env.into(),
-        ..CodecOptions::new(protocol, slug.to_owned())
-    };
+    let options = CodecOptions::new(protocol, slug.to_owned());
     Ok(super::codec::build(options, auth, timeouts))
 }
 
@@ -219,6 +240,7 @@ fn model_from_def(
     } else {
         FactSource::Default
     };
+    let pinned_thinking = row.supports_thinking == Some(true) || row.requires_thinking;
     // Resolved here rather than left to `Model::supports_thinking`, which would
     // reach the same spec through `custom::base_spec` and so re-read
     // providers.toml on every call, and would answer from whatever the builtin
@@ -242,7 +264,11 @@ fn model_from_def(
             );
             None
         }
-        None if def.protocol == Some(Protocol::Openai) => Some(UNDECLARED_THINKING_FIELDS.clone()),
+        None if def.protocol == Some(Protocol::Openai) => Some(if pinned_thinking {
+            PINNED_THINKING_FIELDS.clone()
+        } else {
+            UNDECLARED_THINKING_FIELDS.clone()
+        }),
         None => None,
     };
     // A subsidised provider (Claude Max via cliproxy) rarely quotes its own
@@ -487,13 +513,34 @@ async fn probe(
     def: &ProviderDef,
     provider: Result<Box<dyn Provider>, AgentError>,
 ) -> Result<Vec<String>, AgentError> {
-    let mut models = provider?.list_models().await?;
-    overlay_declared_tiers(def, &mut models);
-    model_registry::set_known_models(slug, models.clone());
+    let models = remember_listing(slug, def, provider?.as_ref()).await?;
     Ok(models
         .into_iter()
         .map(|m| format!("{slug}/{}", m.id))
         .collect())
+}
+
+/// A headless session never runs [`discover_models`], so it asks here for the
+/// one entry it talks to. Only an entry with `discover_models` is listed, like
+/// at startup.
+pub(crate) async fn discover_entry(slug: &str, provider: &dyn Provider) -> Result<(), AgentError> {
+    let owned = slug.to_owned();
+    let def = blocking(move || ProvidersConfig::load_or_default().providers.remove(&owned)).await;
+    match def.filter(|def| def.discover_models && def.protocol.is_some()) {
+        Some(def) => remember_listing(slug, &def, provider).await.map(drop),
+        None => Ok(()),
+    }
+}
+
+async fn remember_listing(
+    slug: &str,
+    def: &ProviderDef,
+    provider: &dyn Provider,
+) -> Result<Vec<ModelInfo>, AgentError> {
+    let mut models = provider.list_models().await?;
+    overlay_declared_tiers(def, &mut models);
+    model_registry::set_known_models(slug, models.clone());
+    Ok(models)
 }
 
 /// Discovery via the openai compat layer never reports tiers, so stored models
@@ -513,7 +560,7 @@ mod tests {
     use std::collections::BTreeMap;
     use tokio::sync::mpsc::unbounded_channel;
 
-    use maki_storage::sessions::Effort::High;
+    use maki_storage::sessions::Effort::{High, Low, Max, Minimal};
     use test_case::test_case;
 
     use super::super::bearer_value;
@@ -525,6 +572,8 @@ mod tests {
 
     const FIELDS_MODEL: &str =
         r#"{"id":"m","thinking_fields":{"high":{"reasoning_effort":"xhigh"}}}"#;
+    const PINNED_MODEL: &str = r#"{"id":"m","supports_thinking":true}"#;
+    const PINNED_FIELDS_MODEL: &str = r#"{"id":"m","supports_thinking":true,"thinking_fields":{"high":{"reasoning_effort":"xhigh"}}}"#;
     const STARTUP_TIERS: [ModelTier; 2] = [ModelTier::Strong, ModelTier::Medium];
     const PROBED_SLUG: &str = "probed-gw";
     const PROBED_KEY: &str = "sk-probed";
@@ -824,12 +873,21 @@ mod tests {
     /// A custom `openai` entry is the one place a user can hand us a model
     /// with its own thinking words, so the declaration has to reach the body.
     /// A model that declares nothing keeps the v0.5.5 body: the disabled block
-    /// when off, nothing when on. Declaring fields replaces that wholesale, so
-    /// a mode left out sends nothing.
+    /// when off, nothing when on. `supports_thinking = true` adds the effort.
+    /// Declaring fields replaces both wholesale, so a mode left out sends
+    /// nothing.
     #[test_case(r#"{"id":"m"}"#, ThinkingConfig::Off, json!({"model": "m", "thinking": {"type": "disabled"}}) ; "undeclared_off_sends_disabled")]
     #[test_case(r#"{"id":"m"}"#, ThinkingConfig::Effort(High), json!({"model": "m"}) ; "undeclared_effort_sends_nothing")]
     #[test_case(r#"{"id":"m"}"#, ThinkingConfig::Adaptive, json!({"model": "m"}) ; "undeclared_adaptive_sends_nothing")]
     #[test_case(r#"{"id":"m"}"#, ThinkingConfig::Budget(4096), json!({"model": "m"}) ; "undeclared_budget_sends_nothing")]
+    #[test_case(PINNED_MODEL, ThinkingConfig::Off, json!({"model": "m", "thinking": {"type": "disabled"}}) ; "pinned_off_sends_disabled")]
+    #[test_case(PINNED_MODEL, ThinkingConfig::Effort(Low), json!({"model": "m", "reasoning_effort": "low"}) ; "pinned_effort_is_sent")]
+    #[test_case(PINNED_MODEL, ThinkingConfig::Effort(Minimal), json!({"model": "m", "reasoning_effort": "low"}) ; "pinned_minimal_rises_to_the_lowest_level")]
+    #[test_case(PINNED_MODEL, ThinkingConfig::Effort(Max), json!({"model": "m", "reasoning_effort": "high"}) ; "pinned_max_drops_to_the_highest_level")]
+    #[test_case(PINNED_MODEL, ThinkingConfig::Adaptive, json!({"model": "m"}) ; "pinned_adaptive_leaves_it_to_the_server")]
+    #[test_case(r#"{"id":"m","supports_thinking":false}"#, ThinkingConfig::Effort(High), json!({"model": "m"}) ; "no_thinking_sends_nothing")]
+    #[test_case(r#"{"id":"m","requires_thinking":true}"#, ThinkingConfig::Effort(High), json!({"model": "m", "reasoning_effort": "high"}) ; "required_thinking_sends_the_effort")]
+    #[test_case(PINNED_FIELDS_MODEL, ThinkingConfig::Effort(High), json!({"model": "m", "reasoning_effort": "xhigh"}) ; "declared_fields_outrank_the_pin")]
     #[test_case(FIELDS_MODEL, ThinkingConfig::Effort(High), json!({"model": "m", "reasoning_effort": "xhigh"}) ; "declared_level_merges")]
     #[test_case(FIELDS_MODEL, ThinkingConfig::Off, json!({"model": "m"}) ; "declared_without_off_sends_nothing")]
     fn custom_openai_chat_thinking_body(
@@ -870,6 +928,28 @@ mod tests {
         400,
         r#"{"error":{"message":"litellm.UnsupportedParamsError: azure does not support parameters: ['thinking'], for model=gpt-5.6-terra.","code":"400"}}"#,
     );
+    const EFFORT_REFUSAL: Canned = Canned::json(
+        400,
+        r#"{"error":{"message":"unsupported parameter: reasoning_effort","type":"invalid_request_error"}}"#,
+    );
+    const XAI_REFUSAL: Canned = Canned::json(
+        400,
+        r#"{"code":"Client specified an invalid argument","error":"Model grok-4 does not support parameter reasoningEffort."}"#,
+    );
+    const STREAMED_REFUSAL: Canned = Canned::sse(
+        "data: {\"error\":{\"message\":\"unsupported parameter: reasoning_effort\"}}\n\n",
+    );
+    const BROKEN_STREAM: Canned = Canned::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"error\":{\"message\":\"upstream broke\"}}\n\n",
+    );
+    const HIGH_REFUSAL: Canned = Canned::json(
+        400,
+        r#"{"error":{"message":"Unsupported value: 'high'","param":"reasoning_effort"}}"#,
+    );
+    const RESPONSES_HIGH_REFUSAL: Canned = Canned::json(
+        400,
+        r#"{"error":{"message":"Unsupported value: 'high'","param":"reasoning.effort"}}"#,
+    );
     const UNRELATED_REFUSAL: Canned = Canned::json(
         400,
         r#"{"error":{"message":"messages.0: thinking is not allowed in a user turn"}}"#,
@@ -888,10 +968,17 @@ mod tests {
 
     impl Gateway {
         fn serve(thinking_fields: Value, script: &'static [Canned]) -> Self {
+            Self::serve_model(
+                json!({"id": GATEWAY_MODEL, "thinking_fields": thinking_fields}),
+                script,
+            )
+        }
+
+        fn serve_model(model: Value, script: &'static [Canned]) -> Self {
             let (base_url, requests) = serve(script);
             let def: ProviderDef = serde_json::from_value(json!({
                 "protocol": "openai",
-                "models": [{"id": GATEWAY_MODEL, "thinking_fields": thinking_fields}],
+                "models": [model],
             }))
             .unwrap();
             let auth = ResolvedAuth::new(GATEWAY_SLUG, Vec::new())
@@ -909,6 +996,10 @@ mod tests {
         }
 
         async fn ask(&self) -> Result<StreamResponse, AgentError> {
+            self.ask_with(ThinkingConfig::Off).await
+        }
+
+        async fn ask_with(&self, thinking: ThinkingConfig) -> Result<StreamResponse, AgentError> {
             let (tx, _rx) = unbounded_channel();
             self.provider
                 .stream_message(
@@ -917,18 +1008,25 @@ mod tests {
                     "",
                     &json!([]),
                     &tx,
-                    RequestOptions::default(),
+                    RequestOptions {
+                        thinking,
+                        ..Default::default()
+                    },
                     None,
                 )
                 .await
         }
 
         fn sent_thinking(&self) -> Vec<bool> {
+            self.sent(THINKING_FIELD)
+        }
+
+        fn sent(&self, field: &str) -> Vec<bool> {
             self.requests
                 .lock()
                 .unwrap()
                 .iter()
-                .map(|request| request.json().get(THINKING_FIELD).is_some())
+                .map(|request| request.json().get(field).is_some())
                 .collect()
         }
     }
@@ -953,6 +1051,77 @@ mod tests {
         assert!(gateway.ask().await.is_err());
         assert!(gateway.ask().await.is_ok());
         assert_eq!(gateway.sent_thinking(), [true, false, true, false]);
+    }
+
+    /// `supports_thinking = true` was accepted and sent nothing before, so an
+    /// entry that has it must keep working on a gateway that takes no effort.
+    #[test_case(&[XAI_REFUSAL, ANSWER, ANSWER] ; "worded_its_own_way")]
+    #[test_case(&[STREAMED_REFUSAL, ANSWER, ANSWER] ; "inside_the_stream")]
+    #[tokio::test]
+    async fn a_refused_pinned_effort_is_dropped_and_remembered(script: &'static [Canned]) {
+        let gateway = Gateway::serve_model(
+            json!({"id": GATEWAY_MODEL, "supports_thinking": true}),
+            script,
+        );
+
+        assert!(gateway.ask_with(ThinkingConfig::Effort(Low)).await.is_ok());
+        assert!(gateway.ask_with(ThinkingConfig::Effort(Low)).await.is_ok());
+        assert_eq!(gateway.sent(EFFORT_FIELD), [true, false, false]);
+    }
+
+    /// The user already sees the first half, so a replay would show it twice.
+    #[tokio::test]
+    async fn a_stream_that_breaks_halfway_is_not_replayed() {
+        const SCRIPT: &[Canned] = &[BROKEN_STREAM, ANSWER];
+        let gateway = Gateway::serve(Value::Null, SCRIPT);
+
+        assert!(gateway.ask().await.is_err());
+        assert_eq!(gateway.sent_thinking(), [true]);
+    }
+
+    /// LiteLLM in front of Azure refuses the block and takes the effort, so one
+    /// refusal must not cost the other field.
+    #[test_case(LITELLM_REFUSAL, [ThinkingConfig::Off, ThinkingConfig::Effort(Low)], [THINKING_FIELD, EFFORT_FIELD] ; "block_refused_effort_still_sent")]
+    #[test_case(EFFORT_REFUSAL, [ThinkingConfig::Effort(Low), ThinkingConfig::Off], [EFFORT_FIELD, THINKING_FIELD] ; "effort_refused_block_still_sent")]
+    #[tokio::test]
+    async fn a_refusal_is_remembered_for_its_field_only(
+        refusal: Canned,
+        [refused_mode, taken_mode]: [ThinkingConfig; 2],
+        [refused, taken]: [&str; 2],
+    ) {
+        let script = Vec::leak(vec![refusal, ANSWER, ANSWER, ANSWER]);
+        let gateway = Gateway::serve_model(
+            json!({"id": GATEWAY_MODEL, "supports_thinking": true}),
+            script,
+        );
+
+        for mode in [refused_mode, taken_mode, refused_mode] {
+            assert!(gateway.ask_with(mode).await.is_ok());
+        }
+        assert_eq!(gateway.sent(refused), [true, false, false, false]);
+        assert_eq!(gateway.sent(taken), [false, false, true, false]);
+    }
+
+    /// A refused `high` must not silently cost the user `low` as well.
+    #[test_case(HIGH_REFUSAL ; "chat_spelling")]
+    #[test_case(RESPONSES_HIGH_REFUSAL ; "responses_spelling")]
+    #[tokio::test]
+    async fn a_refused_level_leaves_the_others(refusal: Canned) {
+        let script = Vec::leak(vec![refusal, ANSWER, ANSWER, ANSWER]);
+        let gateway = Gateway::serve_model(
+            json!({"id": GATEWAY_MODEL, "supports_thinking": true}),
+            script,
+        );
+
+        for level in [High, Low, High] {
+            assert!(
+                gateway
+                    .ask_with(ThinkingConfig::Effort(level))
+                    .await
+                    .is_ok()
+            );
+        }
+        assert_eq!(gateway.sent(EFFORT_FIELD), [true, false, true, false]);
     }
 
     #[tokio::test]

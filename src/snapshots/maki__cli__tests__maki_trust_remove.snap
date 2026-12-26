@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 Remove a stored project trust decision
 
-Usage: maki trust remove [PATH]
+Usage: maki-sini trust remove [PATH]
 
 Arguments:
   [PATH]

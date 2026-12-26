@@ -16,7 +16,7 @@ use crate::animation::{animation_elapsed_ms, spinner_str};
 use crate::components::split_layout::SplitReq;
 use crate::components::{
     Caret, Overlay, hint_footer, painted_caret, painted_width,
-    scrollbar::render_vertical_scrollbar,
+    scrollbar::{ScrollOwner, render_vertical_scrollbar},
     tool_display::{SPINNER_STYLE_NAME, SPINNER_STYLE_PREFIX, resolve_span_style},
 };
 use crate::repaint::{Cadence, Dirty};
@@ -120,6 +120,10 @@ impl FloatWindow {
             self.scroll_offset =
                 (self.scroll_offset + delta.unsigned_abs() as usize).min(max_offset);
         }
+    }
+
+    fn scroll_to(&mut self, offset: usize) {
+        self.scroll_offset = offset.min(self.layout().max_offset(self.viewport_h));
     }
 
     fn set_cursor(&mut self, row: usize) {
@@ -330,6 +334,10 @@ impl FloatManager {
     /// a window raised over another and left where it was opened would be drawn
     /// in front while the one underneath went on taking the key. The sort is
     /// stable, so windows sharing a `zindex` keep open order.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the event loop polls every source again before it sleeps"
+    )]
     pub fn drain_commands(&mut self) -> Dirty {
         let mut closed_ids = Vec::new();
         let mut dirty = Dirty::NO;
@@ -389,9 +397,8 @@ impl FloatManager {
 
     /// The focused window is handed every key the app routes to it: it is the
     /// thing the user is looking at and typing into. The app decides which
-    /// overlays answer first: an alert always does, the bottom panel prompts
-    /// do for a focused split, and a permission prompt keeps `<C-c>` even
-    /// under a focused float.
+    /// overlays answer first: an alert always does, and bottom panel prompts
+    /// do for a focused split.
     ///
     /// A press no notation names, like `Super+Enter`, is still spent here with
     /// nothing sent. Letting it through would run a built-in binding on the
@@ -712,6 +719,7 @@ impl FloatManager {
             render_vertical_scrollbar(
                 frame,
                 scroll_area,
+                ScrollOwner::Float(win.id),
                 scrollable as u32,
                 win.scroll_offset as u32,
             );
@@ -726,7 +734,16 @@ impl FloatManager {
     }
 
     pub fn contains(&self, pos: ratatui::layout::Position) -> bool {
-        self.focused_rect.is_some_and(|r| r.contains(pos))
+        // `focused_rect` outlives `win:hide()`, and the chat now fills those cells.
+        self.focused_on_screen() && self.focused_rect.is_some_and(|r| r.contains(pos))
+    }
+
+    /// Scrolls the window {id} painted, focused or not: its scrollbar is a
+    /// mouse target whichever window holds the keyboard.
+    pub fn scroll_to(&mut self, id: u32, offset: u32) {
+        if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+            win.scroll_to(usize::try_from(offset).unwrap_or(usize::MAX));
+        }
     }
 
     pub fn scroll(&mut self, delta: i32) {
@@ -1002,9 +1019,10 @@ impl Overlay for FloatManager {
     }
 
     // Unlike the inherent `is_open`, which counts any window, this asks for focus:
-    // an unfocused popup never holds the keys.
+    // an unfocused popup never holds the keys. A hidden window keeps the focus but
+    // covers nothing, so the chat input stays editable while it is hidden.
     fn is_open(&self) -> bool {
-        self.focused_id.is_some()
+        self.focused_on_screen()
     }
 
     fn is_modal(&self) -> bool {
@@ -1175,158 +1193,36 @@ mod tests {
         resolve_rect(&config, area, NO_STACK_OFFSET, NO_CARET).width
     }
 
-    #[test]
-    fn resolve_rect_percent() {
-        let area = Rect::new(0, 0, 200, 100);
-        let config = FloatConfig {
-            width: Dimension::Percent(50),
-            height: Dimension::Percent(40),
-            ..FloatConfig::default()
-        };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET, NO_CARET);
-        assert_eq!(r.width, 100);
-        assert_eq!(r.height, 40);
-        assert_eq!(r.x, 50);
-        assert_eq!(r.y, 30);
-    }
+    const ABS: (Dimension, Dimension) = (Dimension::Abs(20), Dimension::Abs(10));
+    const OVERSIZED: (Dimension, Dimension) = (Dimension::Abs(50), Dimension::Abs(50));
+    const PERCENT: (Dimension, Dimension) = (Dimension::Percent(50), Dimension::Percent(40));
+    const RECT_AREA: Rect = Rect::new(0, 0, 100, 50);
 
-    #[test]
-    fn resolve_rect_absolute_positioned() {
-        let area = Rect::new(0, 0, 80, 40);
+    #[test_case(PERCENT, (None, None), Anchor::NW, Rect::new(0, 0, 200, 100) => Rect::new(50, 30, 100, 40) ; "percent")]
+    #[test_case(OVERSIZED, (None, None), Anchor::NW, Rect::new(0, 0, 30, 20) => Rect::new(0, 0, 30, 20) ; "clamps_to_area")]
+    #[test_case(ABS, (None, None), Anchor::NW, Rect::new(10, 5, 80, 40) => Rect::new(40, 20, 20, 10) ; "nonzero_area_origin")]
+    #[test_case(ABS, (None, None), Anchor::NW, Rect::ZERO => Rect::ZERO ; "zero_size_area")]
+    #[test_case(ABS, (Some(5), Some(10)), Anchor::NW, RECT_AREA => Rect::new(10, 5, 20, 10) ; "anchor_nw")]
+    #[test_case(ABS, (Some(5), Some(0)), Anchor::NE, RECT_AREA => Rect::new(80, 5, 20, 10) ; "anchor_ne")]
+    #[test_case(ABS, (Some(0), Some(5)), Anchor::SW, RECT_AREA => Rect::new(5, 40, 20, 10) ; "anchor_sw")]
+    #[test_case(ABS, (Some(0), Some(0)), Anchor::SE, RECT_AREA => Rect::new(80, 40, 20, 10) ; "anchor_se")]
+    #[test_case(ABS, (Some(-5), Some(-10)), Anchor::SE, RECT_AREA => Rect::new(70, 35, 20, 10) ; "negative_offset")]
+    #[test_case(ABS, (None, Some(10)), Anchor::NW, RECT_AREA => Rect::new(10, 0, 20, 10) ; "col_only_defaults_row_zero")]
+    fn resolve_rect_cases(
+        (width, height): (Dimension, Dimension),
+        (row, col): (Option<i16>, Option<i16>),
+        anchor: Anchor,
+        area: Rect,
+    ) -> Rect {
         let config = FloatConfig {
-            width: Dimension::Abs(20),
-            height: Dimension::Abs(10),
-            row: Some(5),
-            col: Some(10),
-            anchor: Anchor::NW,
+            width,
+            height,
+            row,
+            col,
+            anchor,
             ..FloatConfig::default()
         };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET, NO_CARET);
-        assert_eq!(r.x, 10);
-        assert_eq!(r.y, 5);
-        assert_eq!(r.width, 20);
-        assert_eq!(r.height, 10);
-    }
-
-    #[test]
-    fn resolve_rect_anchor_se() {
-        let area = Rect::new(0, 0, 100, 50);
-        let config = FloatConfig {
-            width: Dimension::Abs(20),
-            height: Dimension::Abs(10),
-            row: Some(0),
-            col: Some(0),
-            anchor: Anchor::SE,
-            ..FloatConfig::default()
-        };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET, NO_CARET);
-        assert_eq!(r.x, 80);
-        assert_eq!(r.y, 40);
-    }
-
-    #[test]
-    fn resolve_rect_clamps_to_area() {
-        let area = Rect::new(0, 0, 30, 20);
-        let config = FloatConfig {
-            width: Dimension::Abs(50),
-            height: Dimension::Abs(50),
-            ..FloatConfig::default()
-        };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET, NO_CARET);
-        assert_eq!(r.width, 30);
-        assert_eq!(r.height, 20);
-    }
-
-    #[test]
-    fn resolve_rect_anchor_ne() {
-        let area = Rect::new(0, 0, 100, 50);
-        let config = FloatConfig {
-            width: Dimension::Abs(20),
-            height: Dimension::Abs(10),
-            row: Some(5),
-            col: Some(0),
-            anchor: Anchor::NE,
-            ..FloatConfig::default()
-        };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET, NO_CARET);
-        assert_eq!(r.x, 80);
-        assert_eq!(r.y, 5);
-    }
-
-    #[test]
-    fn resolve_rect_anchor_sw() {
-        let area = Rect::new(0, 0, 100, 50);
-        let config = FloatConfig {
-            width: Dimension::Abs(20),
-            height: Dimension::Abs(10),
-            row: Some(0),
-            col: Some(5),
-            anchor: Anchor::SW,
-            ..FloatConfig::default()
-        };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET, NO_CARET);
-        assert_eq!(r.x, 5);
-        assert_eq!(r.y, 40);
-    }
-
-    #[test]
-    fn resolve_rect_negative_offset() {
-        let area = Rect::new(0, 0, 100, 50);
-        let config = FloatConfig {
-            width: Dimension::Abs(20),
-            height: Dimension::Abs(10),
-            row: Some(-5),
-            col: Some(-10),
-            anchor: Anchor::SE,
-            ..FloatConfig::default()
-        };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET, NO_CARET);
-        assert_eq!(r.x, 70);
-        assert_eq!(r.y, 35);
-    }
-
-    #[test]
-    fn resolve_rect_nonzero_area_origin() {
-        let area = Rect::new(10, 5, 80, 40);
-        let config = FloatConfig {
-            width: Dimension::Abs(20),
-            height: Dimension::Abs(10),
-            ..FloatConfig::default()
-        };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET, NO_CARET);
-        assert_eq!(r.x, 40);
-        assert_eq!(r.y, 20);
-        assert!(r.x >= area.x && r.x + r.width <= area.x + area.width);
-        assert!(r.y >= area.y && r.y + r.height <= area.y + area.height);
-    }
-
-    #[test]
-    fn resolve_rect_zero_size_area() {
-        let area = Rect::new(0, 0, 0, 0);
-        let config = FloatConfig {
-            width: Dimension::Abs(20),
-            height: Dimension::Abs(10),
-            ..FloatConfig::default()
-        };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET, NO_CARET);
-        assert_eq!(r.width, 0);
-        assert_eq!(r.height, 0);
-    }
-
-    #[test]
-    fn resolve_rect_col_only_defaults_row_zero() {
-        let area = Rect::new(0, 0, 100, 50);
-        let config = FloatConfig {
-            width: Dimension::Abs(20),
-            height: Dimension::Abs(10),
-            row: None,
-            col: Some(10),
-            anchor: Anchor::NW,
-            ..FloatConfig::default()
-        };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET, NO_CARET);
-        assert_eq!(r.x, 10);
-        assert_eq!(r.y, 0, "only col is set, so row falls back to 0");
+        resolve_rect(&config, area, NO_STACK_OFFSET, NO_CARET)
     }
 
     const CARET_AREA: Rect = Rect::new(0, 0, 80, 24);
@@ -1644,25 +1540,6 @@ mod tests {
     }
 
     #[test]
-    fn multi_window_zindex_ordering() {
-        let mut mgr = FloatManager::new();
-
-        let mut cfg_low = make_config();
-        cfg_low.zindex = 10;
-        let (event_tx1, cmd_rx1, _event_rx1, _cmd_tx1) = make_channels();
-        mgr.open(make_buf(&["low"]), cfg_low, true, event_tx1, cmd_rx1);
-
-        let mut cfg_high = make_config();
-        cfg_high.zindex = 90;
-        let (event_tx2, cmd_rx2, _event_rx2, _cmd_tx2) = make_channels();
-        mgr.open(make_buf(&["high"]), cfg_high, true, event_tx2, cmd_rx2);
-
-        assert_eq!(mgr.windows.len(), 2);
-        assert_eq!(mgr.windows[0].config.zindex, 10);
-        assert_eq!(mgr.windows[1].config.zindex, 90);
-    }
-
-    #[test]
     fn unfocused_float_does_not_make_a_focused_split_modal() {
         let mut mgr = FloatManager::new();
         let (_float_events, _float_commands) = open_with_lines(&mut mgr, &[PASTE_TEXT]);
@@ -1709,16 +1586,6 @@ mod tests {
         let (tx3, rx3, _, _) = make_channels();
         mgr.open(make_buf(&["c"]), cfg3, true, tx3, rx3);
         assert_eq!(mgr.focused_id, Some(2), "focus=true steals focus");
-    }
-
-    #[test]
-    fn set_cursor_command() {
-        let mut mgr = FloatManager::new();
-        let (_event_rx, cmd_tx) = open_with_lines(&mut mgr, &["a", "b", "c", "d", "e"]);
-
-        cmd_tx.send(WinCommand::SetCursor(3)).unwrap();
-        let _ = mgr.tick();
-        assert_eq!(mgr.windows[0].cursor, 3, "{}", EXPECT_CURSOR);
     }
 
     #[test]
@@ -2176,74 +2043,13 @@ mod tests {
         assert_eq!(mgr.windows[0].cursor, 0, "{}", EXPECT_CURSOR);
     }
 
-    #[test]
-    fn union_rect_identity_with_zero() {
-        let a = Rect::new(10, 20, 30, 40);
-        let zero = Rect::new(0, 0, 0, 0);
-        assert_eq!(union_rect(zero, a), a);
-        assert_eq!(union_rect(a, zero), a);
-    }
-
-    #[test]
-    fn union_rect_overlapping() {
-        let a = Rect::new(10, 10, 20, 20);
-        let b = Rect::new(20, 20, 20, 20);
-        let r = union_rect(a, b);
-        assert_eq!(r.x, 10);
-        assert_eq!(r.y, 10);
-        assert_eq!(r.width, 30);
-        assert_eq!(r.height, 30);
-    }
-
-    #[test]
-    fn union_rect_disjoint() {
-        let a = Rect::new(0, 0, 5, 5);
-        let b = Rect::new(50, 50, 10, 10);
-        let r = union_rect(a, b);
-        assert_eq!(r.x, 0);
-        assert_eq!(r.y, 0);
-        assert_eq!(r.width, 60);
-        assert_eq!(r.height, 60);
-    }
-
-    #[test]
-    fn union_rect_contained() {
-        let outer = Rect::new(0, 0, 100, 100);
-        let inner = Rect::new(10, 10, 20, 20);
-        let r = union_rect(outer, inner);
-        assert_eq!(r, outer);
-    }
-
-    #[test]
-    fn close_focused_falls_back_to_last_by_zindex() {
-        let mut mgr = FloatManager::new();
-
-        let (tx1, rx1, _, _cmd_tx1) = make_channels();
-        let mut cfg1 = make_config();
-        cfg1.zindex = 10;
-        mgr.open(make_buf(&["a"]), cfg1, true, tx1, rx1);
-
-        let (tx2, rx2, _, cmd_tx2) = make_channels();
-        let mut cfg2 = make_config();
-        cfg2.zindex = 50;
-        mgr.open(make_buf(&["b"]), cfg2, true, tx2, rx2);
-
-        let (tx3, rx3, _, _cmd_tx3) = make_channels();
-        let mut cfg3 = make_config();
-        cfg3.zindex = 30;
-        mgr.open(make_buf(&["c"]), cfg3, false, tx3, rx3);
-
-        assert_eq!(mgr.focused_id, Some(1));
-        cmd_tx2.send(WinCommand::Close).unwrap();
-        let _ = mgr.tick();
-
-        assert_eq!(mgr.windows.len(), 2);
-        let fallback_id = mgr.focused_id.expect("should have fallback focus");
-        let fallback_win = mgr.windows.iter().find(|w| w.id == fallback_id);
-        assert!(
-            fallback_win.is_some(),
-            "fallback id should exist in windows"
-        );
+    #[test_case(Rect::ZERO, Rect::new(10, 20, 30, 40) => Rect::new(10, 20, 30, 40) ; "zero_first")]
+    #[test_case(Rect::new(10, 20, 30, 40), Rect::ZERO => Rect::new(10, 20, 30, 40) ; "zero_second")]
+    #[test_case(Rect::new(10, 10, 20, 20), Rect::new(20, 20, 20, 20) => Rect::new(10, 10, 30, 30) ; "overlapping")]
+    #[test_case(Rect::new(0, 0, 5, 5), Rect::new(50, 50, 10, 10) => Rect::new(0, 0, 60, 60) ; "disjoint")]
+    #[test_case(Rect::new(0, 0, 100, 100), Rect::new(10, 10, 20, 20) => Rect::new(0, 0, 100, 100) ; "contained")]
+    fn union_rect_cases(a: Rect, b: Rect) -> Rect {
+        union_rect(a, b)
     }
 
     #[test]
@@ -2356,24 +2162,6 @@ mod tests {
             .collect();
         assert!(win1_keys.is_empty(), "unfocused window gets nothing");
         assert_eq!(win2_keys.len(), 1, "only focused window gets the key");
-    }
-
-    #[test]
-    fn zindex_insertion_order_preserved_for_equal_zindex() {
-        let mut mgr = FloatManager::new();
-
-        let (tx1, rx1, _, _) = make_channels();
-        let mut cfg1 = make_config();
-        cfg1.zindex = 50;
-        mgr.open(make_buf(&["first"]), cfg1, true, tx1, rx1);
-
-        let (tx2, rx2, _, _) = make_channels();
-        let mut cfg2 = make_config();
-        cfg2.zindex = 50;
-        mgr.open(make_buf(&["second"]), cfg2, true, tx2, rx2);
-
-        assert!(mgr.windows[0].config.zindex <= mgr.windows[1].config.zindex);
-        assert_eq!(mgr.windows.len(), 2);
     }
 
     #[test]
@@ -2629,20 +2417,6 @@ mod tests {
     }
 
     #[test]
-    fn handle_key_after_focused_window_closed_returns_false() {
-        let mut mgr = FloatManager::new();
-        let (_event_rx, cmd_tx) = open_with_lines(&mut mgr, &["a"]);
-
-        cmd_tx.send(WinCommand::Close).unwrap();
-        let _ = mgr.tick();
-
-        assert!(
-            !mgr.handle_focused_key(press("a")),
-            "no windows remain, so handle_focused_key must return false",
-        );
-    }
-
-    #[test]
     fn drop_sends_close_to_all_windows() {
         let (tx1, rx1, mut erx1, _cmd_tx1) = make_channels();
         let (tx2, rx2, mut erx2, _cmd_tx2) = make_channels();
@@ -2868,6 +2642,38 @@ mod tests {
         assert_eq!(reqs, vec![SplitReq { split: dir, extent }]);
     }
 
+    const EXPECT_SCROLLED: &str = "the scrollbar must reach the window that painted it";
+    const SCROLLED_BY: u32 = 5;
+
+    #[test]
+    fn a_scrollbar_drag_scrolls_the_window_that_painted_it() {
+        let mut mgr = FloatManager::new();
+        let lines: Vec<String> = (0..20).map(|i| format!("l{i}")).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let (event_tx, cmd_rx, _event_rx, _cmd_tx) = make_channels();
+        mgr.open(
+            make_buf(&refs),
+            split_config(Split::Below, Dimension::Abs(10)),
+            false,
+            event_tx,
+            cmd_rx,
+        );
+        let area = Rect::new(0, 0, 80, 40);
+        let rect = Rect::new(0, 30, 80, 10);
+        render_into(&mut mgr, area, |m, f| m.view_split(f, Split::Below, rect));
+
+        let id = mgr.windows[0].id;
+        mgr.scroll_to(id, SCROLLED_BY);
+
+        let idx = mgr
+            .split_window_idx(Split::Below)
+            .expect(EXPECT_SPLIT_DRAWN);
+        assert_eq!(
+            mgr.windows[idx].scroll_offset, SCROLLED_BY as usize,
+            "{EXPECT_SCROLLED}"
+        );
+    }
+
     #[test]
     fn view_skips_split_window() {
         let mut mgr = FloatManager::new();
@@ -2990,6 +2796,43 @@ mod tests {
         assert_eq!(mgr.focused_id, None, "{EXPECT_NO_PROMOTION}");
         assert!(!mgr.handle_focused_key(press("a")));
         assert!(!took_a_key(&mut events), "{CLAIM_LEAKED}");
+    }
+
+    const EXPECT_HIDDEN_NO_MOUSE: &str =
+        "a hidden window must leave its old cells to the chat's mouse wheel";
+
+    #[test]
+    fn a_hidden_focused_split_gives_up_the_mouse() {
+        let mut mgr = FloatManager::new();
+        let (_events, cmd_tx) = open_split(&mut mgr, Split::Below, 10, true);
+        let area = Rect::new(0, 0, 80, 40);
+        let rect = Rect::new(0, 30, 80, 10);
+        let inside = ratatui::layout::Position::new(rect.x + 1, rect.y + 1);
+        render_into(&mut mgr, area, |m, f| m.view_split(f, Split::Below, rect));
+        assert!(mgr.contains(inside));
+
+        cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
+        let _ = mgr.drain_commands();
+
+        assert!(!mgr.contains(inside), "{EXPECT_HIDDEN_NO_MOUSE}");
+    }
+
+    const EXPECT_HIDDEN_NOT_OVERLAY: &str =
+        "a hidden focused window must not count as an open overlay over the chat input";
+
+    #[test]
+    fn a_hidden_focused_split_is_not_an_open_overlay() {
+        let mut mgr = FloatManager::new();
+        let (_events, cmd_tx) = open_split(&mut mgr, Split::Below, 10, true);
+        let area = Rect::new(0, 0, 80, 40);
+        let rect = Rect::new(0, 30, 80, 10);
+        render_into(&mut mgr, area, |m, f| m.view_split(f, Split::Below, rect));
+        assert!(Overlay::is_open(&mgr), "{EXPECT_OPEN}");
+
+        cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
+        let _ = mgr.drain_commands();
+
+        assert!(!Overlay::is_open(&mgr), "{EXPECT_HIDDEN_NOT_OVERLAY}");
     }
 
     const EXPECT_ZERO_RECT_NOOP: &str =

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use crate::app::tasks::{BackgroundMoves, TaskClock, TaskOutcome, tab_ending};
+use crate::app::tasks::{BackgroundMoves, TaskClock, TaskOutcome, TaskParent, tab_ending};
 use crate::chat::{Chat, DONE_TEXT, history_to_display};
 use crate::components::command::PROMPT_NEEDS;
 use crate::components::input::{COMMAND_PREFIX, sent_text};
@@ -33,6 +33,7 @@ const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
 pub(super) const FORK_TITLE_PREFIX: &str = "fork of ";
 pub(super) const FORK_EMPTY_MSG: &str = "Nothing to fork, the copy would be empty";
 const FORK_FAILED_MSG: &str = "Fork failed";
+const HELD_PROMPT_GAP: &str = "\n\n";
 
 /// What `App::checkpoint` last handed to the writer: which session, how far
 /// along it was, and when. The id is part of it because a session swapped into
@@ -83,10 +84,29 @@ fn unknown_writer(writers: StoredWriters) -> PluginReach {
 
 /// The one content check. `App::checkpoint` saves a session only when this
 /// holds, and the shutdown report asks the same question, so the report and the
-/// disk never disagree. A draft, a queue or plan mode used to count too, and
+/// disk never disagree. A draft or a queue used to count too, and
 /// every tab that had one showed up in the picker as another empty session.
 pub(crate) fn session_has_content(session: &AppSession) -> bool {
     !session.messages().is_empty()
+}
+
+pub(super) fn tool_ids(message: &Message) -> Vec<String> {
+    message
+        .tool_uses()
+        .map(|(id, _, _)| id.to_owned())
+        .collect()
+}
+
+fn running_ids(chats: &[Chat]) -> Vec<String> {
+    chats[MAIN_CHAT + 1..]
+        .iter()
+        .filter(|chat| !chat.is_finished())
+        .flat_map(|chat| {
+            let task = chat.task_id().map(|id| &**id);
+            task.into_iter().chain(chat.tool_ids())
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Cuts the transcript right before `turn_index` and returns what is left of
@@ -99,8 +119,19 @@ fn truncate_to_turn(session: &mut AppSession, turn_index: usize, context_size: u
     // turn measures it again. An emptied history is a fresh session though,
     // baseline included.
     let baseline = context_size.saturating_sub(estimate_message_tokens(session.messages()));
+    // A task that moved to the background counts as a plugin's too, but it
+    // still goes with its call.
+    let beside: Vec<String> = session
+        .subagents()
+        .iter()
+        .filter(|sa| {
+            let call = sa.parent_call.as_ref().unwrap_or(&sa.tool_use_id);
+            sa.plugin.is_some() && !drops_receipt(session.messages(), turn_index, call)
+        })
+        .map(|sa| sa.tool_use_id.clone())
+        .collect();
     session.truncate_messages(turn_index);
-    session.prune_orphans(|m| m.tool_uses().map(|(id, _, _)| id.to_owned()).collect());
+    session.prune_orphans(beside, tool_ids);
     let kept = estimate_message_tokens(session.messages());
     if kept == 0 { 0 } else { baseline + kept }
 }
@@ -137,8 +168,36 @@ fn moved_outcomes(
         .collect()
 }
 
+impl OpenSession {
+    /// For a session opened at process start. The terminal may have started
+    /// this process with nobody watching, so the prompts still queued wait in
+    /// the input box, after the draft, for someone to press Enter.
+    pub fn hold_queued_prompts(&mut self) {
+        let meta = &mut self.session.meta;
+        if meta.queued_messages.is_empty() {
+            return;
+        }
+        let queued = mem::take(&mut meta.queued_messages);
+        let held: Vec<String> = meta
+            .input_draft
+            .take()
+            .into_iter()
+            .chain(queued)
+            // An image sent alone has no text, and the queue stores only text.
+            .filter(|text| !text.is_empty())
+            .collect();
+        if held.is_empty() {
+            return;
+        }
+        // The gap at the end keeps what was typed while maki starts apart.
+        let text = held.join(HELD_PROMPT_GAP) + HELD_PROMPT_GAP;
+        meta.input_draft_writers = meta.input_draft_writers.or_else(|| turn_writers(&text));
+        meta.input_draft = Some(text);
+    }
+}
+
 impl App {
-    /// Stricter than `session_has_content`. A draft or plan mode is not worth a
+    /// Stricter than `session_has_content`. A draft is not worth a
     /// file, but it is still worth keeping when the picker wants this tab for
     /// another session.
     pub(crate) fn is_blank(&self) -> bool {
@@ -148,6 +207,7 @@ impl App {
             && meta.input_draft.is_none()
             && meta.queued_messages.is_empty()
             && meta.mode == Some(StoredMode::Build)
+            && self.shell.is_idle()
     }
 
     /// The event loop runs this once per frame per session. It syncs whatever
@@ -169,12 +229,14 @@ impl App {
         self.sync_subagents();
         let snapshot = self.shared_history.as_ref().map(|h| h.load_full());
         let meta = self.build_meta();
+        let chats = &self.chats;
         AppSession::checkpoint(
             &mut self.state.session,
             snapshot.as_deref(),
             meta,
             self.state.token_usage,
-            |m| m.tool_uses().map(|(id, _, _)| id.to_owned()).collect(),
+            tool_ids,
+            || running_ids(chats),
         );
 
         if !session_has_content(&self.state.session) {
@@ -237,6 +299,7 @@ impl App {
                 self.recoverable_queue.clone()
             },
             thinking: Some(state.thinking_intent().into()),
+            thinking_explicit: state.thinking_explicit,
             fast: state.fast_intent(),
             workflow: state.workflow,
             yolo: None,
@@ -266,9 +329,11 @@ impl App {
                     thinking: chat.opts.map(|o| o.thinking.into()),
                     fast: chat.opts.is_some_and(|o| o.fast),
                     plugin: chat.plugin.clone(),
+                    parent_call: chat.parent.as_ref().map(|parent| parent.call().to_string()),
                     cost: chat.cost,
                     started_at: chat.clock.as_ref().and_then(TaskClock::started_at),
                     ended_at: chat.clock.as_ref().and_then(TaskClock::ended_at),
+                    error: chat.error_text().map(str::to_owned),
                 })
             })
             .collect();
@@ -288,6 +353,7 @@ impl App {
     pub(super) fn reset_ui_chrome(&mut self) {
         let session = self.state.session.id;
         self.reset_ui_chrome_keeping(|chat| chat.is_live_plugin_task_of(session));
+        self.shell.forget();
     }
 
     /// [`Self::reset_ui_chrome`] that keeps every task tab {keep} accepts, as
@@ -297,14 +363,7 @@ impl App {
         self.set_active_chat(MAIN_CHAT);
         self.chats
             .retain(|chat| chat.task_id().is_some() && keep(chat));
-        let mut main = Chat::new(
-            self.state.session.id,
-            None,
-            "Main".into(),
-            self.ui_config.clone(),
-            self.lua_event_handle.clone(),
-        );
-        main.set_restore_channel(self.restore_event_tx.clone());
+        let main = self.new_chat(None, "Main".into());
         self.chats.insert(MAIN_CHAT, main);
         self.active_chat = MAIN_CHAT;
         self.chat_index.clear();
@@ -331,6 +390,7 @@ impl App {
             self.state.session.messages(),
             self.state.session.tool_outputs(),
             &self.ui_config.tool_output_lines,
+            self.ui_config.clock_format,
         );
         self.main_chat().load_messages(display_msgs);
         let cost = self.state.cost;
@@ -365,21 +425,18 @@ impl App {
                 messages,
                 self.state.session.tool_outputs(),
                 &self.ui_config.tool_output_lines,
+                self.ui_config.clock_format,
             );
             // Plugin tasks are never routed through `chat_index`.
             if sa.plugin.is_none() {
                 self.chat_index
                     .insert(sa.tool_use_id.clone(), self.chats.len());
             }
-            let mut chat = Chat::new(
-                self.state.session.id,
-                Some(&sa.tool_use_id),
-                sa.name,
-                self.ui_config.clone(),
-                self.lua_event_handle.clone(),
-            );
-            chat.set_restore_channel(self.restore_event_tx.clone());
+            let mut chat = self.new_chat(Some(&sa.tool_use_id), sa.name);
             chat.plugin = sa.plugin;
+            chat.parent = sa
+                .parent_call
+                .map(|call| TaskParent::Started(Arc::from(call)));
             chat.cost = sa.cost;
             chat.model_id = sa.model;
             chat.opts = sa.thinking.map(|thinking| RequestOptions {
@@ -388,9 +445,12 @@ impl App {
                 ..Default::default()
             });
             chat.load_messages(display);
-            // The session file keeps the transcript but never how it ended,
-            // so a reload admits that instead of guessing.
-            chat.mark_finished(TaskOutcome::Unknown, DONE_TEXT);
+            // The session file says how a task ended only when it failed. For
+            // the rest a reload admits it does not know instead of guessing.
+            match &sa.error {
+                Some(error) => chat.mark_finished(TaskOutcome::Error, error),
+                None => chat.mark_finished(TaskOutcome::Unknown, DONE_TEXT),
+            }
             // After mark_finished, which would stop a still-running clock at
             // the reload instead of the task's end.
             chat.clock = TaskClock::from_unix(sa.started_at, sa.ended_at);
@@ -525,6 +585,10 @@ impl App {
         open.session.meta = SessionMeta {
             mode: Some(self.state.mode.into()),
             thinking: Some(self.state.thinking_intent().into()),
+            // The level arrives from the parent, so its provenance comes with
+            // it. A switch in the new tab must not put a config entry over a
+            // level the user picked one session over.
+            thinking_explicit: self.state.thinking_explicit,
             fast: self.state.fast_intent(),
             workflow: self.state.workflow,
             plan_path: None,
@@ -690,8 +754,11 @@ impl App {
         let dropped: HashSet<Arc<str>> = self
             .chats
             .iter()
+            .filter(|chat| {
+                chat.receipt()
+                    .is_some_and(|call| drops_receipt(messages, entry.turn_index, call))
+            })
             .filter_map(Chat::task_id)
-            .filter(|id| drops_receipt(messages, entry.turn_index, id))
             .cloned()
             .collect();
         let mut actions: Vec<Action> = dropped
@@ -749,7 +816,7 @@ impl App {
     ) -> Vec<Message> {
         let previous = self.state.session.id;
         self.checkpoint_now();
-        self.state = SessionState::from_session(open, model, &self.storage);
+        self.state = SessionState::from_session(open, model, &self.storage, self.session_defaults);
         if previous != self.state.session.id {
             self.lua_event_handle
                 .end_session(previous, SessionEndReason::Load);

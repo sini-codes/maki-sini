@@ -18,6 +18,8 @@ ToolView.STREAM_INTERVAL_MS = 50
 -- with notes only the model reads: how to resume the task, and why it ran in
 -- the foreground. The line after them says why the task ended.
 ToolView.RESUME_LEAD = "After the problem clears, call task with "
+-- The cut may be the user's own Esc, so the model has to wait for them.
+ToolView.CUT_RESUME_LEAD = "If the user asks to continue, call task with "
 ToolView.FOREGROUND_LEAD = "[Could not start in the background ("
 -- A subagent someone stopped on purpose (Esc in its tab, `/tasks`,
 -- `task_stop`) did not fail, and batch draws it as stopped.
@@ -27,16 +29,16 @@ local function starts_with(text: string, lead: string): boolean
   return text:sub(1, #lead) == lead
 end
 
+function ToolView.is_resume_hint(line: string): boolean
+  return starts_with(line, ToolView.RESUME_LEAD) or starts_with(line, ToolView.CUT_RESUME_LEAD)
+end
+
 -- The reason a task's reply gives, past the model's notes, and the lines
 -- that follow it.
 function ToolView.task_reply(output: string): (string, { string })
   local lines = maki.split(output, "\n")
   for i, line in ipairs(lines) do
-    if
-      line:find("%S")
-      and not starts_with(line, ToolView.RESUME_LEAD)
-      and not starts_with(line, ToolView.FOREGROUND_LEAD)
-    then
+    if line:find("%S") and not ToolView.is_resume_hint(line) and not starts_with(line, ToolView.FOREGROUND_LEAD) then
       return line, table.move(lines, i + 1, #lines, 1, {})
     end
   end
@@ -57,6 +59,7 @@ export type Opts = {
   max_line_bytes: number?,
   width: number?,
   flush_interval_ms: number?,
+  footer: { Line }?,
 }
 type Buf = {
   set_lines: (self: Buf, lines: { Line }, opts: { head: number?, expanded: boolean? }?) -> (),
@@ -75,6 +78,7 @@ type Fields = FlushState & {
   max_expand_lines: number,
   max_line_bytes: number?,
   header: { Line },
+  footer: { Line },
   ring: { Line },
   ring_start: number,
   ring_count: number,
@@ -179,8 +183,9 @@ end
 
 -- opts: max_lines (default 80) shown while collapsed, keep "head"|"tail"
 -- (default "tail"), max_expand_lines (default 2000) kept for expansion,
--- max_line_bytes (optional) per-line byte cap. Lines are stored already cut,
--- so a run of huge lines costs no more than short ones while kept for expansion.
+-- max_line_bytes (optional) per-line byte cap, footer (optional) lines shown
+-- last, folded or not. Lines are stored already cut, so a run of huge lines
+-- costs no more than short ones while kept for expansion.
 -- With max_lines 0 only the set_header lines show until a click expands the
 -- view. The UI puts the line count in the tool header, so the row still says
 -- how much is hidden.
@@ -195,6 +200,7 @@ function ToolView.new(buf: Buf, opts: Opts?): ToolView
     flush_pending = false,
     dirty = false,
     header = {},
+    footer = (opts and opts.footer) or {},
     ring = {},
     ring_start = 1,
     ring_count = 0,
@@ -415,6 +421,10 @@ function ToolView.flush(self: ToolView)
     if self.keep == "head" and notice then
       lines[#lines + 1] = truncate_line(notice, self.max_line_bytes)
     end
+  end
+
+  for _, line in ipairs(self.footer) do
+    lines[#lines + 1] = truncate_line(line, self.max_line_bytes)
   end
 
   -- The header says what runs, so a row that moved to the background keeps

@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use maki_agent::{McpConfigErrors, McpSnapshotReader, SnapshotSpan, SpanStyle};
-use maki_config::UiConfig;
+use maki_config::{SessionDefaults, UiConfig};
 use maki_lua::{
     EventHandle, HintReader, InputEdit, InputRule, InputRulesReader, KeymapReader,
     LuaCommandReader, PatternRule, PluginPermissions, PluginReach, Reveal, SyntaxRule, TextEdit,
@@ -73,6 +73,7 @@ pub fn app(storage: StateDir) -> App {
         InputRulesReader::empty(),
         writer,
         UiConfig::default(),
+        SessionDefaults::default(),
         INPUT_HISTORY_SIZE,
         Arc::from([]),
         EventHandle::disconnected_for_test(),

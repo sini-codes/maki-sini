@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use maki_config_macro::{ConfigSection, Merge};
 use maki_storage::paths;
@@ -17,22 +18,47 @@ use thiserror::Error;
 pub const PROJECT_DIR: &str = ".maki";
 const ENV_FILE: &str = ".env";
 
-/// `0` means no global ceiling. A real ceiling is at least one token, and
-/// `into_config` already drops a zero.
-static CONTEXT_CEILING: AtomicU32 = AtomicU32::new(0);
+/// The model settings a loaded `Config` leaves for resolution to read. A
+/// config load installs both halves and a reload replaces them together, so a
+/// load path cannot set the ceiling and forget the table, or the reverse.
+#[derive(Debug, Clone, Default)]
+struct ModelSettings {
+    ceiling: Option<u32>,
+    models: BTreeMap<String, ModelDefaults>,
+}
 
-/// The ceiling model resolution reads. A config load installs it, and a reload
-/// replaces it, so the next resolve sees the file the process is running with.
-pub fn install_context_ceiling(ceiling: Option<u32>) {
-    CONTEXT_CEILING.store(ceiling.unwrap_or(0), Ordering::Relaxed);
+static MODEL_SETTINGS: LazyLock<ArcSwap<ModelSettings>> =
+    LazyLock::new(|| ArcSwap::from_pointee(ModelSettings::default()));
+
+/// Model resolution reads this rather than a `Config`, because
+/// `maki-providers` resolves a model without holding one.
+pub fn install_model_settings(ceiling: Option<u32>, models: BTreeMap<String, ModelDefaults>) {
+    MODEL_SETTINGS.store(Arc::new(ModelSettings { ceiling, models }));
 }
 
 /// The installed global ceiling, `None` when this process has none.
 pub fn context_ceiling() -> Option<u32> {
-    match CONTEXT_CEILING.load(Ordering::Relaxed) {
-        0 => None,
-        window => Some(window),
-    }
+    MODEL_SETTINGS.load().ceiling
+}
+
+/// The `provider.models` entry under `spec`'s own key, `None` when it has none.
+pub fn model_entry(spec: &str) -> Option<ModelDefaults> {
+    MODEL_SETTINGS.load().models.get(spec).cloned()
+}
+
+/// The `provider.models` entry under a provider slug's key.
+pub fn provider_entry(provider: &str) -> Option<ModelDefaults> {
+    MODEL_SETTINGS.load().models.get(provider).cloned()
+}
+
+/// The level `provider.models` pins for `spec`: its own entry first, then the
+/// one for the provider it names. A field an entry leaves out falls through to
+/// the entry below it, the way the window does.
+pub fn model_thinking_default(spec: &str) -> Option<StoredThinking> {
+    let provider = spec.split_once('/').map_or(spec, |(provider, _)| provider);
+    model_entry(spec)
+        .and_then(|entry| entry.thinking)
+        .or_else(|| provider_entry(provider).and_then(|entry| entry.thinking))
 }
 
 pub mod project;
@@ -59,6 +85,8 @@ pub const MAX_SERVER_NAME_LEN: usize = 64;
 
 pub const DEFAULT_MAX_CONTINUATION_TURNS: u32 = 3;
 pub const DEFAULT_COMPACTION_BUFFER: CompactionBuffer = CompactionBuffer::Percent(20);
+/// Off until the kept tail has proven itself. 20k tokens is the size pi keeps.
+pub const DEFAULT_COMPACTION_KEEP_RECENT: u32 = 0;
 /// What one turn asks to generate. A number of maki's own choosing rather than
 /// "whatever the window can spare", because the latter ties the output cap to a
 /// prompt estimate, and an estimate that reads low buys a rejection from every
@@ -483,6 +511,12 @@ pub enum ConfigError {
     },
     #[error("invalid config: always_thinking: {0}")]
     Thinking(#[from] ThinkingParseError),
+    #[error("invalid config: provider.models.{model}.thinking: {source}")]
+    ModelThinking {
+        model: String,
+        #[source]
+        source: ThinkingParseError,
+    },
     #[error(
         "invalid config: plugins.{plugin}: no bundled plugin or installed \
          package is named \"{plugin}\" (available: {valid})"
@@ -555,6 +589,22 @@ impl AlwaysThinking {
     }
 }
 
+/// One `provider.models` entry as written. Its key is a provider slug or a
+/// qualified `provider/model-id` spec.
+#[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq, Merge)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelFileConfig {
+    pub thinking: Option<AlwaysThinking>,
+    pub context_window: Option<u32>,
+}
+
+/// One `provider.models` entry, resolved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelDefaults {
+    pub thinking: Option<StoredThinking>,
+    pub context_window: Option<u32>,
+}
+
 /// The `always_*` knobs that seed a session's own toggles.
 ///
 /// One value, so every entry point that starts a session (TUI, `-p`, the SDK,
@@ -573,14 +623,29 @@ impl SessionDefaults {
     /// opinion" and leaves the session's own toggle alone, so a `/fast` from an
     /// earlier run survives a config that never mentions it.
     ///
-    /// The model is nobody's business here. `RequestOptions::clamped` is the
-    /// single gate for what the model can actually do, and the model can still
-    /// change after this runs.
-    pub fn seed(self, meta: &mut SessionMeta) {
+    /// `spec` picks the level `provider.models` pins for that model, which
+    /// beats `always_thinking` and the level a previous `/thinking` left.
+    /// `RequestOptions::clamped` stays the gate for what the model can honour,
+    /// and the model can still change after this runs.
+    ///
+    /// A level the user picked for the session beats all of it. Seeding can run
+    /// again on a tab that has not spoken yet, so that flag is what keeps a
+    /// config reload from putting an entry over a `/thinking`.
+    /// The level a session on `spec` runs with, or `None` when nothing states
+    /// one. Opening a session and switching the model mid-session both resolve
+    /// through this, so the two cannot disagree about what the config asks for.
+    pub fn thinking_for(&self, spec: &str) -> Option<StoredThinking> {
+        model_thinking_default(spec).or(self.thinking)
+    }
+
+    pub fn seed(self, meta: &mut SessionMeta, spec: &str) {
         meta.fast |= self.fast;
         meta.workflow |= self.workflow;
-        if self.thinking.is_some() {
-            meta.thinking = self.thinking;
+        if meta.thinking_explicit {
+            return;
+        }
+        if let Some(thinking) = self.thinking_for(spec) {
+            meta.thinking = Some(thinking);
         }
     }
 }
@@ -625,6 +690,27 @@ fn merge_plugins(
             entry.enabled = plugin.enabled;
         }
         entry.opts.extend(plugin.opts);
+    }
+}
+
+/// A project file adds its own models beside the global ones, so a project
+/// entry for one model leaves the global ones for the rest alone. An entry for
+/// a key both files set fills in only the fields it names, which is what the
+/// lookup does at runtime, so a project that pins a window for one model keeps
+/// the level the global file gave it.
+fn merge_provider_models(
+    base: &mut Option<BTreeMap<String, ModelFileConfig>>,
+    overlay: Option<BTreeMap<String, ModelFileConfig>>,
+) {
+    let Some(overlay) = overlay else { return };
+    let base = base.get_or_insert_with(BTreeMap::new);
+    for (key, entry) in overlay {
+        match base.get_mut(&key) {
+            Some(current) => current.merge(entry),
+            None => {
+                base.insert(key, entry);
+            }
+        }
     }
 }
 
@@ -744,6 +830,7 @@ pub struct UiFileConfig {
     pub typewriter_ms_per_char: Option<u64>,
     pub mouse_scroll_lines: Option<u32>,
     pub thinking_lines: Option<ThinkingLines>,
+    pub transparent_background: Option<bool>,
     pub theme: Option<ThemePair>,
     pub clock_format: Option<ClockFormat>,
     #[merge(nested_option)]
@@ -857,6 +944,7 @@ pub struct AgentFileConfig {
     pub max_continuation_turns: Option<u32>,
     pub max_turn_output: Option<u32>,
     pub compaction_buffer: Option<CompactionBuffer>,
+    pub compaction_keep_recent: Option<u32>,
     pub compaction_instructions: Option<String>,
     pub post_compaction_instructions: Option<String>,
     pub stale_read_check: Option<bool>,
@@ -878,6 +966,9 @@ pub struct ProviderFileConfig {
     pub retry_max_ms: Option<u64>,
     pub max_retries: Option<u32>,
     pub max_timeout_retries: Option<u32>,
+    /// Per-model settings, keyed by provider slug or qualified spec.
+    #[merge(with = merge_provider_models)]
+    pub models: Option<BTreeMap<String, ModelFileConfig>>,
 }
 
 #[derive(Deserialize, Default, Debug, Merge)]
@@ -1051,6 +1142,12 @@ pub struct UiConfig {
     )]
     pub thinking_lines: ThinkingLines,
 
+    #[config(
+        default = false,
+        desc = "When true, paint the terminal's own background instead of the theme's. Use it when your terminal theme already sets a background you want Maki to blend into"
+    )]
+    pub transparent_background: bool,
+
     #[config(default = ClockFormat::System, ty = "String", default_doc = "system", desc = "Clock format for timestamps: \"12h\", \"24h\", or \"system\" (follow the OS preference, 24h when unknown)")]
     pub clock_format: ClockFormat,
 
@@ -1082,6 +1179,7 @@ impl UiConfig {
             thinking_lines: f
                 .thinking_lines
                 .unwrap_or(ThinkingLines::Tail(DEFAULT_THINKING_LINES)),
+            transparent_background: f.transparent_background.unwrap_or(false),
             clock_format: f.clock_format.unwrap_or_default(),
             theme: f.theme,
             tool_output_lines: ToolOutputLines::from_file(f.tool_output_lines),
@@ -1182,7 +1280,7 @@ pub struct AgentConfig {
     #[config(default = DEFAULT_MAX_OUTPUT_LINES, min = MIN_OUTPUT_LINES, desc = "Max lines of tool output the model sees")]
     pub max_output_lines: usize,
 
-    #[config(default = DEFAULT_MAX_CONTINUATION_TURNS, min = MIN_MAX_CONTINUATION_TURNS, desc = "Max automatic continuation turns")]
+    #[config(default = DEFAULT_MAX_CONTINUATION_TURNS, min = MIN_MAX_CONTINUATION_TURNS, desc = "Max automatic continuations in a row when the output limit cuts a turn")]
     pub max_continuation_turns: u32,
 
     #[config(default = DEFAULT_MAX_TURN_OUTPUT, min = MIN_MAX_TURN_OUTPUT, desc = "Output tokens one turn asks for, raised where an effort level needs the room and capped by the model's own limit")]
@@ -1190,6 +1288,9 @@ pub struct AgentConfig {
 
     #[config(default = DEFAULT_COMPACTION_BUFFER, ty = "u32 | string", default_doc = "20%", desc = "Context reserved for compaction: token count or percent of the context window (e.g. \"20%\")")]
     pub compaction_buffer: CompactionBuffer,
+
+    #[config(default = DEFAULT_COMPACTION_KEEP_RECENT, desc = "Tokens of recent conversation kept verbatim after a compaction summary, newest first, so the model keeps the last messages. 0 disables")]
+    pub compaction_keep_recent: u32,
 
     #[config(
         ty = "String",
@@ -1259,6 +1360,9 @@ impl AgentConfig {
                 .unwrap_or(DEFAULT_MAX_CONTINUATION_TURNS),
             max_turn_output: file.max_turn_output.unwrap_or(DEFAULT_MAX_TURN_OUTPUT),
             compaction_buffer: file.compaction_buffer.unwrap_or(DEFAULT_COMPACTION_BUFFER),
+            compaction_keep_recent: file
+                .compaction_keep_recent
+                .unwrap_or(DEFAULT_COMPACTION_KEEP_RECENT),
             compaction_instructions: file.compaction_instructions,
             post_compaction_instructions: file.post_compaction_instructions,
             stale_read_check: file.stale_read_check.unwrap_or(true),
@@ -1298,6 +1402,9 @@ pub struct ProviderConfig {
     #[config(skip)]
     pub model_policy: ModelPolicy,
 
+    #[config(skip)]
+    pub model_defaults: BTreeMap<String, ModelDefaults>,
+
     #[config(key = "connect_timeout_secs", ty = "u64", default = DEFAULT_CONNECT_TIMEOUT_SECS,
              min = MIN_CONNECT_TIMEOUT_SECS, val = "self.connect_timeout.as_secs()",
              desc = "HTTP connect timeout (seconds)")]
@@ -1334,19 +1441,7 @@ pub struct ProviderConfig {
 
 impl Default for ProviderConfig {
     fn default() -> Self {
-        Self {
-            default_model: None,
-            allowed_models: Vec::new(),
-            excluded_models: Vec::new(),
-            model_policy: ModelPolicy::allow_all(),
-            connect_timeout: Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
-            low_speed_timeout: Duration::from_secs(DEFAULT_LOW_SPEED_TIMEOUT_SECS),
-            stream_timeout: Duration::from_secs(DEFAULT_STREAM_TIMEOUT_SECS),
-            retry_base_ms: DEFAULT_RETRY_BASE_MS,
-            retry_max_ms: DEFAULT_RETRY_MAX_MS,
-            max_retries: DEFAULT_MAX_RETRIES,
-            max_timeout_retries: DEFAULT_MAX_TIMEOUT_RETRIES,
-        }
+        Self::from_file(ProviderFileConfig::default()).expect("empty model policy is valid")
     }
 }
 
@@ -1355,11 +1450,13 @@ impl ProviderConfig {
         let allowed_models = f.allowed_models.unwrap_or_default();
         let excluded_models = f.excluded_models.unwrap_or_default();
         let model_policy = ModelPolicy::new(&allowed_models, &excluded_models)?;
+        let model_defaults = resolve_model_defaults(f.models)?;
         Ok(Self {
             default_model: f.default_model,
             allowed_models,
             excluded_models,
             model_policy,
+            model_defaults,
             connect_timeout: Duration::from_secs(
                 f.connect_timeout_secs
                     .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS),
@@ -1377,6 +1474,32 @@ impl ProviderConfig {
             max_timeout_retries: f.max_timeout_retries.unwrap_or(DEFAULT_MAX_TIMEOUT_RETRIES),
         })
     }
+}
+
+/// A window of `0` states nothing, so it drops the way the top-level
+/// `context_window` drops one.
+fn resolve_model_defaults(
+    models: Option<BTreeMap<String, ModelFileConfig>>,
+) -> Result<BTreeMap<String, ModelDefaults>, ConfigError> {
+    let mut resolved = BTreeMap::new();
+    for (model, entry) in models.unwrap_or_default() {
+        let thinking = entry
+            .thinking
+            .map(AlwaysThinking::resolve)
+            .transpose()
+            .map_err(|source| ConfigError::ModelThinking {
+                model: model.clone(),
+                source,
+            })?;
+        resolved.insert(
+            model,
+            ModelDefaults {
+                thinking,
+                context_window: entry.context_window.filter(|window| *window > 0),
+            },
+        );
+    }
+    Ok(resolved)
 }
 
 #[derive(Debug, Clone)]
@@ -1455,11 +1578,7 @@ pub struct StorageConfig {
 
 impl Default for StorageConfig {
     fn default() -> Self {
-        Self {
-            max_log_bytes: DEFAULT_MAX_LOG_BYTES_MB * 1024 * 1024,
-            max_log_files: DEFAULT_MAX_LOG_FILES,
-            input_history_size: DEFAULT_INPUT_HISTORY_SIZE,
-        }
+        Self::from_file(StorageFileConfig::default())
     }
 }
 
@@ -1593,7 +1712,7 @@ impl InstructionsConfig {
         for entry in file.overrides {
             resolved.push(ProjectOverride {
                 path_matcher: compiled_matcher(entry.path.as_deref(), compile_path_glob)?,
-                remote_matcher: compiled_matcher(entry.remote.as_deref(), compile_remote_glob)?,
+                remote_matcher: compiled_matcher(entry.remote.as_deref(), compile_glob)?,
                 path: entry.path,
                 remote: entry.remote,
                 files: entry.files,
@@ -1663,13 +1782,10 @@ fn compiled_matcher(
 /// `path` patterns name local directories, so `~` expands like
 /// `trust.paths`; `remote` patterns match the normalized URL instead.
 fn compile_path_glob(pattern: &str) -> Result<GlobMatcher, globset::Error> {
-    GlobBuilder::new(&expand_home(pattern))
-        .literal_separator(true)
-        .build()
-        .map(|glob| glob.compile_matcher())
+    compile_glob(&expand_home(pattern))
 }
 
-fn compile_remote_glob(pattern: &str) -> Result<GlobMatcher, globset::Error> {
+fn compile_glob(pattern: &str) -> Result<GlobMatcher, globset::Error> {
     GlobBuilder::new(pattern)
         .literal_separator(true)
         .build()
@@ -2001,6 +2117,7 @@ mod tests {
     use super::*;
     use maki_storage::sessions::Effort;
     use std::fs;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -2014,6 +2131,33 @@ mod tests {
     const EXAMPLE_HOST: &str = "example.com";
     const PINNED_PORT: u16 = 7777;
     const OTHER_PORT: u16 = 8443;
+    const SEED_SPEC: &str = "test/seed-model";
+    const SEED_LEAVES_THE_PICK: &str = "a level the user picked beats what a config file states";
+    const MODEL_KEY_IN_ERROR: &str = "anthropic/claude-opus-4-5";
+    /// The model defaults table is process global, so the tests that install
+    /// one hold this for the length of their assertions.
+    static MODEL_DEFAULTS_LOCK: Mutex<()> = Mutex::new(());
+
+    fn install_models(models: &[(&str, ModelDefaults)]) -> MutexGuard<'static, ()> {
+        let guard = MODEL_DEFAULTS_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        install_model_settings(
+            None,
+            models
+                .iter()
+                .map(|(key, defaults)| ((*key).to_owned(), defaults.clone()))
+                .collect(),
+        );
+        guard
+    }
+
+    fn model_defaults(thinking: Option<StoredThinking>) -> ModelDefaults {
+        ModelDefaults {
+            thinking,
+            context_window: None,
+        }
+    }
 
     #[test_case(EXAMPLE_HOST, EXAMPLE_HOST, true ; "exact")]
     #[test_case("api.example.com", EXAMPLE_HOST, false ; "exact_rejects_subdomain")]
@@ -2188,6 +2332,29 @@ mod tests {
     }
 
     #[test]
+    fn compaction_keep_recent_is_off_unless_set() {
+        let raw = RawConfig {
+            agent: AgentFileConfig {
+                compaction_keep_recent: Some(20_000),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            raw.into_config(&[]).unwrap().agent.compaction_keep_recent,
+            20_000
+        );
+        assert_eq!(
+            RawConfig::default()
+                .into_config(&[])
+                .unwrap()
+                .agent
+                .compaction_keep_recent,
+            DEFAULT_COMPACTION_KEEP_RECENT
+        );
+    }
+
+    #[test]
     fn merge_overlay_wins_field_by_field() {
         let mut base = RawConfig {
             always_fast: Some(false),
@@ -2272,16 +2439,6 @@ mod tests {
         assert_eq!(provider.excluded_models, ["*/*-preview"]);
         assert!(provider.model_policy.allows("openai/gpt-5"));
         assert!(!provider.model_policy.allows("openai/gpt-5-preview"));
-    }
-
-    /// `ProviderConfig::default()` is written by hand while a config file goes
-    /// through `into_config`, and the two once disagreed on what an omitted
-    /// `max_retries` meant: five on one path, retry forever on the other.
-    #[test]
-    fn an_omitted_max_retries_is_bounded_on_every_path() {
-        let from_file = RawConfig::default().into_config(&[]).unwrap().provider;
-        assert_eq!(from_file.max_retries, DEFAULT_MAX_RETRIES);
-        assert_eq!(from_file.max_retries, ProviderConfig::default().max_retries);
     }
 
     #[test]
@@ -2684,7 +2841,7 @@ mod tests {
             workflow: defaults.1,
             thinking: defaults.2,
         }
-        .seed(&mut meta);
+        .seed(&mut meta, SEED_SPEC);
 
         (meta.fast, meta.workflow, meta.thinking)
     }
@@ -2719,6 +2876,270 @@ mod tests {
         };
         let err = raw.into_config(&[]).err().expect("expected config error");
         assert!(matches!(err, ConfigError::Thinking(_)));
+    }
+
+    #[test]
+    fn model_defaults_prefer_the_exact_spec_over_the_provider() {
+        let _guard = install_models(&[
+            (
+                "anthropic",
+                model_defaults(Some(StoredThinking::Effort {
+                    level: Effort::Medium,
+                })),
+            ),
+            (
+                MODEL_KEY_IN_ERROR,
+                ModelDefaults {
+                    thinking: Some(StoredThinking::Effort { level: Effort::Max }),
+                    context_window: Some(400_000),
+                },
+            ),
+        ]);
+        assert_eq!(
+            model_thinking_default(MODEL_KEY_IN_ERROR),
+            Some(StoredThinking::Effort { level: Effort::Max })
+        );
+        assert_eq!(
+            model_thinking_default("anthropic/claude-sonnet-4-5"),
+            Some(StoredThinking::Effort {
+                level: Effort::Medium
+            })
+        );
+        assert_eq!(
+            model_entry(MODEL_KEY_IN_ERROR).and_then(|e| e.context_window),
+            Some(400_000)
+        );
+        assert_eq!(
+            model_entry("anthropic/claude-sonnet-4-5").and_then(|e| e.context_window),
+            None
+        );
+        assert_eq!(model_thinking_default("zai/glm-4.6"), None);
+    }
+
+    /// A model entry that pins only a window leaves the level to the entry for
+    /// its provider, the way the window does in the other direction.
+    #[test]
+    fn a_model_entry_without_a_level_takes_the_provider_one() {
+        let _guard = install_models(&[
+            (
+                "anthropic",
+                model_defaults(Some(StoredThinking::Effort {
+                    level: Effort::Medium,
+                })),
+            ),
+            (
+                "anthropic/claude-haiku",
+                ModelDefaults {
+                    thinking: None,
+                    context_window: Some(200_000),
+                },
+            ),
+        ]);
+        assert_eq!(
+            model_thinking_default("anthropic/claude-haiku"),
+            Some(StoredThinking::Effort {
+                level: Effort::Medium
+            })
+        );
+        assert_eq!(
+            model_entry("anthropic/claude-haiku").and_then(|e| e.context_window),
+            Some(200_000)
+        );
+    }
+
+    #[test]
+    fn a_spec_with_no_provider_matches_only_itself() {
+        let _guard = install_models(&[("glm-4.6", model_defaults(Some(StoredThinking::Off)))]);
+        assert_eq!(model_thinking_default("glm-4.6"), Some(StoredThinking::Off));
+        assert_eq!(model_thinking_default("zai/glm-4.6"), None);
+    }
+
+    #[test]
+    fn seed_lets_a_model_entry_beat_always_thinking() {
+        let _guard = install_models(&[(SEED_SPEC, model_defaults(Some(StoredThinking::Off)))]);
+        let mut meta = SessionMeta {
+            thinking: Some(StoredThinking::Adaptive),
+            ..Default::default()
+        };
+        SessionDefaults {
+            thinking: Some(StoredThinking::Effort {
+                level: Effort::High,
+            }),
+            ..Default::default()
+        }
+        .seed(&mut meta, SEED_SPEC);
+        assert_eq!(meta.thinking, Some(StoredThinking::Off));
+    }
+
+    /// A level the user picked for the session beats what a config file states,
+    /// which is what keeps a re-seed from putting an entry over a `/thinking`.
+    #[test]
+    fn seed_leaves_a_level_the_user_picked_alone() {
+        let _guard = install_models(&[(SEED_SPEC, model_defaults(Some(StoredThinking::Off)))]);
+        let mut meta = SessionMeta {
+            thinking: Some(StoredThinking::Adaptive),
+            thinking_explicit: true,
+            ..Default::default()
+        };
+        SessionDefaults {
+            thinking: Some(StoredThinking::Effort {
+                level: Effort::High,
+            }),
+            ..Default::default()
+        }
+        .seed(&mut meta, SEED_SPEC);
+        assert_eq!(
+            meta.thinking,
+            Some(StoredThinking::Adaptive),
+            "{SEED_LEAVES_THE_PICK}"
+        );
+    }
+
+    #[test]
+    fn seed_falls_back_to_always_thinking_without_a_model_entry() {
+        let _guard = install_models(&[]);
+        let mut meta = SessionMeta::default();
+        SessionDefaults {
+            thinking: Some(StoredThinking::Adaptive),
+            ..Default::default()
+        }
+        .seed(&mut meta, SEED_SPEC);
+        assert_eq!(meta.thinking, Some(StoredThinking::Adaptive));
+    }
+
+    #[test]
+    fn into_config_resolves_provider_models() {
+        let raw = RawConfig {
+            provider: ProviderFileConfig {
+                models: Some(BTreeMap::from([(
+                    MODEL_KEY_IN_ERROR.to_owned(),
+                    ModelFileConfig {
+                        thinking: Some(AlwaysThinking::Mode("xhigh".into())),
+                        context_window: Some(0),
+                    },
+                )])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let config = raw.into_config(&[]).unwrap();
+        assert_eq!(
+            config.provider.model_defaults[MODEL_KEY_IN_ERROR],
+            model_defaults(Some(StoredThinking::Effort {
+                level: Effort::XHigh
+            }))
+        );
+    }
+
+    #[test]
+    fn a_bad_model_thinking_level_names_the_entry() {
+        let raw = RawConfig {
+            provider: ProviderFileConfig {
+                models: Some(BTreeMap::from([(
+                    MODEL_KEY_IN_ERROR.to_owned(),
+                    ModelFileConfig {
+                        thinking: Some(AlwaysThinking::Mode("fast".into())),
+                        context_window: None,
+                    },
+                )])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = raw.into_config(&[]).err().expect("expected config error");
+        assert!(matches!(err, ConfigError::ModelThinking { .. }));
+        assert!(err.to_string().contains(MODEL_KEY_IN_ERROR), "{err}");
+    }
+
+    #[test]
+    fn a_project_file_adds_its_models_beside_the_global_ones() {
+        let mut global = RawConfig {
+            provider: ProviderFileConfig {
+                models: Some(BTreeMap::from([(
+                    "anthropic".to_owned(),
+                    ModelFileConfig {
+                        thinking: Some(AlwaysThinking::Mode("high".into())),
+                        context_window: None,
+                    },
+                )])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        global.merge(RawConfig {
+            provider: ProviderFileConfig {
+                models: Some(BTreeMap::from([(
+                    "zai".to_owned(),
+                    ModelFileConfig {
+                        thinking: None,
+                        context_window: Some(200_000),
+                    },
+                )])),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let config = global.into_config(&[]).unwrap();
+        assert_eq!(
+            config.provider.model_defaults["zai"].context_window,
+            Some(200_000)
+        );
+        assert_eq!(
+            config.provider.model_defaults["anthropic"].thinking,
+            Some(StoredThinking::Effort {
+                level: Effort::High
+            })
+        );
+    }
+
+    /// Both files setting the same key merges the fields rather than replacing
+    /// the entry, so a project that only pins a window keeps the global level.
+    #[test]
+    fn a_project_file_fills_in_the_fields_it_names_for_a_shared_key() {
+        let mut global = RawConfig {
+            provider: ProviderFileConfig {
+                models: Some(BTreeMap::from([(
+                    "anthropic".to_owned(),
+                    ModelFileConfig {
+                        thinking: Some(AlwaysThinking::Mode("high".into())),
+                        context_window: None,
+                    },
+                )])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        global.merge(RawConfig {
+            provider: ProviderFileConfig {
+                models: Some(BTreeMap::from([(
+                    "anthropic".to_owned(),
+                    ModelFileConfig {
+                        thinking: None,
+                        context_window: Some(400_000),
+                    },
+                )])),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let config = global.into_config(&[]).unwrap();
+        let entry = &config.provider.model_defaults["anthropic"];
+        assert_eq!(
+            entry.thinking,
+            Some(StoredThinking::Effort {
+                level: Effort::High
+            })
+        );
+        assert_eq!(entry.context_window, Some(400_000));
+    }
+
+    #[test]
+    fn a_typo_inside_a_model_entry_is_rejected() {
+        let err = toml::from_str::<RawConfig>(
+            "[provider.models.anthropic]\nthinking = \"high\"\nthinkng = \"low\"\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("thinkng"), "{err}");
     }
 
     #[test_case("max_output_bytes",  0 ; "zero_output_bytes")]
@@ -2919,6 +3340,15 @@ mod tests {
     fn thinking_lines_rejects_below_minus_one() {
         let err = toml::from_str::<RawConfig>("[ui]\nthinking_lines = -2\n").unwrap_err();
         assert!(err.to_string().contains(THINKING_LINES_RANGE), "got: {err}");
+    }
+
+    #[test]
+    fn transparent_background_defaults_false_and_deserializes() {
+        let raw: RawConfig = toml::from_str("").unwrap();
+        assert!(!raw.into_config(&[]).unwrap().ui.transparent_background);
+
+        let raw: RawConfig = toml::from_str("[ui]\ntransparent_background = true\n").unwrap();
+        assert_eq!(raw.ui.transparent_background, Some(true));
     }
 
     #[test]

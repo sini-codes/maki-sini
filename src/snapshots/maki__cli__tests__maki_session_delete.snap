@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 Delete a session
 
-Usage: maki session delete [OPTIONS] <SESSION_ID>
+Usage: maki-sini session delete [OPTIONS] <SESSION_ID>
 
 Arguments:
   <SESSION_ID>

@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
 use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
 use maki_agent::tools::schema::{ParamSchema, validate};
@@ -35,6 +36,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::task::coop::unconstrained;
 use tokio::task::{JoinHandle as LocalJoinHandle, LocalSet, spawn_local, yield_now};
 use tokio::time::{sleep, sleep_until, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
@@ -58,7 +60,9 @@ use crate::api::keymap::KeymapReader;
 use crate::api::keymap::{KeybindTicket, KeymapStore, KeymapWriter, release_cursor, release_mode};
 use crate::api::options::{PluginOptionSpecs, PluginOpts, collect_plugin_options};
 use crate::api::slot::{LayerCost, SlotLayer, SlotStore};
-use crate::api::tool::{DeclaredReach, LuaTool, PendingTool, PendingTools, ToolCallReply};
+use crate::api::tool::{
+    DeclaredReach, LuaTool, PendingTool, PendingTools, ToolCallReply, normalize_header,
+};
 use crate::api::ui::buf::{BufHandle, BufferStore};
 use crate::api::ui::marks::{InputRuleStore, InputRulesReader};
 use crate::api::ui::{HintStore, WinStore, clear_session_hints, publish_hint_snapshot};
@@ -322,14 +326,8 @@ impl LoadContext {
     /// any slug maki does not ship without a separate grant.
     pub fn config(plugin_dir: Option<PathBuf>, permissions: PluginPermissions) -> Self {
         Self {
-            plugin_dir,
-            permissions,
-            granted_providers: Arc::from(Vec::new()),
-            opts: PluginOpts::default(),
-            revision_guard: None,
-            package: false,
             authority: DeclAuthority::Config,
-            also_requires: Vec::new(),
+            ..Self::plain(plugin_dir, permissions)
         }
     }
 }
@@ -736,8 +734,8 @@ pub(crate) struct TaskCell {
     /// without it, since they can run long after the keypress. So do commands
     /// run through `maki.api.run_command`, which any plugin code can call.
     user_action: bool,
-    /// Set under a `maki.async.spawn` task and passed down to the runs it
-    /// queues. [`TaskLifetime::Detached`] says why.
+    /// Set when [`drain_barrier`] does not wait for this task, and passed down
+    /// to the runs it queues. [`TaskLifetime::Detached`] says why.
     detached: bool,
     /// Session restores run in the background lane, so the screen they are
     /// rebuilding never waits behind them.
@@ -794,7 +792,7 @@ impl TaskCell {
             call: None,
             background_hook: None,
             deadline_changed: watch::Sender::new(()),
-            bufs: BufferStore::new(),
+            bufs: BufferStore::default(),
             live,
             root_buf: None,
             live_sink: None,
@@ -3058,7 +3056,7 @@ impl DrainHold {
 struct GateGuard {
     gate: Rc<InflightGate>,
     _slot: Option<OwnedSemaphorePermit>,
-    _hold: Option<DrainHold>,
+    hold: Option<DrainHold>,
 }
 
 impl GateGuard {
@@ -3071,7 +3069,7 @@ impl GateGuard {
         Self {
             gate: Rc::clone(gate),
             _slot: slot,
-            _hold: hold,
+            hold,
         }
     }
 
@@ -3131,9 +3129,10 @@ pub(crate) struct PendingAsyncTask {
 pub(crate) enum TaskLifetime {
     /// A `maki.async.run`.
     Held,
-    /// A `maki.async.run` queued under a spawn. It still counts against the
-    /// cap, but the barrier does not wait for it. A spawned loop that queues
-    /// a run every tick would otherwise block every load forever.
+    /// A `maki.async.run` queued under a spawn, or under a timer that fired
+    /// without a [`DrainHold`]. It still counts against the cap, but the
+    /// barrier does not wait for it either. A spawned loop that queues a run
+    /// every tick would otherwise block every load forever.
     Detached,
     /// A `maki.async.spawn`.
     Spawned(SpawnedTask),
@@ -3191,6 +3190,15 @@ impl SpawnQueue {
     }
 }
 
+/// Takes a message that is already there. Use this on the Lua thread instead of
+/// tokio's `try_recv`, which parks the thread when it meets a half-finished
+/// send. That park shares its wake-up with the host's `block_on` and can eat the
+/// one meant for the `LocalSet`, which can then sleep for good. Such a send
+/// counts as not there yet here.
+pub(crate) fn recv_ready<T>(rx: &mut UnboundedReceiver<T>) -> Option<T> {
+    unconstrained(rx.recv()).now_or_never().flatten()
+}
+
 /// A queue's receiving end, kept next to its sender until the dispatcher
 /// takes it, so the queue has exactly one reader.
 pub(crate) struct QueueRx<T>(RefCell<Option<UnboundedReceiver<T>>>);
@@ -3239,7 +3247,9 @@ pub(crate) struct DeferQueue {
     /// [`GateGuard`], so [`drain_barrier`] walks straight past it and a reload
     /// would leave the callback to wake up against a torn down env. Cancelling
     /// the doomed plugin's token in [`LuaRuntime::clear_plugin`] closes that
-    /// window: whatever is left is either cancelled or already gated.
+    /// window: whatever is left is either cancelled or already gated. Only a
+    /// callback that fired without a [`DrainHold`] may still finish after its
+    /// plugin is gone.
     plugins: RefCell<HashMap<Arc<str>, CancellationToken>>,
 }
 
@@ -3383,26 +3393,34 @@ async fn run_work_fn(
 /// cheaply, but the bodies compete for the `MAX_INFLIGHT_TOOLS` budget so
 /// `for i=1,10000 do maki.defer_fn(f, 0) end` can't run 10k coroutines at
 /// once. Errors are logged and dropped, nobody is awaiting a result.
+///
+/// `holds` is read when the timer fires and says whether the drain barrier
+/// waits for the callback. The UI comes up only after the last plugin loaded,
+/// so a callback that asks it something earlier must not hold. The next load
+/// would wait for the callback, and the callback for a UI that never comes.
 fn spawn_deferred_callback(
     lua: &Lua,
     gate: &Rc<InflightGate>,
+    holds: &Arc<AtomicBool>,
     cb: DeferredCallback,
 ) -> LocalJoinHandle<()> {
     let lua = lua.clone();
     let gate = Rc::clone(gate);
+    let holds = Arc::clone(holds);
     spawn_local(async move {
         // Biased, so a stop that lands as the gate opens still wins. Once the
-        // guard is held the drain barrier waits for it, and a `clear_plugin`
-        // cannot reach the callback any more.
+        // guard is taken, neither a stop nor a `clear_plugin` reaches the
+        // callback any more.
         let fired = tokio::select! {
             biased;
             () = cb.cancel.cancelled() => None,
             guard = async {
                 sleep(cb.delay).await;
-                gate.acquire().await
+                let hold = holds.load(Ordering::Relaxed).then(|| DrainHold::new(&gate));
+                gate.admit(hold).await
             } => Some(guard),
         };
-        let Some(_guard) = fired else {
+        let Some(guard) = fired else {
             let _ = lua.remove_registry_value(cb.func);
             return;
         };
@@ -3411,7 +3429,9 @@ fn spawn_deferred_callback(
             func.call_async::<()>(()).await
         };
         let run = Narrowed::under(&lua, cb.ceiling.clone(), run);
-        if let Err(e) = run_detached(&lua, run).await {
+        let scope = TaskScope::detached(&lua);
+        lock_cell(scope.handle()).detached = guard.hold.is_none();
+        if let Err(e) = run_scoped(&lua, scope, run).await {
             tracing::warn!(plugin = %cb.plugin, error = %strip_traceback(&e), "defer_fn callback failed");
         }
         let _ = lua.remove_registry_value(cb.func);
@@ -3655,15 +3675,30 @@ fn spawn_plugin_task(lua: &Lua, spawned: SpawnedTask, task: PendingAsyncTask) {
 ///
 /// Detached and spawned work is started but neither waited for nor a reason
 /// to loop again, see [`TaskLifetime::Detached`].
+///
+/// Held work may itself wait for a timer, so timers set meanwhile start here
+/// too. Their callbacks never hold, or a few that keep setting themselves
+/// again could block the barrier forever.
 async fn drain_barrier(
     lua: &Lua,
     gate: &Rc<InflightGate>,
     spawn_rx: &mut UnboundedReceiver<PendingAsyncTask>,
+    defer_rx: &mut UnboundedReceiver<DeferredCallback>,
 ) {
+    let never_holds = Arc::new(AtomicBool::new(false));
     loop {
-        gate.drain().await;
+        let mut drained = pin!(gate.drain());
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut drained => break,
+                Some(cb) = defer_rx.recv() => {
+                    spawn_deferred_callback(lua, gate, &never_holds, cb);
+                }
+            }
+        }
         let mut held = false;
-        while let Ok(task) = spawn_rx.try_recv() {
+        while let Some(task) = recv_ready(spawn_rx) {
             held |= matches!(task.lifetime, TaskLifetime::Held);
             spawn_async_task(lua, gate, task);
         }
@@ -3793,7 +3828,7 @@ impl LuaRuntime {
         lua.set_app_data(KeymapStore::new());
         lua.set_app_data(ActionStore::default());
         lua.set_app_data(keymap_writer);
-        lua.set_app_data(HintStore::new());
+        lua.set_app_data(HintStore::default());
         lua.set_app_data(WinStore::default());
         lua.set_app_data(hint_writer);
         lua.set_app_data(Arc::clone(&registry));
@@ -4525,10 +4560,7 @@ impl LuaRuntime {
         };
         spawn_local(async move {
             let slot = Some(gate.acquire().await);
-            let call = covered(
-                slot,
-                ScopedFuture::new(lua.clone(), handle, func.call_async::<()>(arg)),
-            );
+            let call = covered(slot, ScopedFuture::new(lua.clone(), handle, func.call(arg)));
             if let Err(e) = call.await {
                 tracing::warn!(tool_use_id, error = %e, "live click failed");
             }
@@ -4591,15 +4623,9 @@ async fn compute_header(
     let result = run_detached(lua, func.call_async::<LuaValue>(input_lua)).await;
 
     match result {
-        Ok(LuaValue::String(s)) => match s.to_str() {
-            Ok(s) => HeaderResult::plain(s.to_owned()),
-            Err(_) => HeaderResult::plain(tool.to_string()),
-        },
-        Ok(LuaValue::UserData(ud)) => match ud.borrow::<BufHandle>() {
-            Ok(h) => HeaderResult::Styled(h.buf.take()),
-            Err(_) => HeaderResult::plain(tool.to_string()),
-        },
-        Ok(_) => HeaderResult::plain(tool.to_string()),
+        Ok(value) => {
+            normalize_header(value).unwrap_or_else(|| HeaderResult::plain(tool.to_string()))
+        }
         Err(e) => {
             tracing::warn!(plugin, tool, error = %e, "header fn call failed");
             HeaderResult::plain(tool.to_string())
@@ -4674,7 +4700,7 @@ async fn restore_item(lua: &Lua, plugins: &PluginMap, item: RestoreItem) -> Opti
                     break;
                 };
                 let _ = data.set("row", row);
-                if let Err(e) = scope.scope_future(func.call_async::<()>(data)).await {
+                if let Err(e) = scope.scope_future(func.call(LuaValue::Table(data))).await {
                     tracing::warn!(tool = &*item.tool, error = %e, "click replay failed");
                     break;
                 }
@@ -4763,23 +4789,15 @@ fn spawn_restore(
 }
 
 fn extract_restore_reply(ret: &LuaValue) -> Option<RestoreReply> {
+    let take_buf = |value: &LuaValue| {
+        let handle = value.as_userdata()?.borrow::<BufHandle>().ok()?;
+        Some(handle.buf.take())
+    };
     let (body, header) = match ret {
-        LuaValue::UserData(ud) => {
-            let h = ud.borrow::<BufHandle>().ok()?;
-            (Some(h.buf.take()), None)
-        }
+        LuaValue::UserData(_) => (Some(take_buf(ret)?), None),
         LuaValue::Table(t) => {
-            let body = t.get::<LuaValue>("body").ok().and_then(|v| {
-                let ud = v.as_userdata()?;
-                let h = ud.borrow::<BufHandle>().ok()?;
-                Some(h.buf.take())
-            });
-            let header = t.get::<LuaValue>("header").ok().and_then(|v| {
-                let ud = v.as_userdata()?;
-                let h = ud.borrow::<BufHandle>().ok()?;
-                Some(h.buf.take())
-            });
-            (body, header)
+            let field = |key: &str| take_buf(&t.get(key).ok()?);
+            (field("body"), field("header"))
         }
         // A nil restore leaves the output to the host, as a live call with no
         // body does. Returning None here would also lose the header that
@@ -5233,6 +5251,9 @@ pub(crate) struct LuaThread {
     pub hint_reader: crate::api::util::command::HintReader,
     pub input_rules_reader: InputRulesReader,
     pub ui_action_rx: Option<UnboundedReceiver<UiAction>>,
+    /// Whether an event loop took `ui_action_rx`. True from the start on a
+    /// host without a UI, where nothing ever will.
+    pub ui_claimed: Arc<AtomicBool>,
     pub ui_waker: UiWaker,
     /// What [`load_user_source`] found on the Lua thread, for the host to
     /// report.
@@ -5257,6 +5278,8 @@ pub fn spawn(
     let shutdown_thread = Arc::clone(&shutdown);
     let (init_tx, init_rx) = sync_channel::<Result<(), PluginError>>(1);
     let (ui_action_tx, ui_action_rx) = unbounded_channel::<UiAction>();
+    let ui_claimed = Arc::new(AtomicBool::new(interaction != Interaction::Tty));
+    let ui_claimed_thread = Arc::clone(&ui_claimed);
     let ui_waker = UiWaker::default();
     let ui_waker_thread = ui_waker.clone();
     let (command_writer, command_reader) = LuaCommandWriter::new();
@@ -5366,11 +5389,11 @@ pub fn spawn(
 
             runtime.block_on(local.run_until(async {
                 loop {
-                    while let Ok(task) = spawn_rx.try_recv() {
+                    while let Some(task) = recv_ready(&mut spawn_rx) {
                         spawn_async_task(&rt.lua, &gate, task);
                     }
-                    while let Ok(cb) = defer_rx.try_recv() {
-                        spawn_deferred_callback(&rt.lua, &gate, cb);
+                    while let Some(cb) = recv_ready(&mut defer_rx) {
+                        spawn_deferred_callback(&rt.lua, &gate, &ui_claimed_thread, cb);
                     }
                     // Nothing to serve, so spend the lull on native codegen.
                     // One chunk per pass with a yield in between, so no request
@@ -5398,7 +5421,7 @@ pub fn spawn(
                             Some(None)
                         }
                         Some(cb) = defer_rx.recv() => {
-                            spawn_deferred_callback(&rt.lua, &gate, cb);
+                            spawn_deferred_callback(&rt.lua, &gate, &ui_claimed_thread, cb);
                             Some(None)
                         }
                         msg = rx.recv() => msg.map(Some),
@@ -5424,7 +5447,7 @@ pub fn spawn(
                             context,
                             reply,
                         } => {
-                            drain_barrier(&rt.lua, &gate, &mut spawn_rx).await;
+                            drain_barrier(&rt.lua, &gate, &mut spawn_rx, &mut defer_rx).await;
                             let res = rt
                                 .load_source(
                                     Arc::clone(&name),
@@ -5543,7 +5566,7 @@ pub fn spawn(
                             let _ = reply.send(ops);
                         }
                         Request::ClearPlugin { plugin, reply } => {
-                            drain_barrier(&rt.lua, &gate, &mut spawn_rx).await;
+                            drain_barrier(&rt.lua, &gate, &mut spawn_rx, &mut defer_rx).await;
                             rt.clear_plugin(&plugin);
                             // The explicit unload: the one place a package's
                             // grant is released.
@@ -5595,7 +5618,7 @@ pub fn spawn(
                             plugin_dir,
                             reply,
                         } => {
-                            drain_barrier(&rt.lua, &gate, &mut spawn_rx).await;
+                            drain_barrier(&rt.lua, &gate, &mut spawn_rx, &mut defer_rx).await;
                             let res = rt.run_init_lua(&source, scope, plugin_dir).await;
                             let _ = reply.send(res);
                         }
@@ -5621,7 +5644,7 @@ pub fn spawn(
                             context,
                             reply,
                         } => {
-                            drain_barrier(&rt.lua, &gate, &mut spawn_rx).await;
+                            drain_barrier(&rt.lua, &gate, &mut spawn_rx, &mut defer_rx).await;
                             let result = rt.run_pack_loader(declared, context).await;
                             let _ = reply.send(result);
                         }
@@ -5736,6 +5759,7 @@ pub fn spawn(
         hint_reader,
         input_rules_reader,
         ui_action_rx: Some(ui_action_rx),
+        ui_claimed,
         ui_waker,
         key_lint,
     })
@@ -5778,10 +5802,10 @@ mod tests {
     use crate::api::card::OwedPaints;
     use crate::api::card::test_support::busy_painter;
     use crate::api::tool::ToolCallReply;
+    use crate::api::ui::buf::{click_fn, default_click};
     use crate::api::util::dispatch::{DepthGuard, MAX_HOOK_DEPTH, Reentry};
     use crate::jobs::JobSpec;
     use crate::loader::HOST_RUNTIME;
-    use futures::FutureExt;
     use maki_agent::cancel::CancelTrigger;
     use std::future::poll_fn;
     use std::iter;
@@ -5802,7 +5826,7 @@ mod tests {
 
     fn test_lua() -> Lua {
         let lua = Lua::new();
-        lua.set_app_data(BufferStore::new());
+        lua.set_app_data(BufferStore::default());
         lua
     }
 
@@ -6021,7 +6045,12 @@ mod tests {
                 });
                 let owed = OwedPaints::default();
 
-                drop_in_collector(&lua, busy_painter(Arc::clone(&buf), owed.clone()));
+                let observer = lua.create_function(|_, ()| Ok(())).unwrap();
+                let painter = busy_painter(Arc::clone(&buf), owed.clone(), observer);
+                let click = default_click(&buf, || lua.create_function(|_, ()| Ok(()))).unwrap();
+                assert!(click_fn(&buf).is_some());
+                drop_in_collector(&lua, (painter, click));
+                assert!(click_fn(&buf).is_none());
 
                 assert_eq!(
                     changes.load(Ordering::SeqCst),
@@ -6075,7 +6104,7 @@ mod tests {
         let scope = TaskScope::new(&lua, task_cell(None));
         let handle = {
             let _active = scope.enter();
-            let handle = with_task_bufs(&lua, |store| store.create()).unwrap();
+            let handle = BufHandle::scratch();
             lua.globals()
                 .set("buf", lua.create_userdata(handle.clone()).unwrap())
                 .unwrap();
@@ -6089,12 +6118,12 @@ mod tests {
         let shared = Arc::clone(&handle.buf);
         shared.append(SnapshotLine { spans: vec![] });
         assert!(lua.globals().get::<bool>("hit").unwrap());
-        assert!(handle.click_fn().is_some());
+        assert!(click_fn(&shared).is_some());
         drop(scope);
         lua.globals().set("hit", false).unwrap();
         shared.append(SnapshotLine { spans: vec![] });
         assert!(!lua.globals().get::<bool>("hit").unwrap());
-        assert!(handle.click_fn().is_none());
+        assert!(click_fn(&shared).is_none());
     }
 
     fn task_cell(live: Option<LiveCtx>) -> TaskCell {
@@ -6159,11 +6188,12 @@ mod tests {
         assert!(queue.timer_token(&quiet).is_cancelled());
     }
 
-    /// The clock is paused, so a timer still waiting out its hour lets the
-    /// shorter timeout fire at once.
+    /// The clock is paused, so a timer still waiting lets the shorter timeout
+    /// fire at once.
     #[tokio::test(start_paused = true)]
-    async fn a_stopped_timer_ends_without_waiting_out_its_delay() {
-        const STILL_SLEEPING: &str = "the stopped timer still holds its task";
+    async fn a_stopped_timer_ends_at_once() {
+        const STILL_WAITING: &str = "the stopped timer still holds its task";
+        const FIRED_EARLY: &str = "the timer did not wait";
         LocalSet::new()
             .run_until(async {
                 let lua = Lua::new();
@@ -6171,6 +6201,7 @@ mod tests {
                 let timer = spawn_deferred_callback(
                     &lua,
                     &Rc::new(gate()),
+                    &Arc::default(),
                     DeferredCallback {
                         func: lua.create_registry_value(true).unwrap(),
                         delay: Duration::from_secs(3600),
@@ -6179,13 +6210,14 @@ mod tests {
                         ceiling: None,
                     },
                 );
-                yield_now().await;
+                sleep(Duration::from_secs(1)).await;
+                assert!(!timer.is_finished(), "{FIRED_EARLY}");
 
                 cancel.cancel();
 
                 timeout(Duration::from_secs(1), timer)
                     .await
-                    .expect(STILL_SLEEPING)
+                    .expect(STILL_WAITING)
                     .expect("the timer task panicked");
             })
             .await;
@@ -8204,5 +8236,54 @@ mod tests {
 
         assert!(suffix.contains(&receipt_tag(MOVED_CALL_ID)), "{suffix}");
         assert_eq!(suffix.contains(STOP_TOOL), offers_stop, "{suffix}");
+    }
+
+    /// Lost wake-ups are a race inside tokio's channel (#2006), so this keeps
+    /// sends landing while the drains run. Every round waits for its answer,
+    /// which makes a single lost wake-up stop the whole test.
+    #[test]
+    fn draining_a_channel_keeps_the_local_set_awake() {
+        const CHANNELS: usize = 4;
+        const SENDERS: usize = 3;
+        const ROUNDS: usize = 20_000;
+        const BURST: usize = 8;
+        const LIMIT: Duration = Duration::from_secs(120);
+        const LOCAL_SET_ASLEEP: &str = "the LocalSet lost a wake-up";
+
+        let (done_tx, done_rx) = sync_channel(1);
+        thread::spawn(move || {
+            let local = LocalSet::new();
+            let drains = TaskTracker::new();
+            for _ in 0..CHANNELS {
+                let (tx, mut rx) = unbounded_channel::<Arc<Semaphore>>();
+                for _ in 0..SENDERS {
+                    let tx = tx.clone();
+                    HOST_RUNTIME.spawn(async move {
+                        let answered = Arc::new(Semaphore::new(0));
+                        for _ in 0..ROUNDS {
+                            for _ in 0..BURST {
+                                tx.send(Arc::clone(&answered)).unwrap();
+                            }
+                            let answers = answered.acquire_many(BURST as u32).await;
+                            answers.unwrap().forget();
+                        }
+                    });
+                }
+                drains.spawn_local_on(
+                    async move {
+                        while let Some(first) = rx.recv().await {
+                            iter::once(first)
+                                .chain(iter::from_fn(|| recv_ready(&mut rx)))
+                                .for_each(|answered| answered.add_permits(1));
+                        }
+                    },
+                    &local,
+                );
+            }
+            drains.close();
+            HOST_RUNTIME.block_on(local.run_until(drains.wait()));
+            let _ = done_tx.send(());
+        });
+        done_rx.recv_timeout(LIMIT).expect(LOCAL_SET_ASLEEP);
     }
 }

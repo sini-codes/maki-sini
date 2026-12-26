@@ -5,6 +5,7 @@ use crate::app::tasks::count_phrase;
 use crate::components::Overlay;
 use crate::components::keybindings::key;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
+use crate::components::scrollbar::ScrollOwner;
 use crate::repaint::Cadence;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -74,7 +75,7 @@ pub struct RewindPicker {
 impl RewindPicker {
     pub fn new() -> Self {
         Self {
-            picker: ListPicker::new().with_footer(FOOTER),
+            picker: ListPicker::new(ScrollOwner::RewindPicker).with_footer(FOOTER),
             stops: HashMap::new(),
             armed: None,
         }
@@ -153,6 +154,11 @@ impl RewindPicker {
 
     pub fn scroll(&mut self, delta: i32) {
         self.picker.scroll(delta);
+        self.disarm_if_moved();
+    }
+
+    pub fn scroll_to(&mut self, offset: u32) {
+        self.picker.scroll_to(offset);
         self.disarm_if_moved();
     }
 
@@ -323,7 +329,7 @@ mod tests {
     }
 
     fn context_update() -> Message {
-        Message::context_update("plan mode".into(), Default::default())
+        Message::context_update("model changed".into(), Default::default())
     }
 
     /// Left behind, an update would sit in front of whatever is sent next,

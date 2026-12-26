@@ -28,6 +28,7 @@ use maki_lua::EventHandle;
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD};
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, StopReason, Timeouts, TokenUsage};
+use maki_storage::StateDir;
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::SessionClaim;
 use maki_storage::stdin;
@@ -142,8 +143,6 @@ struct ResultPayload {
     result: String,
     total_cost_usd: f64,
     usage: TokenUsage,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    permission_denials: Vec<Value>,
 }
 
 #[derive(Serialize)]
@@ -410,6 +409,7 @@ pub struct SdkParams {
     pub model: Model,
     pub config: AgentConfig,
     pub timeouts: Timeouts,
+    pub state_dir: StateDir,
     pub prompt_slots: ResolvedPrompts,
     pub defaults: SessionDefaults,
     pub model_policy: Arc<ModelPolicy>,
@@ -436,6 +436,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         model,
         config,
         timeouts,
+        state_dir,
         prompt_slots,
         defaults,
         model_policy,
@@ -464,6 +465,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         excluded_tools: vec![QUESTION_TOOL_NAME],
         mcp_handle,
         initial_wd: cwd.clone(),
+        state_dir,
         resumed,
         claim,
         unattended: false,
@@ -558,12 +560,18 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
                 let content = user.message.content;
                 let prompt = content_text(&content).unwrap_or_else(|| content.to_string());
                 let images = content_images(&content);
-                {
+                let spec = {
                     let mut shared = shared.lock().unwrap();
                     shared.turn_start.get_or_insert_with(Instant::now);
-                }
-                let input =
-                    AgentInput::from_defaults(prompt, images, defaults, InputSource::Headless);
+                    shared.model.spec()
+                };
+                let input = AgentInput::from_defaults(
+                    prompt,
+                    images,
+                    defaults,
+                    &spec,
+                    InputSource::Headless,
+                );
                 if handle.input_tx.send(input).is_err() {
                     break;
                 }
@@ -757,13 +765,11 @@ async fn resolve_set_model(
 }
 
 fn resolve_model_spec(model_id: &str) -> String {
-    if model_id.contains('/') {
-        return model_id.to_string();
+    if model_id.starts_with("claude-") && !model_id.contains('/') {
+        format!("anthropic/{model_id}")
+    } else {
+        model_id.to_string()
     }
-    if model_id.starts_with("claude-") {
-        return format!("anthropic/{model_id}");
-    }
-    model_id.to_string()
 }
 
 struct EventPump {
@@ -864,7 +870,6 @@ impl EventPump {
             result,
             total_cost_usd,
             usage: totals.usage,
-            permission_denials: Vec::new(),
         }))?;
         self.reset_turn();
         Ok(())
@@ -1360,7 +1365,6 @@ mod tests {
                 result: "done".into(),
                 total_cost_usd: 0.01,
                 usage: TokenUsage::default(),
-                permission_denials: Vec::new(),
             }),
             WireInner::StreamEvent(StreamEventPayload {
                 event: serde_json::json!({"type": "message_stop"}),
@@ -1601,6 +1605,8 @@ mod tests {
                 subsidised_list_cost: None,
                 context_size: None,
                 context_window: 0,
+                duration_ms: 0,
+                ttft_ms: None,
             })),
             ending,
         ] {
@@ -1936,6 +1942,8 @@ mod tests {
                 subsidised_list_cost: None,
                 context_size: None,
                 context_window: 0,
+                duration_ms: 0,
+                ttft_ms: None,
             })),
         ))
         .unwrap();

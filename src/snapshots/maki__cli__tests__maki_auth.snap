@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 Manage API authentication
 
-Usage: maki auth <COMMAND>
+Usage: maki-sini auth <COMMAND>
 
 Commands:
   login   Authenticate with a provider (interactive if no provider specified)

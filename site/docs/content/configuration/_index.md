@@ -83,6 +83,7 @@ All fields are optional. Typos in field names cause an error right away.
 | `mouse_scroll_lines` | u32 | `1 on macOS, 3 elsewhere` | 1 | Lines per mouse wheel scroll. Use 1 when your terminal runs on a Mac and Maki runs remotely, e.g. over SSH |
 | `max_input_lines` | u32 | `20` | 1 | Maximum visible input lines |
 | `thinking_lines` | integer | `3` | - | Collapse model reasoning to its header and last N lines. Click to toggle. 0 shows only the header, -1 never collapses |
+| `transparent_background` | bool | `false` | - | When true, paint the terminal's own background instead of the theme's. Use it when your terminal theme already sets a background you want Maki to blend into |
 | `clock_format` | String | `system` | - | Clock format for timestamps: "12h", "24h", or "system" (follow the OS preference, 24h when unknown) |
 
 ### `ui.theme`
@@ -145,9 +146,10 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 |-------|------|---------|-----|-------------|
 | `max_output_bytes` | usize | `51200` | 1024 | Max bytes of tool output the model sees |
 | `max_output_lines` | usize | `2000` | 10 | Max lines of tool output the model sees |
-| `max_continuation_turns` | u32 | `3` | 1 | Max automatic continuation turns |
+| `max_continuation_turns` | u32 | `3` | 1 | Max automatic continuations in a row when the output limit cuts a turn |
 | `max_turn_output` | u32 | `32768` | 1024 | Output tokens one turn asks for, raised where an effort level needs the room and capped by the model's own limit |
 | `compaction_buffer` | u32 \| string | `20%` | - | Context reserved for compaction: token count or percent of the context window (e.g. "20%") |
+| `compaction_keep_recent` | u32 | `0` | - | Tokens of recent conversation kept verbatim after a compaction summary, newest first, so the model keeps the last messages. 0 disables |
 | `compaction_instructions` | String | `none` | - | Extra instructions appended to the compaction summary prompt |
 | `post_compaction_instructions` | String | `none` | - | Extra instructions the agent receives after any compaction (e.g. re-read plan.md) |
 | `stale_read_check` | bool | `true` | - | Require re-reading a file that changed on disk before editing it |
@@ -169,6 +171,32 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | `retry_max_ms` | u64 | `60000` | 1 | Cap on the guessed retry backoff (milliseconds) |
 | `max_retries` | u32 | `5` | - | Max retries on a rate limit the server sent no Retry-After for, 0 to never retry them |
 | `max_timeout_retries` | u32 | `10` | - | Max retries on stream timeouts |
+
+### `provider.models`
+
+A default for one model or for every model of one provider. A key is a provider slug or a qualified `provider/model-id` spec, and an exact spec wins over the slug for its provider:
+
+```lua
+maki.setup({
+    provider = {
+        models = {
+            anthropic = { thinking = "high" },
+            ["anthropic/claude-opus-4-5"] = { thinking = "xhigh", context_window = 400000 },
+        },
+    },
+})
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `thinking` | bool \| string | `none` | Level the session opens with: true/"adaptive", false/"off", "minimal" to "max", or a token budget. Beats `always_thinking` and the level a previous `/thinking` left |
+| `context_window` | u32 | `none` | Window for that model in tokens. Beats a `context_window` in `providers.toml`. Under a provider key it only ever lowers, so name the model to raise one |
+
+`thinking` sets the level a session opens with. It beats `always_thinking` and the level a previous `/thinking` left, and a `/thinking` you run in that session beats it.
+
+`context_window` states the window for that model. A `providers.toml` model row beats the entry for the provider, so `/context model` keeps working beside a slug entry. Under a provider key the window only ever lowers, since a number written for one large model must not hand a smaller one a limit it cannot serve. Name the model to raise one. A session cap from `/context` lowers further still. See [window size](/docs/context/#window-size).
+
+A project `init.lua` adds its own models beside the global ones, and an entry for a key both files set fills in only the fields it names.
 
 ### `storage`
 
@@ -375,9 +403,11 @@ maki.setup({
 |-------|------|---------|-----|-------------|
 | `allow_background` | boolean | `true` | - | Expose a `background` input that pushes subagent results to the chat when they finish. |
 | `allow_model` | boolean | `false` | - | Expose a `model` input that overrides the subagent model. Only enable if you trust callers to pick an exact model themselves. |
+| `allow_model_tier` | boolean | `true` | - | Let the model pick the subagent's model tier. Off, the subagent runs on the session model, or the tier `default_tier` names. |
 | `default_tier` | string | - | - | Model tier (`strong`, `medium` or `weak`) of a subagent whose task names none, capped at the session model's tier. Unset, it runs on the session model. |
+| `keep_days` | integer | `7` | -1 | Days to keep the saved conversation of a failed or interrupted subagent, so it can be resumed. -1 keeps it forever. |
 | `live` | boolean | `true` | - | Show what the subagent is doing on the task row while it runs. |
-| `live_lines` | integer | `3` | 1 | Rows of the newest steps (tool calls and the text the model wrote) the card shows while the subagent runs, in a batch too. At most 12. |
+| `live_lines` | integer | `3` | 1 | Rows of the newest steps (tool calls, thoughts and the text the model wrote) the card shows while the subagent runs, in a batch too, plus a stats row once they fill it. Click a row to expand it. At most 12. |
 | `max_concurrent` | integer | `8` | 1 | Max concurrently running subagents. |
 
 ### `plugins.webfetch`

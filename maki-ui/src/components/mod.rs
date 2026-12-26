@@ -130,7 +130,7 @@ pub(crate) trait Overlay {
     fn is_open(&self) -> bool;
     fn close(&mut self);
     /// Whether it is up and answers a single key on its own, like `y` on a
-    /// permission prompt. Keys typed before one opened must never answer it,
+    /// package review. Keys typed before one opened must never answer it,
     /// so each overlay has to say.
     fn is_prompting(&self) -> bool;
     /// Modal overlays block clicks behind them. The wheel ignores this flag:
@@ -239,6 +239,11 @@ impl ModalScroll {
     pub fn scroll(&mut self, delta: i32) {
         self.offset = apply_scroll_delta(self.offset, delta);
         self.clamp();
+        self.auto_scroll = self.offset >= self.max_offset;
+    }
+
+    pub fn scroll_to(&mut self, offset: u16) {
+        self.offset = offset.min(self.max_offset);
         self.auto_scroll = self.offset >= self.max_offset;
     }
 

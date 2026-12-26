@@ -1,5 +1,7 @@
 //! Async agent loop with tools.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod agent;
 pub mod call_scope;
 pub mod cancel;
@@ -28,8 +30,8 @@ pub use agent::{
     Agent, AgentParams, AgentRunParams, CompactReason, CompactTrigger, Cutter, DisplayItem,
     History, HistorySnapshot, HostPrompt, Instructions, LoadedInstructions, ModelSlot, RunContext,
     RunContextBuilder, SharedMessages, Transcript, UNAVAILABLE_RESULT, USER_CANCEL_MARKER,
-    close_dangling_tool_calls, display_order, find_subdirectory_instructions, is_instruction_file,
-    observation_detail, observation_line, unbind_thinking,
+    close_dangling_tool_calls, display_order, find_subdirectory_instructions, is_continue_prompt,
+    is_instruction_file, observation_detail, observation_line, unbind_thinking,
 };
 pub use call_scope::{AlreadyMoved, CallGuard, CallScope, MovedTrigger, SessionStub, TaskHome};
 pub use cancel::{CancelHandle, CancelMap, CancelToken, CancelTrigger};
@@ -37,6 +39,7 @@ pub use live_session::{
     AgentSeed, BackgroundNotice, CompactRequest, MailboxError, SessionMailbox, TaskLabel,
     receipt_tag, result_notice,
 };
+use maki_config::model_thinking_default;
 pub use maki_config::{AgentConfig, SessionDefaults, ToolOutputLines};
 pub use session_loop::{CutShort, TurnHost, run_turns};
 pub mod command;
@@ -62,7 +65,7 @@ pub use types::{
     NO_FILES_FOUND, PartStatus, RunLedger, RunOrigin, RunTotals, RunTracker, SessionEndReason,
     SessionEvents, SharedBuf, SnapshotLine, SnapshotSpan, SpanColor, SpanStyle, SteerKind,
     SubagentInfo, TextOutput, ToolDoneEvent, ToolInput, ToolOutput, ToolPart, ToolStartEvent,
-    TurnCompleteEvent, UiWaker, event_stream,
+    TurnCompleteEvent, UiWaker, event_stream, parse_reveal, reveal_style,
 };
 
 pub enum ExtractedCommand {
@@ -149,10 +152,13 @@ impl AgentInput {
     /// What a host with no toggle UI sends. `-p`, the SDK and ACP know nothing
     /// about the toggles beyond what config says, so they all build their input
     /// here and a knob added to [`SessionDefaults`] reaches every one of them.
+    /// `spec` picks the level `provider.models` pins for the model, the way
+    /// [`SessionDefaults::seed`] does for the tabs.
     pub fn from_defaults(
         message: String,
         images: Vec<ImageSource>,
         defaults: SessionDefaults,
+        spec: &str,
         source: InputSource,
     ) -> Self {
         Self {
@@ -160,7 +166,7 @@ impl AgentInput {
             images,
             preamble: Vec::new(),
             earlier: Vec::new(),
-            thinking: defaults.thinking.into(),
+            thinking: model_thinking_default(spec).or(defaults.thinking).into(),
             fast: defaults.fast,
             workflow: defaults.workflow,
             prompt: None,

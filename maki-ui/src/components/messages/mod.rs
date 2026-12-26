@@ -37,7 +37,7 @@ use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::scrollbar::{self, render_vertical_scrollbar};
+use super::scrollbar::{self, ScrollOwner, render_vertical_scrollbar};
 use super::streaming_content::StreamingContent;
 use super::thinking;
 use maki_agent::{
@@ -232,7 +232,7 @@ impl MessagesPanel {
         self.pending_restores = self.tool_ids().map(str::to_owned).collect();
     }
 
-    fn tool_ids(&self) -> impl DoubleEndedIterator<Item = &str> {
+    pub(crate) fn tool_ids(&self) -> impl DoubleEndedIterator<Item = &str> {
         self.messages.iter().filter_map(|msg| match &msg.role {
             DisplayRole::Tool(role) => Some(role.id.as_str()),
             _ => None,
@@ -308,9 +308,12 @@ impl MessagesPanel {
     }
 
     pub fn tool_start(&mut self, event: ToolStartEvent) {
-        if let Some(msg) = self.find_tool_msg_mut(&event.id) {
+        if !self.has_tool(&event.id) {
+            self.tool_pending(event.id.clone(), &event.tool);
+        }
+        self.update_tool(&event.id, |msg| {
             if let DisplayRole::Tool(t) = &mut msg.role {
-                t.name = Arc::clone(&event.tool);
+                t.name = event.tool;
             }
             msg.text = event.summary;
             msg.tool_input = event.input.map(Arc::new);
@@ -318,25 +321,7 @@ impl MessagesPanel {
             msg.tool_output = event.output.map(Arc::new);
             msg.annotation = event.annotation;
             msg.render_header = event.render_header;
-            self.rebuild_tool_segment(&event.id);
-            return;
-        }
-        self.flush();
-        let mut msg = DisplayMessage::new(
-            DisplayRole::Tool(Box::new(ToolRole {
-                id: event.id,
-                status: ToolStatus::InProgress,
-                name: Arc::clone(&event.tool),
-            })),
-            event.summary,
-        );
-        msg.tool_input = event.input.map(Arc::new);
-        msg.tool_raw_input = event.raw_input.map(Arc::new);
-        msg.tool_output = event.output.map(Arc::new);
-        msg.annotation = event.annotation;
-        msg.render_header = event.render_header;
-        msg.timestamp = Some(format_timestamp_now(self.clock_format));
-        self.messages.push(msg);
+        });
     }
 
     pub fn tool_output(&mut self, tool_id: &str, content: &str) {
@@ -426,69 +411,35 @@ impl MessagesPanel {
         self.sync_buf(tool_id);
     }
 
-    /// A plugin's own item: it starts running, and its title may track
-    /// progress while it runs. It is not a tool call, so a turn settling or
-    /// an Esc leaves it alone.
-    pub fn plugin_item_start(&mut self, item: &ChatItem) {
-        if let Some(index) = self.plugin_item_index(&item.id) {
-            let Some(msg) = self.messages.get_mut(index) else {
-                return;
-            };
-            if let DisplayRole::PluginItem(role) = &mut msg.role {
-                role.status = ChatItemStatus::Running;
-                role.name = Arc::clone(&item.label);
-            }
-            msg.text = item.title.clone();
-            self.reflow_msg_segment(index);
-            return;
-        }
-        self.flush();
-        let msg = DisplayMessage::new(
-            DisplayRole::PluginItem(Box::new(PluginItemRole {
-                id: item.id.to_string(),
-                status: ChatItemStatus::Running,
-                name: Arc::clone(&item.label),
-            })),
-            item.title.clone(),
-        );
-        self.messages.push(msg);
-    }
-
-    /// Closes a plugin's item. A terminal call for an id the transcript
-    /// never showed creates the item already closed, so a job that finished
-    /// before its running call reached the screen still gets a row.
-    pub fn plugin_item_finish(&mut self, item: &ChatItem) {
-        if self.plugin_item_index(&item.id).is_none() {
-            self.flush();
-            let msg = DisplayMessage::new(
-                DisplayRole::PluginItem(Box::new(PluginItemRole {
-                    id: item.id.to_string(),
-                    status: item.status,
-                    name: Arc::clone(&item.label),
-                })),
-                item.detail.clone().unwrap_or_else(|| item.title.clone()),
-            );
-            self.messages.push(msg);
-            return;
-        }
-        let index = self
-            .plugin_item_index(&item.id)
-            .expect("the item was found");
-        let Some(msg) = self.messages.get_mut(index) else {
-            return;
+    /// Shows a plugin's own item. Its title may track progress while it runs,
+    /// and a closing call's detail wins over the title. A closing call for an
+    /// id the transcript never showed creates the item already closed, so a
+    /// job that finished before its running call reached the screen still gets
+    /// a row. It is not a tool call, so a turn settling or an Esc leaves it
+    /// alone.
+    pub fn upsert_plugin_item(&mut self, item: &ChatItem) {
+        let text = match &item.detail {
+            Some(detail) if item.status != ChatItemStatus::Running => detail.clone(),
+            _ => item.title.clone(),
         };
-        if let DisplayRole::PluginItem(role) = &mut msg.role {
-            role.status = item.status;
-            role.name = Arc::clone(&item.label);
-        }
-        msg.text = item.detail.clone().unwrap_or_else(|| item.title.clone());
-        self.reflow_msg_segment(index);
-    }
-
-    fn plugin_item_index(&self, id: &str) -> Option<usize> {
-        self.messages
+        let role = DisplayRole::PluginItem(Box::new(PluginItemRole {
+            id: item.id.to_string(),
+            status: item.status,
+            name: Arc::clone(&item.label),
+        }));
+        let shown = self
+            .messages
             .iter()
-            .rposition(|m| matches!(&m.role, DisplayRole::PluginItem(item) if item.id == id))
+            .rposition(|m| matches!(&m.role, DisplayRole::PluginItem(p) if *p.id == *item.id));
+        if let Some(index) = shown {
+            let msg = &mut self.messages[index];
+            msg.role = role;
+            msg.text = text;
+            self.reflow_msg_segment(index);
+        } else {
+            self.flush();
+            self.messages.push(DisplayMessage::new(role, text));
+        }
     }
 
     /// Draws a message that changed in place again, so its row shows the new
@@ -709,33 +660,6 @@ impl MessagesPanel {
             .count()
     }
 
-    #[cfg(test)]
-    pub fn toggle_expansion(&mut self, tool_id: &str) -> bool {
-        let Some(seg) = self
-            .cache
-            .segments()
-            .iter()
-            .find(|s| s.tool_id.as_deref() == Some(tool_id))
-        else {
-            return false;
-        };
-        let exp = self
-            .expanded_tools
-            .get(tool_id)
-            .copied()
-            .unwrap_or_default();
-        if !seg.truncation.any() && !exp.any() {
-            return false;
-        }
-        let tool_id = tool_id.to_owned();
-        let entry = self.expanded_tools.entry(tool_id.clone()).or_default();
-        entry.script = !entry.script;
-        entry.output = !entry.output;
-        self.rebuild_expanded_tool(&tool_id);
-        true
-    }
-
-    #[cfg(test)]
     pub fn message_count(&self) -> usize {
         self.messages.len()
     }
@@ -749,6 +673,10 @@ impl MessagesPanel {
         self.messages.iter().any(|m| m.role == DisplayRole::User)
     }
 
+    pub fn message_text(&self, index: usize) -> Option<&str> {
+        self.messages.get(index).map(|m| m.text.as_str())
+    }
+
     pub fn last_message_text(&self) -> &str {
         self.messages.last().map(|m| m.text.as_str()).unwrap_or("")
     }
@@ -758,7 +686,6 @@ impl MessagesPanel {
         self.messages.last().is_some_and(|m| m.plan_path.is_some())
     }
 
-    #[cfg(test)]
     pub fn last_message_role(&self) -> Option<&DisplayRole> {
         self.messages.last().map(|m| &m.role)
     }
@@ -1020,21 +947,15 @@ impl MessagesPanel {
     fn rebuild_expanded_tool(&mut self, tool_id: &str) {
         if segment::is_instruction_segment(tool_id) {
             if let Some(parent_id) = segment::instruction_parent(tool_id)
-                && let Some(blocks) = self.get_instructions_for_tool(parent_id)
+                && let Some(blocks) = self
+                    .find_tool_msg(parent_id)
+                    .and_then(|msg| msg.tool_output.as_deref()?.owned_instructions())
             {
                 self.upsert_instruction_segment(parent_id, &blocks);
             }
         } else {
             self.rebuild_tool_segment(tool_id);
         }
-    }
-
-    fn get_instructions_for_tool(&self, tool_id: &str) -> Option<Vec<InstructionBlock>> {
-        let msg = self
-            .messages
-            .iter()
-            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))?;
-        msg.tool_output.as_deref()?.owned_instructions()
     }
 
     /// Drains the highlight worker, every live tool buffer and the finished
@@ -1052,6 +973,7 @@ impl MessagesPanel {
     pub fn cadence(&self) -> Cadence {
         let smooth = self.streaming_text.is_animating()
             || self.accent.is_animating()
+            || self.cache.segments().iter().any(Segment::reveals_animating)
             || (self.streaming_thinking.is_animating()
                 && thinking::reveals_text(self.thinking_lines, self.live_thinking_expanded));
         Cadence::any([
@@ -1173,6 +1095,10 @@ impl MessagesPanel {
         self.resolve_scroll(has_selection);
         self.reflow_viewport(width);
         self.resolve_scroll(has_selection);
+        // After the reflow, whose rebuilds bake every reveal in full.
+        for seg in self.cache.segments_mut() {
+            seg.tick_reveals();
+        }
 
         let viewport = Rect::new(area.x, area.y, width, area.height);
         let mut cursor = RenderCursor::new(self.scroll.row, viewport);
@@ -1241,7 +1167,13 @@ impl MessagesPanel {
             let layout = self.layout();
             let total_rows = layout.total_rows();
             if total_rows > u32::from(area.height) {
-                render_vertical_scrollbar(frame, area, total_rows, layout.doc_row(self.scroll));
+                render_vertical_scrollbar(
+                    frame,
+                    area,
+                    ScrollOwner::Messages,
+                    total_rows,
+                    layout.doc_row(self.scroll),
+                );
             }
         }
     }
@@ -1369,14 +1301,9 @@ impl MessagesPanel {
     }
 
     fn tool_in_progress(&self, tool_id: &str) -> bool {
-        self.messages
-            .iter()
-            .rev()
-            .find_map(|m| match &m.role {
-                DisplayRole::Tool(t) if t.id == tool_id => Some(t.status),
-                _ => None,
-            })
-            .is_some_and(|s| s == ToolStatus::InProgress)
+        self.find_tool_msg(tool_id).is_some_and(
+            |m| matches!(&m.role, DisplayRole::Tool(t) if t.status == ToolStatus::InProgress),
+        )
     }
 
     fn watching(&self, tool_id: &str) -> bool {
@@ -1419,11 +1346,7 @@ impl MessagesPanel {
     }
 
     fn lua_restore_item(&self, tool_id: &str) -> Option<maki_lua::RestoreItem> {
-        let msg = self
-            .messages
-            .iter()
-            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))?;
-        self.restore_item_for(msg, self.theme_generation)
+        self.restore_item_for(self.find_tool_msg(tool_id)?, self.theme_generation)
     }
 
     fn restore_item_for(
@@ -1449,11 +1372,9 @@ impl MessagesPanel {
             let DisplayRole::Tool(role) = &msg.role else {
                 continue;
             };
-            if !self.should_request_rebake(
-                &role.id,
-                msg.snapshot_is_stale(current_gen),
-                current_gen,
-            ) {
+            if !msg.snapshot_is_stale(current_gen)
+                || self.rebake_requested.get(&role.id) == Some(&current_gen)
+            {
                 continue;
             }
             if let Some(mut item) = self.restore_item_for(msg, current_gen) {
@@ -1470,10 +1391,6 @@ impl MessagesPanel {
         }
     }
 
-    fn should_request_rebake(&self, tool_id: &str, stale: bool, current_gen: u64) -> bool {
-        stale && self.rebake_requested.get(tool_id) != Some(&current_gen)
-    }
-
     /// Live snapshots (`None`) get the panel's current generation.
     /// Re-bake replies are monotonic: drop if something newer landed.
     fn resolve_snapshot_gen(&self, tool_id: &str, incoming: Option<u64>) -> Option<u64> {
@@ -1487,10 +1404,7 @@ impl MessagesPanel {
     }
 
     fn current_snapshot_gen(&self, tool_id: &str) -> Option<u64> {
-        self.messages
-            .iter()
-            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))
-            .map(|m| m.snapshot_theme_gen)
+        self.find_tool_msg(tool_id).map(|m| m.snapshot_theme_gen)
     }
 
     fn store_snapshot(
@@ -1722,6 +1636,7 @@ impl MessagesPanel {
 
         let seg = self.cache.get_mut(seg_idx).unwrap();
         seg.update_with_reuse(tl, &self.hl_worker);
+        seg.sync_reveals(self.streaming_text.ms_per_char());
         seg.set_images(message_images(msg));
 
         if let Some(blocks) = instructions {
@@ -1744,6 +1659,7 @@ impl MessagesPanel {
                 self.cache.push_spacer_if_needed();
                 let mut seg = Segment::with_tool(id.clone());
                 seg.apply_highlight(tl, &self.hl_worker);
+                seg.sync_reveals(self.streaming_text.ms_per_char());
                 seg.set_images(message_images(msg));
                 self.cache.push(seg);
                 self.cache.reserve_instructions(&id);
@@ -1925,7 +1841,6 @@ fn plugin_item_style(status: ChatItemStatus) -> RoleStyle {
         label: "",
         text_style,
         use_markdown: false,
-        max_line_bytes: None,
     }
 }
 
@@ -2066,20 +1981,18 @@ fn build_message_lines(
             style.text_style,
             style.label_style(),
             body,
-            style.max_line_bytes,
+            None,
         )
     } else {
         plain_lines(text, prefix, style.text_style, style.label_style())
     };
     if let Some(pp) = &msg.plan_path {
-        if !msg.text.is_empty() {
+        if msg.text.is_empty() {
+            lines.clear();
+        } else {
             let rule = hr_line(width, theme::current().plan_rule);
             lines.insert(0, rule.clone());
             lines.push(rule);
-        } else {
-            lines.clear();
-        }
-        if !msg.text.is_empty() {
             lines.push(Line::from(""));
         }
         lines.push(Line::from(Span::styled(

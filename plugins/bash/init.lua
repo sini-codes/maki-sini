@@ -37,6 +37,7 @@ local EARLIER_DROPPED = "[%d earlier lines dropped]"
 local FULL_OUTPUT_PATTERN = "^(.*)\nFull output: ([^\n]+)$"
 local FULL_OUTPUT_LINE = "Full output: %s"
 local EXPIRE_BACKGROUND = { expire = "background" }
+local EXIT_ANNOTATION = "exit %d"
 -- A shell command a file tool does the same job as: only with these flags,
 -- never past `reject`, and only with `require` when it has one. Anything
 -- else stays in bash without a note, since the tool could not do it.
@@ -304,36 +305,6 @@ local function create_bash_view(command, ctx, flush_interval_ms)
   return buf, view
 end
 
-local COMPLEX_TYPES = {
-  command_substitution = true,
-  process_substitution = true,
-  subshell = true,
-  arithmetic_expansion = true,
-}
-
-local function is_complex(node)
-  if COMPLEX_TYPES[node:type()] then
-    return true
-  end
-  for child in node:iter_children() do
-    if is_complex(child) then
-      return true
-    end
-  end
-  return false
-end
-
-local REDIRECT_TYPES = {
-  file_redirect = true,
-  heredoc_redirect = true,
-  herestring_redirect = true,
-}
-
--- Nodes we walk through instead of turning into a scope. `redirected_statement`
--- has to be one of them: tree-sitter hangs a trailing `2>&1` off the entire
--- `cd x && cargo test` chain rather than off `cargo test`, so treating it as a
--- leaf turns the whole chain into a single scope starting with `cd `, and a
--- `cd *` allow rule then quietly covers whatever runs after the `&&`.
 local WALK_THROUGH_TYPES = {
   program = true,
   list = true,
@@ -490,44 +461,6 @@ local function file_tool_note(command, ctx)
   return #items > 0 and FILE_TOOL_NOTE:format(table.concat(items, ", ")) or nil
 end
 
--- Anything we don't walk through becomes one scope, its own text. That covers
--- plain commands and the block forms (`if`, `while`, subshells) we deliberately
--- keep whole, plus any node type we never thought of, which is what we want:
--- an unknown node has to end up in front of the user, not get dropped.
-local function collect_commands(node, source)
-  if not WALK_THROUGH_TYPES[node:type()] then
-    local text = node_text(node, source)
-    return text ~= "" and { text } or {}
-  end
-
-  local out, redirects = {}, {}
-  for child in node:iter_children() do
-    local kind = child:type()
-    if child:named() and kind ~= "comment" then
-      if REDIRECT_TYPES[kind] then
-        redirects[#redirects + 1] = node_text(child, source)
-      else
-        for _, cmd in ipairs(collect_commands(child, source)) do
-          out[#out + 1] = cmd
-        end
-      end
-    end
-  end
-
-  -- The redirect belongs to the last command of the chain, the one bash would
-  -- actually apply it to. A bodiless `> log` has no such command and still
-  -- truncates the file, so it becomes a scope of its own instead of vanishing.
-  if #redirects > 0 then
-    local text = table.concat(redirects, " ")
-    if #out > 0 then
-      out[#out] = out[#out] .. " " .. text
-    else
-      out[1] = text
-    end
-  end
-  return out
-end
-
 local description = [[Execute a bash command.
 Commands run in the session's working directory (see Environment) by default.
 
@@ -578,35 +511,13 @@ maki.api.register_tool({
       description = { type = "string", description = "What the command does in 3-5 words, not the command itself" },
       background = {
         type = "boolean",
-        description = "Run in the background. The result arrives as a message. Prefer for slow commands whose result your next step doesn't need.",
+        description = "Run the command in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the command and returns its output in this turn. Prefer for slow commands whose result your next step doesn't need.",
         needs_background = true,
       },
     },
   },
   permission = "run",
   start_annotation = { field = "timeout", kind = "timeout" },
-  permission_scopes = function(input)
-    local command: string? = input.command
-    if not command or command:match("^%s*$") then
-      return nil
-    end
-
-    local parser = maki.treesitter.get_parser(command, "bash")
-    if not parser then
-      return { scopes = { command }, force_prompt = true }
-    end
-
-    local root = parser:parse()[1]:root()
-    if root:has_error() or is_complex(root) then
-      return { scopes = { command }, force_prompt = true }
-    end
-
-    local segments = collect_commands(root, command)
-    if #segments == 0 then
-      segments = { command }
-    end
-    return { scopes = segments, force_prompt = false }
-  end,
 
   header = function(input)
     -- The body leaves out a leading `cd`, so the title keeps the directory.
@@ -616,7 +527,7 @@ maki.api.register_tool({
     if dir and dir ~= "." then
       title = title == "" and "in " .. dir or title .. " in " .. dir
     end
-    return title
+    return { header = title, compact = input.command }
   end,
 
   restore = function(input, output, is_error, ctx)
@@ -861,7 +772,12 @@ maki.api.register_tool({
       end
       local reply = reply_text(llm_output)
 
-      ctx:finish({ llm_output = reply, is_error = is_error, body = buf })
+      ctx:finish({
+        llm_output = reply,
+        is_error = is_error,
+        body = buf,
+        annotation = exit_code ~= 0 and EXIT_ANNOTATION:format(exit_code) or nil,
+      })
     end
 
     view:append({ { "Waiting for output...", "dim" } })

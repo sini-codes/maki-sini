@@ -1,17 +1,17 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use maki_providers::provider::Provider;
 use maki_providers::retry::{RetryPolicy, RetryState};
 use maki_providers::{
     ContentBlock, ContextGauge, Message, Model, Overflow, ProviderEvent, RequestOptions,
-    StreamResponse, estimate_prompt_tokens,
+    StreamResponse, estimate_prompt_tokens, prompt_observation,
 };
 use maki_storage::id::SessionRef;
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
-use tokio::time::sleep;
-use tracing::warn;
+use tokio::time::{Instant, sleep};
+use tracing::{info, warn};
 
 use crate::cancel::CancelToken;
 use crate::{AgentError, AgentEvent, EventSender};
@@ -46,15 +46,20 @@ fn canonicalize_tool_names(message: &mut Message) {
 }
 
 /// Returns the text the attempt streamed, or `None` when the server sent
-/// nothing back at all. A call announces itself only where it `runs_tools`:
-/// a fork lists the session's tools only to share its prompt cache.
+/// nothing back at all, and when its first event came, prompt progress aside.
+/// A call announces itself only where it `runs_tools`: a fork lists the
+/// session's tools only to share its prompt cache.
 async fn forward_provider_events(
     mut prx: UnboundedReceiver<ProviderEvent>,
     event_tx: &EventSender,
     runs_tools: bool,
-) -> Option<String> {
+) -> (Option<String>, Option<Instant>) {
     let mut streamed: Option<String> = None;
+    let mut first_event = None;
     while let Some(pe) = prx.recv().await {
+        if !matches!(pe, ProviderEvent::PromptProgress { .. }) {
+            first_event.get_or_insert_with(Instant::now);
+        }
         let reply = streamed.get_or_insert_default();
         let ae = match pe {
             ProviderEvent::TextDelta { text } => {
@@ -82,7 +87,7 @@ async fn forward_provider_events(
             break;
         }
     }
-    streamed
+    (streamed, first_event)
 }
 
 /// Cancelling mid-stream carries the text the user still sees on screen,
@@ -213,6 +218,11 @@ pub(crate) struct Answered {
     /// When the answered attempt went out, which is when its prompt cache
     /// entry was last read or written.
     pub sent_at: Instant,
+    /// How long the answered attempt took, without the ones before it.
+    pub duration_ms: u64,
+    /// From `sent_at` to the first event that is not prompt progress, `None`
+    /// when nothing was streamed.
+    pub ttft_ms: Option<u64>,
 }
 
 /// One request, with everything that describes it. A struct and not a dozen
@@ -275,6 +285,7 @@ pub(crate) async fn stream_with_retry(
             streamed: String::new(),
         })?;
     let messages = &*adapted;
+    let (text_bytes, images) = prompt_observation(messages, system, tools);
     let mut retry = RetryState::new(retry, provider.keys().map_or(1, |keys| keys.key_count()));
     loop {
         // The turn budget is all that moves. What the model declares stays put:
@@ -297,19 +308,32 @@ pub(crate) async fn stream_with_retry(
             .await
             .unwrap_or(Err(AgentError::Cancelled));
         drop(ptx);
-        let streamed = forwarder.await.expect("provider event forwarder panicked");
+        let (streamed, first_event) = forwarder.await.expect("provider event forwarder panicked");
         match result {
             Ok(mut r) => {
+                let took = started.elapsed();
                 canonicalize_tool_names(&mut r.message);
-                emit_api_request(model, &r, opts, started.elapsed());
+                emit_api_request(model, &r, opts, took);
+                info!(
+                    model = %model.id,
+                    estimated = prompt,
+                    measured = r.usage.total_input(),
+                    "prompt estimate vs measured"
+                );
                 if let Some(gauge) = gauge.as_deref_mut() {
-                    gauge.record(r.usage.total_input().min(u32::MAX as u64) as u32);
+                    gauge.record(
+                        r.usage.total_input().min(u32::MAX as u64) as u32,
+                        text_bytes,
+                        images,
+                    );
                 }
                 return Ok(Answered {
                     response: r,
                     output_budget: budget,
                     squeezed: budget < roomy,
                     sent_at: started,
+                    duration_ms: took.as_millis() as u64,
+                    ttft_ms: first_event.map(|at| (at - started).as_millis() as u64),
                 });
             }
             Err(AgentError::Cancelled) => {
@@ -348,18 +372,32 @@ pub(crate) async fn stream_with_retry(
                     // by asking for more output than the prompt left room for.
                     // Asking for less costs nothing, so it happens here instead
                     // of falling through to the caller, whose only remedy is to
-                    // summarize the session away.
+                    // summarize the session away. A refusal that blames neither
+                    // the prompt nor the cap gets the same cheap answer first,
+                    // as long as the prompt leaves room for the smallest cap.
+                    let overflow = match e.overflow() {
+                        Some(Overflow::Unclear)
+                            if gauge.is_some()
+                                && prompt.saturating_add(floor) < model.context_window =>
+                        {
+                            Some(Overflow::Budget {
+                                prompt: None,
+                                limit: None,
+                            })
+                        }
+                        other => other,
+                    };
                     let Some(
                         overflow @ Overflow::Budget {
                             prompt: measured, ..
                         },
-                    ) = e.overflow()
+                    ) = overflow
                     else {
                         return Err(e.into());
                     };
                     // The server counted the prompt maki could only estimate.
                     if let Some(gauge) = gauge.as_deref_mut() {
-                        gauge.record(measured.unwrap_or(0));
+                        gauge.record(measured.unwrap_or(0), text_bytes, images);
                     }
                     let shrinks = matches!(output_budget, OutputBudget::Planned(_))
                         && budget_retries < MAX_BUDGET_RETRIES;
@@ -374,6 +412,7 @@ pub(crate) async fn stream_with_retry(
                         model = %model.id,
                         from = budget,
                         to = next,
+                        estimated = prompt,
                         measured_prompt = measured,
                         "output budget did not fit the window, retrying smaller"
                     );
@@ -449,7 +488,9 @@ fn error_description(error: &AgentError) -> String {
 mod tests {
     use std::iter;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
+    use maki_providers::provider::BoxFuture;
     use maki_providers::{
         Effort, KeyHeader, KeyPool, KeyRotation, ResolvedAuth, Role, ThinkingConfig, TokenUsage,
     };
@@ -653,6 +694,8 @@ mod tests {
     /// derived from that estimate is too big by construction.
     struct StrictServer {
         window: u32,
+        /// What it answers instead of the arithmetic.
+        refusal: Option<&'static str>,
         requests: Mutex<Vec<u32>>,
         called: Mutex<Vec<Instant>>,
     }
@@ -661,6 +704,7 @@ mod tests {
         fn new(window: u32) -> Self {
             Self {
                 window,
+                refusal: None,
                 requests: Mutex::default(),
                 called: Mutex::default(),
             }
@@ -685,13 +729,14 @@ mod tests {
                 self.requests.lock().unwrap().push(asked);
                 self.called.lock().unwrap().push(Instant::now());
                 if prompt + asked > self.window {
+                    let quoted = format!(
+                        "This model's maximum context length is {} tokens. However, you requested {} tokens ({prompt} in the messages, {asked} in the completion).",
+                        self.window,
+                        prompt + asked
+                    );
                     return Err(AgentError::api(
                         400,
-                        format!(
-                            "This model's maximum context length is {} tokens. However, you requested {} tokens ({prompt} in the messages, {asked} in the completion).",
-                            self.window,
-                            prompt + asked
-                        ),
+                        self.refusal.map_or(quoted, str::to_owned),
                     ));
                 }
                 Ok(StreamResponse {
@@ -716,12 +761,87 @@ mod tests {
         }
     }
 
+    const PREFILL_MS: u64 = 200;
+    const GENERATION_MS: u64 = 20;
+    const OVERLOADED: u16 = 503;
+
+    /// Turns the first attempt away after its prefill, then answers the next
+    /// one, streaming `event` between prefill and generation.
+    struct SlowServer {
+        event: Option<ProviderEvent>,
+        overloaded: AtomicBool,
+    }
+
+    impl Provider for SlowServer {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            ptx: &'a UnboundedSender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                let _ = ptx.send(ProviderEvent::PromptProgress {
+                    processed: 1,
+                    total: 2,
+                    cache: 0,
+                });
+                sleep(Duration::from_millis(PREFILL_MS)).await;
+                if self.overloaded.swap(false, Ordering::Relaxed) {
+                    return Err(AgentError::api(OVERLOADED, REJECTED_BODY));
+                }
+                if let Some(event) = &self.event {
+                    let _ = ptx.send(event.clone());
+                }
+                sleep(Duration::from_millis(GENERATION_MS)).await;
+                Ok(StreamResponse::default())
+            })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<maki_providers::ModelInfo>, AgentError>> {
+            Box::pin(async { unimplemented!() })
+        }
+    }
+
+    #[test_case(Some(ProviderEvent::TextDelta { text: "hi".into() }), Some(PREFILL_MS) ; "text")]
+    #[test_case(Some(ProviderEvent::ToolUseStart { id: "t1".into(), name: "bash".into() }), Some(PREFILL_MS) ; "tool_call")]
+    #[test_case(None, None ; "only_prompt_progress")]
+    #[tokio::test(start_paused = true)]
+    async fn only_the_answered_attempt_is_timed(
+        event: Option<ProviderEvent>,
+        ttft_ms: Option<u64>,
+    ) {
+        let server = SlowServer {
+            event,
+            overloaded: AtomicBool::new(true),
+        };
+
+        let (result, events) = send(
+            &server,
+            &strict_model(STRICT_WINDOW),
+            None,
+            RetryPolicy::default(),
+            OutputBudget::Planned(TURN_BUDGET),
+        )
+        .await;
+
+        let answered = result.expect("the second attempt is answered");
+        assert_eq!(retries_of(&events).len(), 1);
+        assert_eq!(answered.duration_ms, PREFILL_MS + GENERATION_MS);
+        assert_eq!(answered.ttft_ms, ttft_ms);
+    }
+
     const UNDERCOUNT_FACTOR: f32 = 1.25;
     const TRANSCRIPT_BYTES: usize = 200_000;
     const STRICT_WINDOW: u32 = 262_144;
     /// Roomy enough for the transcript, too tight for the transcript plus a
     /// whole turn budget.
     const CROWDED_WINDOW: u32 = 80_000;
+    const VAGUE_REFUSAL: &str = "the request is too long for this model's context window";
+    const PROMPT_REFUSAL: &str = "the prompt is too long for this model's context window";
 
     fn transcript() -> Vec<Message> {
         vec![Message::user("x".repeat(TRANSCRIPT_BYTES))]
@@ -882,6 +1002,41 @@ mod tests {
         );
     }
 
+    /// A refusal that blames neither half may be about a cap that tipped the
+    /// prompt over, and asking for less is cheaper than compacting. One that
+    /// blames the prompt goes straight to the caller.
+    #[test_case(VAGUE_REFUSAL, &[(FIRST_ATTEMPT, BUDGET_RETRY_MESSAGE, NO_WAIT)] ; "nothing_blamed_asks_for_less")]
+    #[test_case(PROMPT_REFUSAL, &[] ; "prompt_blamed_is_not_retried")]
+    #[tokio::test]
+    async fn a_refusal_without_numbers_is_retried_unless_it_blames_the_prompt(
+        refusal: &'static str,
+        retries: &[(u32, &str, u64)],
+    ) {
+        let server = StrictServer {
+            refusal: Some(refusal),
+            ..StrictServer::new(CROWDED_WINDOW)
+        };
+        let mut gauge = ContextGauge::default();
+
+        let (result, events) = send(
+            &server,
+            &strict_model(CROWDED_WINDOW),
+            Some(&mut gauge),
+            RetryPolicy::default(),
+            OutputBudget::Planned(TURN_BUDGET),
+        )
+        .await;
+
+        assert_eq!(result.is_ok(), !retries.is_empty());
+        assert_eq!(retries_of(&events), retries);
+        let asks = server.requests.lock().unwrap().clone();
+        assert_eq!(asks.len(), retries.len() + 1);
+        assert!(
+            asks.windows(2).all(|pair| pair[1] < pair[0]),
+            "every retry asks for less than the ask that was refused, got {asks:?}"
+        );
+    }
+
     /// A fork's prompt cache was written under the thinking budget this sets,
     /// so a smaller one would send it cold. The caller falls back instead.
     #[tokio::test]
@@ -1004,6 +1159,7 @@ mod tests {
                         message: REJECTED_BODY.into(),
                         retry_after: None,
                         retry_refused: self.retry_refused,
+                        uncapped: false,
                     });
                 }
                 Ok(StreamResponse {

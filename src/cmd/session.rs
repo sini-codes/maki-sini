@@ -18,6 +18,8 @@ use maki_storage::sessions::{SessionClaim, SessionSummary};
 use maki_storage::{StateDir, now_epoch};
 use maki_ui::AppSession;
 
+use crate::resume::parse_id;
+
 /// Mirrors `AGE_UNITS` in the `sessions` picker plugin.
 const AGE_UNITS: [(u64, &str); 6] = [
     (31_536_000, "y"),
@@ -42,7 +44,7 @@ const CANCELLED: &str = "Cancelled";
 const STDIN_MARKER: &str = "-";
 const LIVE_SESSION_NOTICE: &str = "session is open in a running maki; exported as last saved";
 const INVALID_TRANSCRIPT: &str = "invalid transcript";
-const CONTINUE_HINT: &str = "continue with: maki -r";
+const CONTINUE_HINT: &str = "continue with: maki-sini -r";
 const NOT_FOUND: &str = "not found";
 
 pub fn list(global: bool, json: bool, storage: &StateDir) -> Result<()> {
@@ -114,12 +116,6 @@ pub fn import(file: Option<&Path>, storage: &StateDir) -> Result<()> {
     println!("{id}");
     eprintln!("{CONTINUE_HINT} {id}");
     Ok(())
-}
-
-fn parse_id(session_id: &str) -> Result<MakiId> {
-    session_id
-        .parse()
-        .map_err(|e| eyre!("invalid session id {session_id:?}: {e}"))
 }
 
 /// Reads without a claim, so it also works for a session a running maki

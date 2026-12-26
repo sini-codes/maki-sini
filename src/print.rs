@@ -28,11 +28,13 @@ use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD};
 use maki_lua::{EventHandle, SessionEndReason};
 use maki_providers::TokenUsage;
 use maki_providers::model::Model;
+use maki_storage::StateDir;
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::SessionClaim;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::FAILURE_EXIT_CODE;
 use crate::interrupt::Interrupt;
 use crate::sdk_mode::NOTICE_SUBTYPE;
 use crate::subagent_tasks::{SubagentTasks, TaskMessage};
@@ -364,6 +366,7 @@ pub struct PrintParams {
     pub verbose: bool,
     pub config: AgentConfig,
     pub timeouts: maki_providers::Timeouts,
+    pub state_dir: StateDir,
     pub lua_handle: EventHandle,
     pub defaults: SessionDefaults,
     pub model_policy: Arc<ModelPolicy>,
@@ -380,9 +383,25 @@ pub struct PrintParams {
     pub background_wait: Option<Duration>,
 }
 
-/// Hands back the interrupt it ran under, for the caller to exit with once
-/// the plugin host is down.
-pub async fn run(params: PrintParams) -> Result<Interrupt> {
+/// How the run ended, for the caller to exit with once the plugin host is
+/// down.
+pub struct Finished {
+    interrupt: Interrupt,
+    is_error: bool,
+}
+
+impl Finished {
+    /// A caught signal picks the exit code before a failed run does, and a
+    /// run that did neither returns.
+    pub fn exit_if_failed(&self) {
+        self.interrupt.exit_if_caught();
+        if self.is_error {
+            crate::exit(FAILURE_EXIT_CODE);
+        }
+    }
+}
+
+pub async fn run(params: PrintParams) -> Result<Finished> {
     let PrintParams {
         model,
         prompt,
@@ -391,6 +410,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         verbose,
         config,
         timeouts,
+        state_dir,
         lua_handle,
         defaults,
         model_policy,
@@ -435,6 +455,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         excluded_tools: vec![QUESTION_TOOL_NAME],
         mcp_handle,
         initial_wd,
+        state_dir,
         resumed,
         claim,
         unattended: true,
@@ -463,6 +484,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         prompt,
         images,
         defaults,
+        &model.spec(),
         InputSource::Headless,
     ));
     let mut input_tx = Some(input_tx);
@@ -582,7 +604,10 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         }
     }
 
-    Ok(interrupt)
+    Ok(Finished {
+        interrupt,
+        is_error,
+    })
 }
 
 /// Nothing reached the model, so the reason is the only answer there is. A
@@ -692,6 +717,8 @@ mod tests {
             subsidised_list_cost: None,
             context_size: None,
             context_window: 0,
+            duration_ms: 0,
+            ttft_ms: None,
         };
         print_run(
             &mut printer,

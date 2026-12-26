@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 List stored project trust decisions
 
-Usage: maki trust list
+Usage: maki-sini trust list
 
 Options:
   -h, --help

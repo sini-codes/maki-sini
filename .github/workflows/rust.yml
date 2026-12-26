@@ -69,7 +69,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # renovate: datasource=github-releases depName=JohnnyMorganz/StyLua
-      STYLUA_VERSION: v2.6.0
+      STYLUA_VERSION: v2.7.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Release downloads 504 for long stretches, so only a cache miss hits them.
@@ -95,7 +95,7 @@ jobs:
     env:
       # Definition files in `lute check` (luau-lang/lute#1234) are not in a release yet.
       # renovate: datasource=github-releases depName=luau-lang/lute versioning=semver
-      LUTE_VERSION: v1.0.1-nightly.20261210
+      LUTE_VERSION: v1.0.1-nightly.20261216
       # renovate: datasource=github-releases depName=luau-lang/luau versioning=loose
       LUAU_VERSION: "0.749"
     steps:
@@ -166,10 +166,14 @@ jobs:
         run: just lint --message-format=json | .github/scripts/stamp-used-artifacts.sh
 
   test:
-    name: Test
+    name: Test${{ matrix.os == 'macos-latest' && ' (macOS)' || '' }}
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     env:
       NEXTEST_PROFILE: ci
     steps:
@@ -184,7 +188,10 @@ jobs:
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: just,cargo-nextest
-      - run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
+      - if: runner.os == 'Linux'
+        run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
+      - if: runner.os == 'macOS'
+        run: brew install ripgrep
       - run: just test
       - name: Stamp used artifacts
         if: env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true'
@@ -295,6 +302,15 @@ jobs:
     if: always()
     needs: [fmt, fmt-lua, check-lua, lint, test, machete, deny, languages-wasm, build, windows]
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
     steps:
-      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
-        run: exit 1
+      # Not `needs.*.result`: when no macOS runner came, `test` passed there even though Linux had failed.
+      - name: Every job passed or was skipped
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          not_passed=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name != "CI" and .conclusion != "success" and .conclusion != "skipped") | "\(.name): \(.conclusion)"')
+          echo "$not_passed"
+          [ -z "$not_passed" ]

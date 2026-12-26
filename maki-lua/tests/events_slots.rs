@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use maki_lua::test_support::wait_next;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -8,7 +10,7 @@ use maki_agent::tools::ToolRegistry;
 use maki_lua::agent_autocmd::{HostEvent, host_event_fields};
 use maki_lua::test_support::{content_omitted_message, fire_autocmd, runtime};
 use maki_lua::{Permission, PluginHost, PluginPermissions, SessionEndReason, UiAction};
-use maki_providers::{ContentBlock, ImageMediaType, ImageSource, Message, Role};
+use maki_providers::{ContentBlock, ImageMediaType, ImageSource, Message, Role, TokenUsage};
 use maki_storage::id::MakiId;
 use test_case::test_case;
 use tokio::join;
@@ -243,6 +245,9 @@ fn fire_reply(host: &PluginHost, reply: &Message) {
         None,
         HostEvent::TurnComplete {
             message: reply,
+            usage: &TokenUsage::default(),
+            duration_ms: 0,
+            ttft_ms: None,
             context_size: None,
             context_window: 0,
             id: None,

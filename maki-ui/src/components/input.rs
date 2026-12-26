@@ -23,7 +23,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use super::apply_scroll_delta;
-use super::scrollbar::render_vertical_scrollbar;
+use super::scrollbar::{ScrollOwner, render_vertical_scrollbar};
 use crate::selection::ScreenSelection;
 
 const CHEVRON: &str = super::CHEVRON;
@@ -60,7 +60,7 @@ const BACKGROUND_WAIT_MANY: &str = " background tasks...";
 pub(crate) const COMMAND_PREFIX: char = '/';
 
 /// The input as Enter reads it, trimmed. The command palette, the send and
-/// history all read it so, which keeps a `/yolo ` from going out as a
+/// history all read it so, which keeps a `/trust ` from going out as a
 /// message and coming back from history as a command.
 pub(crate) fn sent_text(value: &str) -> &str {
     value.trim()
@@ -364,7 +364,7 @@ impl InputBox {
 
     /// A recall opens the command palette on a `/` text with nobody holding
     /// it to the plugins that wrote it, and the palette matches loosely, so
-    /// a `/yol` a plugin wrote would come back as the user's `/yolo`. Such a
+    /// a `/tru` a plugin wrote would come back as the user's `/trust`. Such a
     /// text stays out of history.
     pub fn submit(&mut self) -> Option<Submission> {
         let text = sent_text(self.buffer.value()).to_string();
@@ -372,11 +372,17 @@ impl InputBox {
         if text.is_empty() && images.is_empty() {
             return None;
         }
-        if !(text.starts_with(COMMAND_PREFIX) && !self.buffer.writers().is_empty()) {
-            self.history.push(text.clone());
-        }
+        self.remember(text.clone());
         self.discard();
         Some(Submission { text, images })
+    }
+
+    /// Saves what the box is about to send or run. Call it before
+    /// [`Self::discard`], which forgets the plugins that wrote the text.
+    pub fn remember(&mut self, text: String) {
+        if !(text.starts_with(COMMAND_PREFIX) && !self.buffer.writers().is_empty()) {
+            self.history.push(text);
+        }
     }
 
     /// The marks go with the text, so ghost text pushed for it never turns
@@ -417,7 +423,8 @@ impl InputBox {
         }
     }
 
-    fn is_untouched_recall(&self) -> bool {
+    /// The box shows a history entry nobody edited since it was recalled.
+    pub(crate) fn is_untouched_recall(&self) -> bool {
         self.history_index
             .and_then(|i| self.history.get(i))
             .is_some_and(|entry| entry == self.buffer.value())
@@ -709,7 +716,13 @@ impl InputBox {
 
         if max_scroll > 0 {
             let inner = area.inner(ratatui::layout::Margin::new(0, 1));
-            render_vertical_scrollbar(frame, inner, u32::from(total_vl), u32::from(self.scroll_y));
+            render_vertical_scrollbar(
+                frame,
+                inner,
+                ScrollOwner::Input,
+                u32::from(total_vl),
+                u32::from(self.scroll_y),
+            );
         }
 
         let cell = cursor_cell?;
@@ -737,6 +750,11 @@ impl InputBox {
 
     pub fn scroll(&mut self, delta: i32) {
         self.scroll_y = apply_scroll_delta(self.scroll_y, delta).min(self.max_scroll());
+        self.follow_cursor = false;
+    }
+
+    pub fn scroll_to(&mut self, y: u32) {
+        self.scroll_y = u16::try_from(y).unwrap_or(u16::MAX).min(self.max_scroll());
         self.follow_cursor = false;
     }
 
@@ -971,17 +989,6 @@ mod tests {
     }
 
     const TEST_WIDTH: u16 = 80;
-
-    #[test]
-    fn height_capped_at_max() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
-        let base = input.height(TEST_WIDTH);
-        for _ in 0..20 {
-            input.buffer.add_line();
-        }
-        assert!(input.height(TEST_WIDTH) > base);
-        assert!(input.height(TEST_WIDTH) <= 20 + 2);
-    }
 
     #[test]
     fn height_respects_configured_max() {
@@ -1400,6 +1407,7 @@ mod tests {
     #[test_case("foo_", "src/main.rs", " src/main.rs" ; "leading_after_underscore")]
     #[test_case("$(cmd)", "src/main.rs", " src/main.rs" ; "leading_after_closing_paren")]
     #[test_case("arr[0]", "src/main.rs", " src/main.rs" ; "leading_after_closing_bracket")]
+    #[test_case("read", " file.rs", " file.rs" ; "no_leading_when_the_paste_has_one")]
     fn paste_with_spaces_leading(before: &str, paste: &str, expected_suffix: &str) {
         let mut input = InputBox::new(InputHistory::default(), 20);
         type_text(&mut input, before);
@@ -1412,6 +1420,7 @@ mod tests {
     #[test_case("foobar", 3, "src/main.rs", "foo src/main.rs bar" ; "both_sides_mid_word")]
     #[test_case("in  between", 3, "file.rs", "in file.rs between" ; "neither_side_between_spaces")]
     #[test_case("read ''", 6, "src/main.rs", "read 'src/main.rs'" ; "neither_side_between_quotes")]
+    #[test_case("file", 0, "src/main.rs ", "src/main.rs file" ; "no_trailing_when_the_paste_has_one")]
     fn paste_with_spaces_at_cursor(before: &str, cursor_at: usize, paste: &str, expected: &str) {
         let mut input = InputBox::new(InputHistory::default(), 20);
         type_text(&mut input, before);
@@ -1424,45 +1433,11 @@ mod tests {
     }
 
     #[test]
-    fn paste_with_spaces_empty_line() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
-        input.handle_paste_with_spaces("file.rs");
-        assert_eq!(input.buffer.value(), "file.rs");
-    }
-
-    #[test]
-    fn paste_with_spaces_text_has_leading_space() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
-        type_text(&mut input, "read");
-        input.handle_paste_with_spaces(" file.rs");
-        assert_eq!(input.buffer.value(), "read file.rs");
-    }
-
-    #[test]
-    fn paste_with_spaces_text_has_trailing_space() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
-        type_text(&mut input, "file");
-        for _ in 0..4 {
-            input.buffer.move_left();
-        }
-        input.handle_paste_with_spaces("src/main.rs ");
-        assert_eq!(input.buffer.value(), "src/main.rs file");
-    }
-
-    #[test]
     fn paste_with_spaces_multiline_buffer_cursor_on_second_line() {
         let mut input = InputBox::new(InputHistory::default(), 20);
         input.handle_paste("first\nread");
         input.handle_paste_with_spaces("file.rs");
         assert_eq!(input.buffer.value(), "first\nread file.rs");
-    }
-
-    #[test]
-    fn paste_with_spaces_cursor_at_end_no_trailing() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
-        type_text(&mut input, "read");
-        input.handle_paste_with_spaces("file.rs");
-        assert_eq!(input.buffer.value(), "read file.rs");
     }
 
     // ew = area.width - PREFIX_WIDTH (2); with width 10, row_width is 8.

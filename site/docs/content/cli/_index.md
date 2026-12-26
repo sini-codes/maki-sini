@@ -7,7 +7,7 @@ group = "Reference"
 
 # CLI
 
-`maki` without a subcommand starts the TUI. Subcommands cover auth, models, MCP OAuth, updates, and a few debug helpers. Many flags only apply to one of three run paths: **TUI**, one-shot **`--print`**, or **SDK** (`--print --input-format stream-json`).
+`maki` without a subcommand starts the TUI. Subcommands cover auth, models, usage reports, MCP OAuth, updates, and a few debug helpers. Many flags only apply to one of three run paths: **TUI**, one-shot **`--print`**, or **SDK** (`--print --input-format stream-json`).
 
 ```bash
 maki [OPTIONS] [PROMPT]
@@ -24,7 +24,7 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `--yolo` | yes | yes | yes (or `--permission-mode bypassPermissions`) |
 | `--no-plugins` / `--no-commands` / `--no-jit` | yes | yes | yes |
 | `--allowed-tools` / `--disallowed-tools` | yes | yes | yes |
-| `-c` / `--continue`, `-r` / `--resume` | yes | yes | yes |
+| `-c` / `--continue`, `-r` / `--resume` | yes | yes (`-r` needs an ID) | yes (`-r` needs an ID) |
 | `--exit-on-done` | yes | n/a (always exits) | n/a |
 | `--background-timeout` | with `--exit-on-done` | yes (turns moves on) | yes (turns moves on) |
 | `--image` | error (use Ctrl+V paste) | yes | error (send images over the wire protocol) |
@@ -46,7 +46,7 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `-m`, `--model <SPEC>` | Model as `provider/model-id`. Fallback: last used (skipped when its provider is gone, has no key, or the model policy excludes it) → `provider.default_model` in config → auto-detect from available providers |
 | `--verbose` | Full turn-by-turn messages in `--print` output |
 | `-c`, `--continue` | Resume the most recent session in this directory |
-| `-r`, `--resume <ID>` | Resume a specific session (aliases: `-s`, `--session`) |
+| `-r`, `--resume [ID]` | Resume a specific session, or open the session picker when no ID is given (aliases: `-s`, `--session`). `--print` and `--fork-session` need the ID |
 | `--output-format <text\|json\|stream-json>` | Output shape for `--print` (default `text`) |
 | `--input-format <text\|stream-json>` | With `--print`, `stream-json` enters SDK mode |
 | `--no-commands` | Skip custom commands from `.maki/commands`, `.claude/commands`, etc. |
@@ -68,6 +68,37 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `--include-partial-messages` | Stream partial deltas in SDK mode |
 
 Pass the system prompt flags again when you resume a session. Other text, or none, rebuilds the prompt and [starts the cache over](/docs/context/#one-prompt-per-session).
+
+### Resume after a terminal restart
+
+A terminal that supports OSC 7577, the [Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume), can reopen your session after the terminal itself restarts. From the first message on, Maki tells it to run `maki -r <id>` in the directory Maki is in. That is the session on screen, or another open one while the one on screen is still empty. Quitting takes it back, and so does `/new` when nothing else is open.
+
+`--allowed-tools` and `--disallowed-tools` are added after the id, so a tool you turned off stays off. All other flags and environment variables of the first start are left out. So a session with its own system prompt comes back with the default one. To get yours again, quit and run `maki -r <id>` with your flags. A session started with `--yolo` asks for permission again. `/yolo` is stored with the session and comes back.
+
+Whenever the TUI starts on a stored session, also with `-c` or `-r`, prompts that were still queued go into the input box, after your draft, and Enter sends them. With `--exit-on-done` they are still sent. Only their text is stored, so attach their images again.
+
+The terminal decides what it runs. Rex needs a [resume rule](https://www.superlogical.com/rex/docs/customize/resume-rules) in its config:
+
+```lua
+rex.set("resume.trust.maki", { command = { "maki", "-r", rex.match.id } })
+```
+
+This rule accepts nothing after the id, so a session with one of these flags leaves you in a shell. To bring it back too, list the flags:
+
+```lua
+rex.set("resume.trust.maki", {
+  command = { "maki", "-r", rex.match.id },
+  flags = {
+    ["--allowed-tools"] = { "keep", values = 1 },
+    ["--disallowed-tools"] = { "keep", values = 1 },
+    ["--yolo"] = "drop",
+  },
+})
+```
+
+With `flags`, Rex also refuses a Maki that was started with a flag the rule does not list, so add the ones you use as `"drop"`.
+
+There is nothing to set in Maki. It reports when the terminal sets `OSC7577_TOKEN`, and no process it starts gets to see that variable. tmux, GNU screen and Zellij do not support the protocol, so sessions inside them do not come back.
 
 ### Tool name lists
 
@@ -120,7 +151,7 @@ maki session export <id>     # JSON transcript to stdout
 maki session import [FILE|-] # store a transcript, print the new id
 ```
 
-Prints stored sessions as a table (id, title, project directory with `$HOME` collapsed to `~`, last update as a relative age), newest first. `--json` prints one JSON array of the same summaries instead, for scripts. A listed id works with `maki -r <id>` to resume it. `delete` removes the session log along with its archives and index entries, and asks for confirmation first unless you pass `-f` / `--force`. Without a terminal to ask on, it refuses outright. A maki that already has the session open will not notice the delete and will lose the rest of that conversation, so close it first. Inside the TUI the same data lives behind `/sessions` (`Ctrl+P`), where `Ctrl+D` deletes.
+Prints stored sessions as a table (id, title, project directory with `$HOME` collapsed to `~`, last update as a relative age), newest first. `--json` prints one JSON array of the same summaries instead, for scripts. A listed id works with `maki -r <id>` to resume it. `delete` removes the session log along with its archives and index entries, and asks for confirmation first unless you pass `-f` / `--force`. Without a terminal to ask on, it refuses outright. A maki that already has the session open will not notice the delete and will lose the rest of that conversation, so close it first. Inside the TUI the same data lives behind `/sessions` (`Ctrl+P`), where `Ctrl+D` deletes. `maki -r` without an ID opens that picker directly.
 
 #### Export and import
 
@@ -174,6 +205,35 @@ assert(maki.session.new(back))
 ```
 
 `export` needs the `session_read` permission and `new` needs `session_write`. Let `redact` edit a copy made with [`maki.deepcopy`](/docs/lua-api/#maki-deepcopy), which keeps `maki.NIL` and empty arrays intact. Without `prompt` or `focus`, `new` only stores the session. Where settings come from and which frontends can open it are in the [`maki.session.new` reference](/docs/lua-api/#maki-session-new).
+### `maki usage`
+
+```bash
+maki usage                     # monthly table for the current project
+maki usage --by week --global  # weekly table across all projects
+maki usage --model sonnet      # only models whose spec contains "sonnet"
+maki usage --since 2026-10-01  # only sessions started from October on
+maki usage --json              # machine-readable JSON
+```
+
+Reports token usage and cost per model and provider, bucketed by day, week, month (default), or year. It reads the stored session logs and the usage ledger beside them under the state directory (see [Configuration](/docs/configuration/#directory-layout)) and writes nothing.
+
+| Flag | Effect |
+|------|--------|
+| `--by <day\|week\|month\|year>` | Bucket size, default `month` |
+| `-g`, `--global` | All projects instead of the current one |
+| `--project <DIR>` | One specific project directory. Conflicts with `--global` |
+| `--model <SUBSTR>` | Keep model specs containing this substring, case-insensitive |
+| `--provider <PROVIDER>` | Keep models from this provider, the part before the first `/` |
+| `--since <DATE>` | Only rounds billed on or after DATE (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) |
+| `--before <DATE>` | Only rounds billed before DATE (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) |
+| `--json` | Print a JSON object instead of the table |
+
+The table has one row per period and model, a TOTAL row for each period, and a grand TOTAL row. Models with no known price show `-` under COST. The JSON output carries the model rows under `rows` and the per-period sums under `subtotals`.
+
+Rounds are recorded in a ledger beside each session, so a round counts toward the period it was billed in and keeps the model it ran on. A session that crossed a month boundary splits across both months.
+
+Sessions written before that ledger existed recorded no rounds. Those count entirely toward the period they began in, and a session with no per-model breakdown, like a headless run, prices its whole total against the model it recorded.
+
 ### `maki mcp`
 
 ```bash

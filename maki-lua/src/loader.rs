@@ -1012,7 +1012,11 @@ impl PluginHost {
     /// own. `None` once taken. The loop closes it when it stops draining, before
     /// teardown runs `SessionEnd`, so a handler is turned away at the send
     /// instead of parking on a reply that never comes.
+    ///
+    /// From here on a load waits for running `maki.defer_fn` callbacks, since
+    /// now there is an event loop to answer what they ask.
     pub fn take_ui_action_rx(&mut self) -> Option<UnboundedReceiver<UiAction>> {
+        self.inner.ui_claimed.store(true, Ordering::Relaxed);
         self.inner.ui_action_rx.take()
     }
 
@@ -2311,21 +2315,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn callback_string_lands_in_targeted_prompt_only() {
+    #[test_case(r#""from_hint""# ; "string")]
+    #[test_case(r#"function() return "from_hint" end"# ; "callback")]
+    fn hint_lands_in_the_targeted_prompt_only(content: &str) {
         let (_host, slots) = slots_from(
-            "cb",
-            r#"
-            maki.api.register_prompt_hint({
-                slot = "tool_usage",
-                prompt = "general",
-                content = function() return "from_cb" end,
-            })
-            "#,
+            "hint",
+            &format!(
+                r#"maki.api.register_prompt_hint({{ slot = "tool_usage", prompt = "general", content = {content} }})"#
+            ),
         );
         assert_eq!(
             contents(&slots, PromptId::General, Slot::ToolUsage),
-            ["from_cb"]
+            ["from_hint"]
         );
         assert!(contents(&slots, PromptId::System, Slot::ToolUsage).is_empty());
     }
@@ -2559,31 +2560,6 @@ mod tests {
     }
 
     #[test]
-    fn content_required() {
-        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-        let r = host.load_source("bad", r#"maki.api.set_prompt({ slot = "identity" })"#);
-        assert!(r.is_err());
-        assert!(r.unwrap_err().to_string().contains("'content' is required"));
-    }
-
-    #[test]
-    fn set_prompt_sets_identity() {
-        let (_host, slots) = slots_from(
-            "setter",
-            r#"
-            maki.api.set_prompt({
-                slot = "identity",
-                content = "New identity",
-            })
-            "#,
-        );
-        assert_eq!(
-            contents(&slots, PromptId::System, Slot::Identity),
-            ["New identity"]
-        );
-    }
-
-    #[test]
     fn set_prompt_explicit_system_prompt() {
         let (_host, slots) = slots_from(
             "setter",
@@ -2601,35 +2577,6 @@ mod tests {
         );
         assert!(contents(&slots, PromptId::Research, Slot::Identity).is_empty());
         assert!(contents(&slots, PromptId::General, Slot::Identity).is_empty());
-    }
-
-    #[test]
-    fn prompt_field_targets_specific_prompt() {
-        let (_host, slots) = slots_from(
-            "targeter",
-            r#"
-            maki.api.register_prompt_hint({
-                slot = "tool_usage",
-                prompt = "general",
-                content = "General hint",
-            })
-            "#,
-        );
-        assert_eq!(
-            contents(&slots, PromptId::General, Slot::ToolUsage),
-            ["General hint"]
-        );
-        assert!(contents(&slots, PromptId::System, Slot::ToolUsage).is_empty());
-    }
-
-    #[test]
-    fn set_prompt_invalid_prompt_rejected() {
-        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-        let r = host.load_source(
-            "bad",
-            r#"maki.api.set_prompt({ slot = "identity", prompt = "nope", content = "x" })"#,
-        );
-        assert!(r.is_err());
     }
 
     #[test]
@@ -2681,26 +2628,17 @@ mod tests {
         assert!(!assemble(PromptId::Research, &slots, "").contains("never lands"));
     }
 
-    #[test]
-    fn empty_prompt_table_is_rejected() {
+    #[test_case(r#"set_prompt({ slot = "identity" })"#, "'content' is required" ; "content_missing")]
+    #[test_case(r#"register_prompt_hint({ slot = "tool_usage", content = "" })"#, "empty" ; "content_empty")]
+    #[test_case(r#"set_prompt({ slot = "identity", prompt = "nope", content = "x" })"#, "unknown 'prompt'" ; "prompt_unknown")]
+    #[test_case(r#"set_prompt({ slot = "identity", prompt = {}, content = "x" })"#, "no sequence entries" ; "prompt_table_empty")]
+    fn invalid_prompt_call_says_why(call: &str, reason: &str) {
         let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-        let r = host.load_source(
-            "bad",
-            r#"maki.api.set_prompt({ slot = "identity", prompt = {}, content = "x" })"#,
-        );
-        assert!(r.is_err());
-        assert!(r.unwrap_err().to_string().contains("no sequence entries"));
-    }
-
-    #[test]
-    fn content_must_not_be_empty() {
-        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-        let r = host.load_source(
-            "bad",
-            r#"maki.api.register_prompt_hint({ slot = "tool_usage", content = "" })"#,
-        );
-        assert!(r.is_err());
-        assert!(r.unwrap_err().to_string().contains("empty"));
+        let err = host
+            .load_source("bad", &format!("maki.api.{call}"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(reason), "{err}");
     }
 
     #[test]
@@ -2967,6 +2905,31 @@ mod tests {
     const HELP_ANSWERED: &str = "true nil";
     const UI_NEVER_HEARD: &str = "the plugin never reached the UI";
     const HELP_NEVER_ASKED: &str = "the deferred action never asked the UI";
+    /// Parks the load long enough for a timer an earlier plugin set to come due.
+    const SLOW_LOAD: &str = "maki.async.sleep(20)";
+
+    fn next_ui_call(ui: &mut UnboundedReceiver<UiAction>) -> UiAction {
+        loop {
+            if let action @ (UiAction::Flash(_) | UiAction::Builtin { .. }) =
+                wait_next(ui, KEYBIND_TIMEOUT).expect(UI_NEVER_HEARD)
+            {
+                return action;
+            }
+        }
+    }
+
+    fn answer_help(ui: &mut UnboundedReceiver<UiAction>) {
+        let UiAction::Builtin {
+            action: BuiltinAction::Help,
+            reply_tx,
+            ..
+        } = next_ui_call(ui)
+        else {
+            panic!("{HELP_NEVER_ASKED}");
+        };
+        reply_tx.send(true).unwrap();
+        assert!(matches!(next_ui_call(ui), UiAction::Flash(msg) if msg == HELP_ANSWERED));
+    }
 
     /// The UI answers only after every plugin loaded, and startup waits for
     /// the load, so a round trip from a plugin's top level would hang maki.
@@ -2976,28 +2939,49 @@ mod tests {
         let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
         let mut ui = host.take_ui_action_rx().unwrap();
         host.load_source("early_ui", UI_CALLS_AT_LOAD).unwrap();
-        let mut next = || loop {
-            if let action @ (UiAction::Flash(_) | UiAction::Builtin { .. }) =
-                wait_next(&mut ui, KEYBIND_TIMEOUT).expect(UI_NEVER_HEARD)
-            {
-                break action;
-            }
-        };
 
         let refused = format!("nil {PLUGIN_LOADING_ERR}");
         for _ in 0..2 {
-            assert!(matches!(next(), UiAction::Flash(msg) if msg == refused));
+            assert!(matches!(next_ui_call(&mut ui), UiAction::Flash(msg) if msg == refused));
         }
-        let UiAction::Builtin {
-            action: BuiltinAction::Help,
-            reply_tx,
-            ..
-        } = next()
-        else {
-            panic!("{HELP_NEVER_ASKED}");
-        };
-        reply_tx.send(true).unwrap();
-        assert!(matches!(next(), UiAction::Flash(msg) if msg == HELP_ANSWERED));
+        answer_help(&mut ui);
+    }
+
+    const RUN_AWAITING_TIMERS: &str = r#"
+    maki.async.run(function()
+        for _ = 1, 20 do
+            maki.async.await(1, function(done) maki.defer_fn(done, 1) end)
+        end
+        maki.async.spawn(ask)
+    end)
+    "#;
+
+    /// All ask the UI while plugins still load and nobody can answer. The
+    /// later loads must get past them, and the answer comes once the UI is up.
+    ///
+    /// The next load does wait for a run, and the run for its timers, so those
+    /// have to fire without the UI. There are many of them so that some are set
+    /// while that load already waits.
+    #[test_case("maki.defer_fn(ask, 0)" ; "timer")]
+    #[test_case("maki.defer_fn(function() maki.async.run(ask) end, 0)" ; "run_under_a_timer")]
+    #[test_case("maki.async.spawn(ask)" ; "spawned_task")]
+    #[test_case(RUN_AWAITING_TIMERS ; "run_awaiting_timers")]
+    fn a_ui_roundtrip_from_startup_waits_for_the_ui_and_blocks_no_load(call: &str) {
+        let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        let asking = format!(
+            r#"
+            local function ask()
+                local value, err = maki.ui.action("help")
+                maki.ui.flash(tostring(value) .. " " .. tostring(err))
+            end
+            {call}
+            "#
+        );
+        host.load_source("asking", &asking).unwrap();
+        host.load_source("slow", SLOW_LOAD).unwrap();
+        host.load_source("last", "").unwrap();
+
+        answer_help(&mut host.take_ui_action_rx().unwrap());
     }
 
     /// A buffer belongs to a task and the top level runs in none. The load

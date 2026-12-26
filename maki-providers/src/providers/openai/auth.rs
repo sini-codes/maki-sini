@@ -5,17 +5,15 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use maki_storage::StateDir;
 use maki_storage::auth::{OAuthTokens, delete_tokens, load_tokens, now_millis, save_tokens};
-use reqwest::Client;
 use serde::Deserialize;
 use tokio::time::sleep;
-use tracing::{debug, error, warn};
+use tracing::{debug, error};
 
 use crate::AgentError;
 use crate::providers::managed_auth::OAuthFlow;
 use crate::providers::oauth_loopback::{self, LoginMethod, Loopback};
-use crate::providers::{ResolvedAuth, client_builder, status_and_text, urlenc};
+use crate::providers::{ResolvedAuth, status_and_text, urlenc};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const PROVIDER: &str = super::SLUG;
 const DISPLAY_NAME: &str = "OpenAI";
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -33,6 +31,9 @@ const POLL_SAFETY_MARGIN: Duration = Duration::from_secs(3);
 const TOKEN_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 const POLL_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_EXPIRES_SECS: u64 = 3600;
+const DEVICE_DEFAULT_INTERVAL_SECS: u64 = 5;
+const DEVICE_MIN_INTERVAL_SECS: u64 = 1;
 
 #[derive(Deserialize)]
 struct DeviceCodeResponse {
@@ -54,16 +55,6 @@ struct TokenResponse {
     #[serde(default)]
     id_token: Option<String>,
     expires_in: Option<u64>,
-}
-
-fn http_client(timeout: Duration) -> Result<Client, AgentError> {
-    client_builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(timeout)
-        .build()
-        .map_err(|e| AgentError::Config {
-            message: format!("http client: {e}"),
-        })
 }
 
 fn extract_account_id(token: &str) -> Option<String> {
@@ -93,17 +84,8 @@ fn extract_account_id(token: &str) -> Option<String> {
         .map(String::from)
 }
 
-fn extract_account_id_from_tokens(resp: &TokenResponse) -> Option<String> {
-    if let Some(id_token) = &resp.id_token
-        && let Some(id) = extract_account_id(id_token)
-    {
-        return Some(id);
-    }
-    extract_account_id(&resp.access_token)
-}
-
 async fn request_device_code() -> Result<DeviceCodeResponse, AgentError> {
-    let client = http_client(TOKEN_EXCHANGE_TIMEOUT)?;
+    let client = oauth_loopback::side_client(TOKEN_EXCHANGE_TIMEOUT)?;
     let body = serde_json::json!({"client_id": CLIENT_ID});
     let json_body = serde_json::to_vec(&body)?;
 
@@ -130,8 +112,12 @@ async fn request_device_code() -> Result<DeviceCodeResponse, AgentError> {
 }
 
 async fn poll_device_token(device: &DeviceCodeResponse) -> Result<DeviceTokenResponse, AgentError> {
-    let client = http_client(POLL_TIMEOUT)?;
-    let interval_secs = device.interval.parse::<u64>().unwrap_or(5).max(1);
+    let client = oauth_loopback::side_client(POLL_TIMEOUT)?;
+    let interval_secs = device
+        .interval
+        .parse::<u64>()
+        .unwrap_or(DEVICE_DEFAULT_INTERVAL_SECS)
+        .max(DEVICE_MIN_INTERVAL_SECS);
     let poll_interval = Duration::from_secs(interval_secs) + POLL_SAFETY_MARGIN;
     let deadline = std::time::Instant::now() + POLL_TIMEOUT;
 
@@ -180,7 +166,7 @@ async fn exchange_authorization_code(
     verifier: &str,
     redirect_uri: &str,
 ) -> Result<TokenResponse, AgentError> {
-    let client = http_client(TOKEN_EXCHANGE_TIMEOUT)?;
+    let client = oauth_loopback::side_client(TOKEN_EXCHANGE_TIMEOUT)?;
 
     let form_body = format!(
         "grant_type=authorization_code\
@@ -232,8 +218,12 @@ fn authorization_url(redirect_uri: &str, challenge: &str, state: &str) -> String
 }
 
 fn into_oauth_tokens(resp: TokenResponse) -> OAuthTokens {
-    let account_id = extract_account_id_from_tokens(&resp);
-    let expires = now_millis() + resp.expires_in.unwrap_or(3600) * 1000;
+    let account_id = resp
+        .id_token
+        .as_deref()
+        .and_then(extract_account_id)
+        .or_else(|| extract_account_id(&resp.access_token));
+    let expires = now_millis() + resp.expires_in.unwrap_or(DEFAULT_EXPIRES_SECS) * 1000;
     OAuthTokens {
         access: resp.access_token,
         refresh: resp.refresh_token,
@@ -254,7 +244,7 @@ pub(crate) async fn refresh_tokens(tokens: &OAuthTokens) -> Result<OAuthTokens, 
     let expired = tokens.is_expired();
     debug!(expired, "refreshing OpenAI OAuth tokens");
 
-    let client = http_client(TOKEN_EXCHANGE_TIMEOUT)?;
+    let client = oauth_loopback::side_client(TOKEN_EXCHANGE_TIMEOUT)?;
     let form_body = format!(
         "grant_type=refresh_token&refresh_token={}&client_id={}",
         urlenc(&tokens.refresh),
@@ -311,7 +301,7 @@ pub fn resolve(dir: &StateDir) -> Result<(ResolvedAuth, Option<OAuthTokens>), Ag
         return Ok((ResolvedAuth::bearer(PROVIDER, &creds.api_key)?, None));
     }
 
-    Err(AgentError::Config {
+    Err(AgentError::NotConfigured {
         message: "not authenticated, run `maki auth login openai` or set OPENAI_API_KEY".into(),
     })
 }
@@ -359,12 +349,10 @@ async fn browser_login() -> Result<TokenResponse, AgentError> {
     let redirect_uri = redirect_uri();
     let authorize_url = authorization_url(&redirect_uri, &challenge, &state);
     println!("Open this URL in your browser:\n\n  {authorize_url}\n");
-    if let Err(e) = crate::open_url(&authorize_url) {
-        warn!(error = %e, "failed to open browser");
-    }
+    oauth_loopback::open_login_page(&redirect_uri, &state, &authorize_url);
     println!("Waiting for OpenAI OAuth callback on {redirect_uri}...");
 
-    let callback = server.wait(&state).await.map_err(|e| {
+    let callback = server.wait(&state, &authorize_url).await.map_err(|e| {
         error!(error = %e, "OpenAI browser authorization failed");
         e
     })?;

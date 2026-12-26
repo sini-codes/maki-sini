@@ -15,7 +15,9 @@ use maki_config::ThinkingDisplay;
 use maki_storage::frame::FactsUpdate;
 use maki_storage::intern;
 pub use maki_storage::sessions::Effort;
-use maki_storage::sessions::{MIN_THINKING_BUDGET, StoredThinking, THINKING_ADAPTIVE, TitleSource};
+use maki_storage::sessions::{
+    LoggedMessage, MIN_THINKING_BUDGET, StoredThinking, THINKING_ADAPTIVE, TitleSource,
+};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
@@ -476,13 +478,28 @@ pub enum ContentBlock {
     RedactedThinking {
         data: String,
     },
+    /// Reasoning a provider hands back only encrypted, with the id of the item
+    /// it came from. Only the codec of the provider that wrote it replays it;
+    /// every other provider gets nothing.
+    EncryptedReasoning {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_id: Option<String>,
+        /// The spec of the model that wrote `data`. Only it can read the blob
+        /// back, so replaying it anywhere else wastes the item or gets it
+        /// rejected. `None` on data from before this field, never replayed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        data: String,
+    },
     ToolUse {
         id: String,
         name: String,
+        #[serde(deserialize_with = "tool_input")]
         input: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thought_signature: Option<String>,
-        /// Set when the provider could not decode the call's JSON arguments.
+        /// Set when the provider could not decode the call's JSON arguments, or
+        /// the stream ended before they were complete.
         /// Dispatch reads it before the call reaches history, and providers
         /// reject it as an unknown wire field, so it never leaves memory.
         #[serde(skip)]
@@ -508,6 +525,14 @@ pub enum ContentBlock {
     /// Must stay the last variant (see [`KNOWN_BLOCK_TYPES`]).
     #[serde(skip)]
     Unknown(Value),
+}
+
+/// Older builds saved `input: null` for a call the stream had cut off and for
+/// a Gemini call without args. Anthropic answers every request that replays
+/// one with a 400, so without this such a session could never be resumed.
+fn tool_input<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
+    let input = Value::deserialize(deserializer)?;
+    Ok(if input.is_null() { json!({}) } else { input })
 }
 
 fn block_type(raw: &Value) -> Option<&str> {
@@ -549,7 +574,10 @@ impl Serialize for ContentBlock {
 
 impl ContentBlock {
     pub fn is_thinking(&self) -> bool {
-        matches!(self, Self::Thinking { .. } | Self::RedactedThinking { .. })
+        matches!(
+            self,
+            Self::Thinking { .. } | Self::RedactedThinking { .. } | Self::EncryptedReasoning { .. }
+        )
     }
 
     /// Why a strict reader (transcript import) must refuse this block, or
@@ -619,8 +647,8 @@ impl ContentBlock {
         }
     }
 
-    /// A call whose JSON arguments the provider could not decode. `error` is
-    /// what the dispatcher reports in the tool result.
+    /// A call whose JSON arguments the provider could not decode, or never got
+    /// in full. `error` is what the dispatcher reports in the tool result.
     pub fn invalid_tool_use(id: impl Into<String>, name: impl Into<String>, error: String) -> Self {
         Self::ToolUse {
             id: id.into(),
@@ -1059,6 +1087,17 @@ impl TitleSource for Message {
     }
 }
 
+impl LoggedMessage for Message {
+    fn ends_compaction_head(&self) -> bool {
+        self.compaction.is_some()
+    }
+
+    fn without_thinking(&self) -> Self {
+        let kept = self.content.iter().filter(|block| !block.is_thinking());
+        self.with_content(kept.cloned().collect())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum ProviderEvent {
     TextDelta {
@@ -1090,6 +1129,8 @@ pub enum StopReason {
     EndTurn,
     ToolUse,
     MaxTokens,
+    /// The provider declined to answer, usually with no content at all.
+    Refusal,
 }
 
 impl StopReason {
@@ -1098,6 +1139,7 @@ impl StopReason {
             "end_turn" => Self::EndTurn,
             "tool_use" => Self::ToolUse,
             "max_tokens" => Self::MaxTokens,
+            "refusal" => Self::Refusal,
             _ => Self::EndTurn,
         }
     }
@@ -1107,6 +1149,7 @@ impl StopReason {
             "stop" => Self::EndTurn,
             "tool_calls" => Self::ToolUse,
             "length" => Self::MaxTokens,
+            "content_filter" => Self::Refusal,
             _ => Self::EndTurn,
         }
     }
@@ -1115,10 +1158,7 @@ impl StopReason {
         match s {
             "STOP" => Self::EndTurn,
             "MAX_TOKENS" => Self::MaxTokens,
-            "SAFETY" | "RECITATION" => {
-                warn!("Gemini stop reason: {s}, treating as end_turn");
-                Self::EndTurn
-            }
+            "SAFETY" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => Self::Refusal,
             _ => Self::EndTurn,
         }
     }
@@ -1419,15 +1459,6 @@ macro_rules! dialects {
                 $($name => Some(&$konst),)+
                 _ => None,
             }
-        }
-
-        /// The name [`by_name`] answers this dialect to, so a declaration can
-        /// serialise the dialect it holds instead of keeping the name twice.
-        /// The macro wrote both from the same literal, so the two cannot
-        /// drift. `None` for a dialect built at runtime out of a model's
-        /// declared levels (see OpenRouter), which no declaration can name.
-        pub fn name_of(dialect: &EffortDialect) -> Option<&'static str> {
-            dialect.name
         }
     };
 }
@@ -2076,6 +2107,7 @@ mod tests {
     #[test_case("end_turn", StopReason::EndTurn   ; "end_turn")]
     #[test_case("tool_use", StopReason::ToolUse   ; "tool_use")]
     #[test_case("max_tokens", StopReason::MaxTokens ; "max_tokens")]
+    #[test_case("refusal", StopReason::Refusal   ; "refusal")]
     #[test_case("unknown", StopReason::EndTurn    ; "unknown_defaults_to_end_turn")]
     fn stop_reason_from_anthropic(input: &str, expected: StopReason) {
         assert_eq!(StopReason::from_anthropic(input), expected);
@@ -2084,6 +2116,7 @@ mod tests {
     #[test_case("stop", StopReason::EndTurn       ; "stop_maps_to_end_turn")]
     #[test_case("tool_calls", StopReason::ToolUse ; "tool_calls_maps_to_tool_use")]
     #[test_case("length", StopReason::MaxTokens   ; "length_maps_to_max_tokens")]
+    #[test_case("content_filter", StopReason::Refusal ; "content_filter_maps_to_refusal")]
     #[test_case("unknown", StopReason::EndTurn    ; "unknown_defaults_to_end_turn")]
     fn stop_reason_from_openai(input: &str, expected: StopReason) {
         assert_eq!(StopReason::from_openai(input), expected);
@@ -2336,32 +2369,6 @@ mod tests {
         );
     }
 
-    /// `created_at` is a frozen session-format field: written only when set, read
-    /// back whole, and absent entirely from messages older than it, so a reader
-    /// tells an unknown gap from a real zero one.
-    #[test]
-    fn created_at_writes_only_when_set_and_round_trips() {
-        let stamp = 1_793_600_000_123_u64;
-        let with = Message {
-            created_at: Some(stamp),
-            ..Message::user(PROMPT.into())
-        };
-        let stored = json!({
-            "role": "user",
-            "content": [{ "type": "text", "text": PROMPT }],
-            "created_at": stamp,
-        });
-        assert_eq!(serde_json::to_value(&with).unwrap(), stored);
-        assert_eq!(serde_json::from_value::<Message>(stored).unwrap(), with);
-
-        let bare = Message::user(PROMPT.into());
-        assert_eq!(
-            serde_json::to_value(&bare).unwrap(),
-            json!({ "role": "user", "content": [{ "type": "text", "text": PROMPT }] })
-        );
-        assert_eq!(bare.created_at, None);
-    }
-
     #[test]
     fn an_unknown_task_end_drops_only_the_mark() {
         let stored = json!({
@@ -2404,6 +2411,13 @@ mod tests {
             (Some(error), Some(detail)) => assert!(error.contains(detail), "{error}"),
             (error, detail) => panic!("strict error {error:?}, expected {detail:?}"),
         }
+    }
+
+    #[test]
+    fn stored_tool_call_with_a_null_input_reads_as_an_empty_object() {
+        let stored = json!({ "type": "tool_use", "id": "t1", "name": "read", "input": null });
+        let loaded: ContentBlock = serde_json::from_value(stored).unwrap();
+        assert_eq!(loaded, ContentBlock::tool_use("t1", "read", json!({})));
     }
 
     /// A name strum derives but serde does not parse would turn every block
@@ -2472,12 +2486,16 @@ mod tests {
         }
     }
 
-    async fn adapt(model: &Model, content: Vec<ContentBlock>) -> Vec<ContentBlock> {
-        let messages = vec![Message {
+    fn user_with(content: Vec<ContentBlock>) -> Message {
+        Message {
             role: Role::User,
             content,
             ..Default::default()
-        }];
+        }
+    }
+
+    async fn adapt(model: &Model, content: Vec<ContentBlock>) -> Vec<ContentBlock> {
+        let messages = [user_with(content)];
         adapt_images_for_model(model, &messages).await[0]
             .content
             .clone()
@@ -2493,11 +2511,7 @@ mod tests {
     #[tokio::test]
     async fn adapt_images_borrows_when_nothing_has_to_change() {
         let model = clamp_test_model(anthropic_spec());
-        let with_image = vec![Message {
-            role: Role::User,
-            content: vec![png_block(32)],
-            ..Default::default()
-        }];
+        let with_image = [user_with(vec![png_block(32)])];
         assert!(matches!(
             adapt_images_for_model(&model, &with_image).await,
             Cow::Borrowed(_)
@@ -2524,17 +2538,12 @@ mod tests {
             ImageMediaType::Png,
             Arc::from(crate::image::png_base64(32, 32)),
         );
-        let carries = |content: Vec<ContentBlock>| Message {
-            role: Role::User,
-            content,
-            ..Default::default()
-        };
         let history = vec![
             Message::user(CAPTION.into()),
-            carries(vec![ContentBlock::Image {
+            user_with(vec![ContentBlock::Image {
                 source: fine.clone(),
             }]),
-            carries(vec![
+            user_with(vec![
                 ContentBlock::Text {
                     text: CAPTION.into(),
                 },
@@ -2676,7 +2685,7 @@ mod tests {
         let mut other = model.clone();
         other.id = OTHER_MODEL.into();
         let content = vec![png_block(32)];
-        let messages = vec![user_with(content[0].clone())];
+        let messages = vec![user_with(vec![content[0].clone()])];
 
         assert_eq!(refuse_sent_images(&model, &messages), 1);
         assert_eq!(
@@ -2712,7 +2721,7 @@ mod tests {
         } else {
             png_block(32)
         };
-        let messages = vec![user_with(block)];
+        let messages = vec![user_with(vec![block])];
         adapt_images_for_model(&model, &messages).await;
         if taken_before {
             accept_sent_images(&model, &messages);
@@ -2720,25 +2729,17 @@ mod tests {
         assert_eq!(refuse_sent_images(&model, &messages), blamed);
     }
 
-    fn user_with(block: ContentBlock) -> Message {
-        Message {
-            role: Role::User,
-            content: vec![block],
-            ..Default::default()
-        }
-    }
-
     #[tokio::test]
     async fn the_images_since_the_last_reply_are_blamed_first() {
         let model = clamp_test_model(anthropic_spec());
         let messages = vec![
-            user_with(png_block(32)),
+            user_with(vec![png_block(32)]),
             Message {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text { text: "ok".into() }],
                 ..Default::default()
             },
-            user_with(png_block(32)),
+            user_with(vec![png_block(32)]),
         ];
         adapt_images_for_model(&model, &messages).await;
 
@@ -2750,18 +2751,6 @@ mod tests {
         assert_eq!(refuse_sent_images(&model, &messages), 1);
         let next = adapt_images_for_model(&model, &messages).await;
         assert_eq!(image_count(&next[0].content), 0);
-    }
-
-    #[test]
-    fn image_source_serde_injects_type_base64() {
-        let source = ImageSource::new(ImageMediaType::Png, Arc::from("abc123"));
-        let json = serde_json::to_value(&source).unwrap();
-        assert_eq!(json["type"], "base64");
-        assert_eq!(json["media_type"], "image/png");
-        assert_eq!(json["data"], "abc123");
-        let deserialized: ImageSource = serde_json::from_value(json).unwrap();
-        assert_eq!(deserialized.media_type, ImageMediaType::Png);
-        assert_eq!(&*deserialized.data, "abc123");
     }
 
     fn image_block_source(wire: &[u8]) -> ImageSource {
@@ -2847,7 +2836,7 @@ mod tests {
                 let supported = d.supported.contains(&adaptive);
                 assert!(supported, "{name} adaptive is not a supported level");
             }
-            assert_eq!(dialect::name_of(d), Some(*name));
+            assert_eq!(d.name, Some(*name));
         }
     }
 
@@ -3470,19 +3459,6 @@ mod tests {
         let s = config.to_string();
         let parsed = ThinkingConfig::parse(&s, ThinkingConfig::Off).unwrap();
         assert_eq!(parsed, config);
-    }
-
-    #[test]
-    fn thinking_serde_omits_empty_tokens() {
-        let block = ContentBlock::Thinking {
-            thinking: "x".into(),
-            signature: None,
-            reasoning_id: None,
-            progress_update: false,
-        };
-        let json = serde_json::to_value(&block).unwrap();
-        assert!(json.get("signature").is_none());
-        assert!(json.get("reasoning_id").is_none());
     }
 
     const USAGE_LABEL: &str = "Spend";

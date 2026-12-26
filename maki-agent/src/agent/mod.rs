@@ -10,7 +10,7 @@ mod transcript;
 
 pub use compaction::{CompactReason, CompactTrigger, compact};
 pub use display_order::{DisplayItem, display_order, observation_detail, observation_line};
-pub use frame::{HostPrompt, RunContext, RunContextBuilder};
+pub use frame::{HostPrompt, RunContext, RunContextBuilder, base_tools};
 pub use history::{
     Cutter, History, HistorySnapshot, SharedHeader, SharedMessages, UNAVAILABLE_RESULT,
     USER_CANCEL_MARKER, close_dangling_tool_calls, live_header, live_history, live_snapshot,
@@ -23,5 +23,7 @@ pub use instructions::{
 };
 #[cfg(test)]
 pub(crate) use run::testing;
-pub use run::{Agent, AgentParams, AgentRunParams, ModelSlot, resolve_compaction_model};
+pub use run::{
+    Agent, AgentParams, AgentRunParams, ModelSlot, is_continue_prompt, resolve_compaction_model,
+};
 pub use transcript::{NEWER_FORMAT, SessionExport, Transcript, TranscriptError, check_messages};

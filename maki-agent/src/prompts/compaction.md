@@ -12,3 +12,5 @@ Focus on information that would be helpful for continuing the conversation, incl
 Your summary should be comprehensive enough to provide context but concise enough to be quickly understood.
 
 Do not respond to any questions in the conversation, only output the summary.
+
+You are NOT allowed to call any tools. Respond with text only, producing the summary as your reply.

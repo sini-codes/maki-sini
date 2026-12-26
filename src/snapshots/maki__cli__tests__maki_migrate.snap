@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 Data migration utilities
 
-Usage: maki migrate <COMMAND>
+Usage: maki-sini migrate <COMMAND>
 
 Commands:
   xdg        Move ~/.maki/ to the XDG directories (maki also does this on startup)

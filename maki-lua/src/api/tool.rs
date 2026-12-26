@@ -9,7 +9,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use maki_agent::agent::tool_dispatch::routed_view;
 use maki_agent::prompt::{PromptId, Slot, SlotKind, ValidNames};
 use maki_agent::tools::Tool;
-use maki_agent::tools::registry::{RegisteredTool, ToolRegistry};
+use maki_agent::tools::registry::{Header, RegisteredTool, ToolRegistry};
 use maki_agent::tools::schema::{ParamSchema, to_json_schema, try_from_json, validate};
 use maki_agent::tools::{
     BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError,
@@ -383,22 +383,21 @@ impl ToolInvocation for LuaToolInvocation {
         let plugin = Arc::clone(&self.plugin);
         let input = self.input.clone();
         let tx = self.tx.clone();
-        let fallback = tool.to_string();
         HeaderFuture::Pending {
-            fallback: fallback.clone(),
+            fallback: Arc::clone(&tool),
             fut: Box::pin(async move {
                 let sent = tx.send(Request::ComputeHeader {
-                    plugin: Arc::clone(&plugin),
+                    plugin,
                     tool: Arc::clone(&tool),
                     input,
                     reply: reply_tx,
                 });
                 if sent.is_err() {
-                    return HeaderResult::plain(fallback);
+                    return HeaderResult::plain(tool.to_string());
                 }
                 reply_rx
                     .await
-                    .unwrap_or_else(|_| HeaderResult::plain(fallback))
+                    .unwrap_or_else(|_| HeaderResult::plain(tool.to_string()))
             }),
         }
     }
@@ -747,14 +746,14 @@ fn register_prompt(
 ///   audiences       (string[]) Which model audiences see the tool. Values: "main", "sub", "all". Default: all audiences.
 ///   kind            (string)   Optional grouping label (e.g. "filesystem").
 ///   timeout         (number)   Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
-///   header          (function) Optional. Called before execution, returns a string or BufHandle for the one-line header.
+///   header          (function) Optional. `header(input)` returns a string or Buf for the one-line header, or `{ header = string_or_buf, compact = text }`. The optional `compact` string supplies alternate plain text for live subagent cards. Only its first line is used, trimmed. A blank line falls back to the regular header.
 ///   restore         (function) Optional. Called to re-render a previous tool result. Receives `(tool_name, input, output, ctx)`.
 ///   start           (function) Optional. Called when the tool call starts, before the handler runs.
 ///   describe        (function) Optional. Returns a custom description string for the current context.
 ///   examples        (table)    Optional. Array of example input objects for documentation.
 ///   permission_scopes (string|function) Field name in schema (string) or `function(input)` returning a list of path scopes that need write permission. Declaring it is what puts the tool in front of the permission prompt, and it requires `permission`.
 ///   permission      (string|table) The capability the tool reaches: "fs_read", "fs_write", "net", "run", or "env". Your plugin must hold it, and so must any plugin that pre-approves the tool, hooks it, or hands it to a session. Without `permission_scopes` the tool never prompts, the right declaration for read-only tools. Pass `{}` when the handler calls no guarded `maki` function and no other tool. Such a tool needs no grant and is free to hand to a session. It cannot have `permission_scopes` or `mutable_path`, and older maki versions refuse it, so set `min_maki_version`. Leaving `permission` out costs those plugins every permission except `agent` and `input`.
-///   mutable_path    (string)   Schema field name (type: string) for the primary path the tool writes. Required with `permission = "fs_write"`. Declaring it is what gets the tool, from the dispatcher and never from the handler: serialization of concurrent calls on that file, the stale-read rejection, the plan-mode block, and the permission boundary check.
+///   mutable_path    (string)   Schema field name (type: string) for the primary path the tool writes. Required with `permission = "fs_write"`. Declaring it is what gets the tool, from the dispatcher and never from the handler: serialization of concurrent calls on that file, and stale-read rejection.
 ///   start_annotation (string|table) Schema field used to annotate the start header with a count (string) or timeout (`{ field, kind="timeout" }`).
 ///   needs_background (boolean) Offer the tool only to a model that can move a call to the background itself: the main agent of a session where background tasks are on. Default: false. A schema property can set the same key to hide just that (optional) parameter. The choice is made when the session's tool list is built, and a call that names a hidden parameter still validates.
 /// @return
@@ -784,7 +783,111 @@ fn register_tool(
     #[ctx] reach: PluginReach,
     spec: Table,
 ) -> LuaResult<()> {
-    register_tool_from_lua(lua, &spec, pending, reach.permissions())
+    let name: String = spec
+        .get("name")
+        .map_err(|_| mlua::Error::runtime("register_tool: missing 'name'"))?;
+    if !is_valid_tool_name(&name) {
+        return Err(mlua::Error::runtime(format!(
+            "register_tool: invalid name '{name}'"
+        )));
+    }
+    let description: String = spec.get("description").unwrap_or_default();
+    if description.trim().is_empty() {
+        return Err(mlua::Error::runtime(
+            "register_tool: description must be non-empty",
+        ));
+    }
+    let handler: Function = spec
+        .get("handler")
+        .map_err(|_| mlua::Error::runtime("register_tool: missing 'handler'"))?;
+    let schema_table: LuaValue = spec
+        .get("schema")
+        .map_err(|_| mlua::Error::runtime("register_tool: missing 'schema'"))?;
+    let audiences: Option<mlua::Table> = spec.opt("audiences").ok().flatten();
+
+    let schema_val: Value = lua.from_value(schema_table)?;
+    let param_schema = try_from_json(&schema_val).map_err(mlua::Error::runtime)?;
+
+    if !spec.get::<LuaValue>("permission_scope")?.is_nil() {
+        return Err(mlua::Error::runtime(
+            "register_tool: 'permission_scope' was removed; use permission_scopes = \"<field>\" or permission_scopes = function(input) ... end",
+        ));
+    }
+    let mutable_path_field = require_schema_field(&spec, "mutable_path", &schema_val)?;
+    let permission = parse_tool_permission(lua, &spec, &name, &schema_val, reach.permissions())?;
+    if mutable_path_field.is_some() && matches!(permission, Some(DeclaredReach::Inert)) {
+        return Err(mlua::Error::runtime(format!(
+            "register_tool: '{name}' {INERT_WITH_MUTABLE_PATH_ERR}"
+        )));
+    }
+    if mutable_path_field.is_none()
+        && matches!(&permission, Some(DeclaredReach::Capability(p)) if p.permission == Permission::FsWrite)
+    {
+        return Err(mlua::Error::runtime(format!(
+            "register_tool: '{name}' declares permission 'fs_write' but no 'mutable_path', \
+             so write serialization and the stale-read check would be silently skipped. Add 'mutable_path' naming the \
+             schema field that holds the path it writes"
+        )));
+    }
+
+    let header_fn: Option<Function> = spec.opt("header").ok().flatten();
+    let restore_fn: Option<Function> = spec.opt("restore").ok().flatten();
+    let start_fn: Option<Function> = spec.opt("start").ok().flatten();
+    let kind: Option<Arc<str>> = spec
+        .get::<String>("kind")
+        .ok()
+        .map(|s| Arc::from(s.as_str()));
+    let audience = parse_audience(audiences, ToolAudience::default())?;
+    let background_only = BackgroundOnly::from_spec(&spec, &schema_val)?;
+    let timeout = parse_timeout(&spec)?;
+    let start_annotation = parse_start_annotation(&spec, &schema_val)?;
+    let handler_key: RegistryKey = lua.create_registry_value(handler)?;
+    let header_key = header_fn
+        .map(|f| lua.create_registry_value(f))
+        .transpose()?;
+    let restore_key = restore_fn
+        .map(|f| lua.create_registry_value(f))
+        .transpose()?;
+    let start_key = start_fn.map(|f| lua.create_registry_value(f)).transpose()?;
+
+    let describe_fn: Option<Function> = spec.opt("describe").ok().flatten();
+    let describe_key = describe_fn
+        .map(|f| lua.create_registry_value(f))
+        .transpose()?;
+
+    let examples: Option<Value> =
+        spec_opt::<Table>(&spec, "examples", "a table (array of example inputs)")?
+            .map(|t| lua.from_value(LuaValue::Table(t)))
+            .transpose()
+            .map_err(|e| mlua::Error::runtime(format!("register_tool: invalid examples: {e}")))?;
+
+    let name: Arc<str> = Arc::from(name.as_str());
+
+    pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(PendingTool {
+            meta: ToolMeta {
+                name,
+                description,
+                schema: param_schema,
+                audience,
+                kind,
+                mutable_path_field,
+                timeout,
+                start_annotation,
+                examples,
+                background_only,
+            },
+            handler_key,
+            header_key,
+            restore_key,
+            start_key,
+            permission,
+            describe_key,
+        });
+
+    Ok(())
 }
 
 /// Declare an agent permission rule for a native tool. Use it to pre-allow
@@ -867,7 +970,51 @@ fn register_command(
     #[ctx] reach: PluginReach,
     spec: Table,
 ) -> LuaResult<()> {
-    register_command_from_lua(lua, &spec, plugin, reach)
+    let mut name: String = spec
+        .get("name")
+        .map_err(|_| mlua::Error::runtime("register_command: missing 'name'"))?;
+    if name.is_empty() {
+        return Err(mlua::Error::runtime(
+            "register_command: name must be non-empty",
+        ));
+    }
+    if !name.starts_with('/') {
+        name.insert(0, '/');
+    }
+    let description: String = spec.get("description").unwrap_or_default();
+    let max_args = parse_nargs(&spec)?;
+    let handler: Function = spec
+        .get("handler")
+        .map_err(|_| mlua::Error::runtime("register_command: missing 'handler'"))?;
+
+    let handler_key = lua.create_registry_value(handler)?;
+    let name: Arc<str> = Arc::from(name.as_str());
+    let description: Arc<str> = Arc::from(description.as_str());
+
+    {
+        let mut map = lua
+            .app_data_mut::<CommandHandlerMap>()
+            .ok_or_else(|| mlua::Error::runtime("register_command: not initialized"))?;
+        map.entry(Arc::clone(&plugin)).or_default().insert(
+            Arc::clone(&name),
+            CommandEntry {
+                handler: handler_key,
+                description,
+                reach,
+                max_args,
+            },
+        );
+    }
+
+    let map = lua
+        .app_data_ref::<CommandHandlerMap>()
+        .ok_or_else(|| mlua::Error::runtime("register_command: not initialized"))?;
+    let writer = lua
+        .app_data_ref::<LuaCommandWriter>()
+        .ok_or_else(|| mlua::Error::runtime("register_command: not initialized"))?;
+    publish_command_snapshot(&map, &writer);
+
+    Ok(())
 }
 
 /// Runs a slash command by name, exactly as typing it in the input would.
@@ -1073,6 +1220,10 @@ fn get_tools(lua: &Lua, opts: Option<Table>) -> LuaResult<Table> {
 /// includes `header` and `restore` handle functions (wrapped so they never
 /// throw).
 ///
+/// `header(input)` returns the first line as a list of spans, or nil. Pass
+/// `header(input, { compact = true })` for the compact text as a single
+/// span, or the regular spans if the tool supplies no compact text.
+///
 /// `tool_search` and MCP tools (`server__tool` names) never enter the
 /// registry. For them the table holds only `name`, `header`, and the
 /// `format` ("plain" or "markdown") of the standalone call, enough for a
@@ -1105,8 +1256,9 @@ fn get_tool(lua: &Lua, name: String) -> LuaResult<LuaValue> {
     };
     let t = tool_entry_to_lua(lua, &entry)?;
     if let Some((header, restore)) = local_tool_handles(&name) {
+        let name: Arc<str> = name.into();
         if let Some(f) = header {
-            t.set("header", wrap_header(lua, name.clone(), f)?)?;
+            t.set("header", wrap_header(lua, Arc::clone(&name), f)?)?;
         }
         if let Some(f) = restore {
             t.set("restore", wrap_restore(lua, name, f)?)?;
@@ -1165,8 +1317,9 @@ fn routed_tool_entry(lua: &Lua, name: String) -> LuaResult<LuaValue> {
     let t = lua.create_table()?;
     t.set("name", name.as_str())?;
     t.set("format", format_name(view.markdown))?;
+    let name: Arc<str> = name.into();
     let summary = {
-        let name = name.clone();
+        let name = Arc::clone(&name);
         lua.create_function(move |lua, input: LuaValue| {
             let input = lua_to_json(lua, &input)?;
             Ok(routed_view(&name, &input).map(|view| view.summary))
@@ -1211,49 +1364,77 @@ fn background_params(schema: &Value, offered: Option<Value>) -> Vec<String> {
 }
 
 /// Async so wrapped fns can yield (e.g. bash restore highlights inline).
-fn wrap_nothrow(
+fn wrap_nothrow<Fut>(
     lua: &Lua,
-    tool: String,
+    tool: Arc<str>,
     handle: &'static str,
     f: Function,
-    norm: fn(&Lua, LuaValue) -> LuaResult<LuaValue>,
-) -> LuaResult<Function> {
-    lua.create_async_function(move |lua, args: MultiValue| {
-        let (f, tool) = (f.clone(), tool.clone());
+    call: fn(Lua, Function, MultiValue) -> Fut,
+) -> LuaResult<Function>
+where
+    Fut: Future<Output = LuaResult<LuaValue>> + Send + 'static,
+{
+    lua.create_async_function(move |lua, args| {
+        let tool = Arc::clone(&tool);
+        let result = call(lua, f.clone(), args);
         async move {
-            match f.call_async::<LuaValue>(args).await {
-                Ok(v) => norm(&lua, v),
-                Err(e) => {
-                    tracing::warn!(tool, handle, error = %e, "get_tool handle failed");
-                    Ok(LuaValue::Nil)
-                }
-            }
+            Ok(result.await.unwrap_or_else(|e| {
+                tracing::warn!(%tool, handle, error = %e, "get_tool handle failed");
+                LuaValue::Nil
+            }))
         }
     })
 }
 
+pub(crate) fn compact_line(text: &str) -> Option<&str> {
+    let line = text.lines().next()?.trim();
+    (!line.is_empty()).then_some(line)
+}
+
+pub(crate) fn normalize_header(value: LuaValue) -> Option<HeaderResult> {
+    let (value, compact) = match value {
+        LuaValue::Table(t) => (
+            t.raw_get("header").ok()?,
+            t.raw_get::<LuaValue>("compact").ok(),
+        ),
+        value => (value, None),
+    };
+    let header = match value {
+        LuaValue::String(s) => Header::Plain(s.to_str().ok()?.to_owned()),
+        LuaValue::UserData(ud) => Header::Styled(ud.borrow::<BufHandle>().ok()?.buf.take()),
+        _ => return None,
+    };
+    let compact = compact.and_then(|value| {
+        let text = value.as_string()?.to_str().ok()?;
+        compact_line(&text).map(str::to_owned)
+    });
+    Some(HeaderResult { header, compact })
+}
+
 /// Normalizes a header fn to one spans line or nil: a plain string gets
 /// the standalone header style, a buf return contributes its first line.
-fn wrap_header(lua: &Lua, tool: String, f: Function) -> LuaResult<Function> {
-    wrap_nothrow(lua, tool, "header", f, |lua, v| match v {
-        LuaValue::String(s) => {
-            let span = lua.create_table()?;
-            span.raw_set(1, s)?;
-            span.raw_set(2, PLAIN_HEADER_STYLE)?;
-            let line = lua.create_table()?;
-            line.raw_set(1, span)?;
-            Ok(LuaValue::Table(line))
-        }
-        LuaValue::UserData(ud) => {
-            let Ok(h) = ud.borrow::<BufHandle>() else {
-                return Ok(LuaValue::Nil);
-            };
-            match h.buf.read().first() {
-                Some(line) => Ok(LuaValue::Table(line_to_lua(lua, line)?)),
-                None => Ok(LuaValue::Nil),
+fn wrap_header(lua: &Lua, tool: Arc<str>, f: Function) -> LuaResult<Function> {
+    wrap_nothrow(lua, tool, "header", f, |lua, f, mut args| async move {
+        let input = args.pop_front().unwrap_or(LuaValue::Nil);
+        let opts = args.front().and_then(LuaValue::as_table);
+        let compact = opts.opt_bool("compact");
+        let Some(result) = normalize_header(f.call_async(input).await?) else {
+            return Ok(LuaValue::Nil);
+        };
+        let header = match (compact, result.compact) {
+            (Some(true), Some(text)) => Header::Plain(text),
+            _ => result.header,
+        };
+        match header {
+            Header::Plain(text) => {
+                let span = lua.create_sequence_from([text.as_str(), PLAIN_HEADER_STYLE])?;
+                Ok(LuaValue::Table(lua.create_sequence_from([span])?))
             }
+            Header::Styled(snap) => match snap.lines.first() {
+                Some(line) => Ok(LuaValue::Table(line_to_lua(&lua, line)?)),
+                None => Ok(LuaValue::Nil),
+            },
         }
-        _ => Ok(LuaValue::Nil),
     })
 }
 
@@ -1263,19 +1444,14 @@ fn wrap_header(lua: &Lua, tool: String, f: Function) -> LuaResult<Function> {
 /// a real `LuaCtx` or a plain `{ tool_output_lines =, state =, session_id =,
 /// task_id =, reason = }` table (how batch drives child restores); either way
 /// the fn sees a restore `LuaCtx`.
-fn wrap_restore(lua: &Lua, tool: String, f: Function) -> LuaResult<Function> {
-    let prepped = lua.create_async_function(move |lua, mut args: MultiValue| {
-        let f = f.clone();
-        async move {
-            let ctx = normalize_restore_ctx(&lua, args.get(3))?;
-            while args.len() < 4 {
-                args.push_back(LuaValue::Nil);
-            }
-            args[3] = ctx;
-            f.call_async::<MultiValue>(args).await
+fn wrap_restore(lua: &Lua, tool: Arc<str>, f: Function) -> LuaResult<Function> {
+    wrap_nothrow(lua, tool, "restore", f, |lua, f, mut args| async move {
+        let ctx = normalize_restore_ctx(&lua, args.get(3))?;
+        while args.len() < 4 {
+            args.push_back(LuaValue::Nil);
         }
-    })?;
-    wrap_nothrow(lua, tool, "restore", prepped, |_lua, v| {
+        args[3] = ctx;
+        let v = f.call_async::<LuaValue>(args).await?;
         Ok(match &v {
             LuaValue::UserData(ud) if ud.is::<BufHandle>() => v,
             LuaValue::Table(t) => t
@@ -1428,11 +1604,12 @@ fn parse_start_annotation(spec: &Table, schema: &Value) -> LuaResult<Option<Star
 }
 
 pub(crate) fn permission_keys() -> String {
-    Permission::ALL
-        .iter()
-        .map(|p| p.manifest_key())
-        .collect::<Vec<_>>()
-        .join(", ")
+    manifest_keys(Permission::ALL)
+}
+
+pub(crate) fn manifest_keys(perms: &[Permission]) -> String {
+    let keys: Vec<&str> = perms.iter().map(|perm| perm.manifest_key()).collect();
+    keys.join(", ")
 }
 
 /// Reads both keys together, so the pair enters the runtime whole and only
@@ -1509,120 +1686,6 @@ fn parse_tool_permission(
     })))
 }
 
-fn register_tool_from_lua(
-    lua: &Lua,
-    spec: &Table,
-    pending: PendingTools,
-    permissions: &PluginPermissions,
-) -> LuaResult<()> {
-    let name: String = spec
-        .get("name")
-        .map_err(|_| mlua::Error::runtime("register_tool: missing 'name'"))?;
-    if !is_valid_tool_name(&name) {
-        return Err(mlua::Error::runtime(format!(
-            "register_tool: invalid name '{name}'"
-        )));
-    }
-    let description: String = spec.get("description").unwrap_or_default();
-    if description.trim().is_empty() {
-        return Err(mlua::Error::runtime(
-            "register_tool: description must be non-empty",
-        ));
-    }
-    let handler: Function = spec
-        .get("handler")
-        .map_err(|_| mlua::Error::runtime("register_tool: missing 'handler'"))?;
-    let schema_table: LuaValue = spec
-        .get("schema")
-        .map_err(|_| mlua::Error::runtime("register_tool: missing 'schema'"))?;
-    let audiences: Option<mlua::Table> = spec.opt("audiences").ok().flatten();
-
-    let schema_val: Value = lua.from_value(schema_table)?;
-    let param_schema = try_from_json(&schema_val).map_err(mlua::Error::runtime)?;
-
-    if !spec.get::<LuaValue>("permission_scope")?.is_nil() {
-        return Err(mlua::Error::runtime(
-            "register_tool: 'permission_scope' was removed; use permission_scopes = \"<field>\" or permission_scopes = function(input) ... end",
-        ));
-    }
-    let mutable_path_field = require_schema_field(spec, "mutable_path", &schema_val)?;
-    let permission = parse_tool_permission(lua, spec, &name, &schema_val, permissions)?;
-    if mutable_path_field.is_some() && matches!(permission, Some(DeclaredReach::Inert)) {
-        return Err(mlua::Error::runtime(format!(
-            "register_tool: '{name}' {INERT_WITH_MUTABLE_PATH_ERR}"
-        )));
-    }
-    if mutable_path_field.is_none()
-        && matches!(&permission, Some(DeclaredReach::Capability(p)) if p.permission == Permission::FsWrite)
-    {
-        return Err(mlua::Error::runtime(format!(
-            "register_tool: '{name}' declares permission 'fs_write' but no 'mutable_path', \
-             so write serialization, the stale-read check, the plan-mode block and the \
-             boundary check would all be silently skipped. Add 'mutable_path' naming the \
-             schema field that holds the path it writes"
-        )));
-    }
-
-    let header_fn: Option<Function> = spec.opt("header").ok().flatten();
-    let restore_fn: Option<Function> = spec.opt("restore").ok().flatten();
-    let start_fn: Option<Function> = spec.opt("start").ok().flatten();
-    let kind: Option<Arc<str>> = spec
-        .get::<String>("kind")
-        .ok()
-        .map(|s| Arc::from(s.as_str()));
-    let audience = parse_audience(audiences, ToolAudience::default())?;
-    let background_only = BackgroundOnly::from_spec(spec, &schema_val)?;
-    let timeout = parse_timeout(spec)?;
-    let start_annotation = parse_start_annotation(spec, &schema_val)?;
-    let handler_key: RegistryKey = lua.create_registry_value(handler)?;
-    let header_key = header_fn
-        .map(|f| lua.create_registry_value(f))
-        .transpose()?;
-    let restore_key = restore_fn
-        .map(|f| lua.create_registry_value(f))
-        .transpose()?;
-    let start_key = start_fn.map(|f| lua.create_registry_value(f)).transpose()?;
-
-    let describe_fn: Option<Function> = spec.opt("describe").ok().flatten();
-    let describe_key = describe_fn
-        .map(|f| lua.create_registry_value(f))
-        .transpose()?;
-
-    let examples: Option<Value> =
-        spec_opt::<Table>(spec, "examples", "a table (array of example inputs)")?
-            .map(|t| lua.from_value(LuaValue::Table(t)))
-            .transpose()
-            .map_err(|e| mlua::Error::runtime(format!("register_tool: invalid examples: {e}")))?;
-
-    let name: Arc<str> = Arc::from(name.as_str());
-
-    pending
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(PendingTool {
-            meta: ToolMeta {
-                name,
-                description,
-                schema: param_schema,
-                audience,
-                kind,
-                mutable_path_field,
-                timeout,
-                start_annotation,
-                examples,
-                background_only,
-            },
-            handler_key,
-            header_key,
-            restore_key,
-            start_key,
-            permission,
-            describe_key,
-        });
-
-    Ok(())
-}
-
 /// Matching only needs an upper bound, so "+" and "*" both become MAX;
 /// minimums ("+" vs "*") are left for handlers to enforce.
 fn parse_nargs(spec: &Table) -> LuaResult<usize> {
@@ -1636,59 +1699,6 @@ fn parse_nargs(spec: &Table) -> LuaResult<usize> {
         },
         _ => Err(mlua::Error::runtime(NARGS_ERR)),
     }
-}
-
-fn register_command_from_lua(
-    lua: &Lua,
-    spec: &Table,
-    plugin: Arc<str>,
-    reach: PluginReach,
-) -> LuaResult<()> {
-    let mut name: String = spec
-        .get("name")
-        .map_err(|_| mlua::Error::runtime("register_command: missing 'name'"))?;
-    if name.is_empty() {
-        return Err(mlua::Error::runtime(
-            "register_command: name must be non-empty",
-        ));
-    }
-    if !name.starts_with('/') {
-        name.insert(0, '/');
-    }
-    let description: String = spec.get("description").unwrap_or_default();
-    let max_args = parse_nargs(spec)?;
-    let handler: Function = spec
-        .get("handler")
-        .map_err(|_| mlua::Error::runtime("register_command: missing 'handler'"))?;
-
-    let handler_key = lua.create_registry_value(handler)?;
-    let name: Arc<str> = Arc::from(name.as_str());
-    let description: Arc<str> = Arc::from(description.as_str());
-
-    {
-        let mut map = lua
-            .app_data_mut::<CommandHandlerMap>()
-            .ok_or_else(|| mlua::Error::runtime("register_command: not initialized"))?;
-        map.entry(Arc::clone(&plugin)).or_default().insert(
-            Arc::clone(&name),
-            CommandEntry {
-                handler: handler_key,
-                description,
-                reach,
-                max_args,
-            },
-        );
-    }
-
-    let map = lua
-        .app_data_ref::<CommandHandlerMap>()
-        .ok_or_else(|| mlua::Error::runtime("register_command: not initialized"))?;
-    let writer = lua
-        .app_data_ref::<LuaCommandWriter>()
-        .ok_or_else(|| mlua::Error::runtime("register_command: not initialized"))?;
-    publish_command_snapshot(&map, &writer);
-
-    Ok(())
 }
 
 pub(crate) type ToolCallResult = Result<String, String>;

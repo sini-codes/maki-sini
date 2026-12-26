@@ -10,11 +10,11 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display, Formatter, Write};
+use std::slice;
 use std::sync::{LazyLock, Mutex};
 
-use jsonrepair::{Options as RepairOpts, loads as repair_loads};
 use serde_json::{Value, json};
-use tracing::{debug, warn};
+use tracing::warn;
 
 pub(crate) const PARAM_PREVIEW_MAX: usize = 120;
 
@@ -24,6 +24,17 @@ const JSON_ENCODED_OBJECT_HINT: &str = "Pass a JSON object, not a JSON-encoded s
 const ARRAY_MISSING_ITEMS: &str = "array schema missing items";
 /// Beyond this many, a missing-parameter error says how many were left out.
 const UNKNOWN_KEYS_MAX: usize = 3;
+/// Keywords that hold a schema or a list of schemas.
+const SUBSCHEMA_KEYS: &[&str] = &[
+    "items",
+    "additionalProperties",
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "not",
+];
+/// Keywords that hold schemas by name.
+const SUBSCHEMA_MAP_KEYS: &[&str] = &["properties", "$defs", "definitions"];
 
 /// Keyed by the schema's JSON text, not `Value` equality, which ignores key
 /// order, so a hit always hands the model the property order the plugin wrote.
@@ -121,37 +132,21 @@ pub enum ParamSchema {
 }
 
 pub fn to_json_schema(s: &ParamSchema) -> Value {
-    match s {
+    let (mut schema, description) = match s {
         ParamSchema::Primitive { kind, description } => {
-            let mut v = json!({ "type": kind.to_string() });
-            if !description.is_empty() {
-                v["description"] = json!(description);
-            }
-            v
+            (json!({ "type": kind.to_string() }), description)
         }
         ParamSchema::Enum {
             variants,
             description,
             ..
-        } => {
-            let mut v = json!({ "type": "string", "enum": variants });
-            if !description.is_empty() {
-                v["description"] = json!(description);
-            }
-            v
-        }
+        } => (json!({ "type": "string", "enum": variants }), description),
         ParamSchema::Array {
             items, description, ..
-        } => {
-            let mut v = json!({
-                "type": "array",
-                "items": to_json_schema(items),
-            });
-            if !description.is_empty() {
-                v["description"] = json!(description);
-            }
-            v
-        }
+        } => (
+            json!({ "type": "array", "items": to_json_schema(items) }),
+            description,
+        ),
         ParamSchema::Object {
             properties,
             description,
@@ -172,26 +167,18 @@ pub fn to_json_schema(s: &ParamSchema) -> Value {
             if !required.is_empty() {
                 v["required"] = json!(required);
             }
-            if !description.is_empty() {
-                v["description"] = json!(description);
-            }
-            v
+            (v, description)
         }
-        ParamSchema::OpenObject { description } => {
-            let mut v = json!({ "type": "object", "additionalProperties": true });
-            if !description.is_empty() {
-                v["description"] = json!(description);
-            }
-            v
-        }
-        ParamSchema::Any { description } => {
-            if description.is_empty() {
-                json!({})
-            } else {
-                json!({ "description": description })
-            }
-        }
+        ParamSchema::OpenObject { description } => (
+            json!({ "type": "object", "additionalProperties": true }),
+            description,
+        ),
+        ParamSchema::Any { description } => (json!({}), description),
+    };
+    if !description.is_empty() {
+        schema["description"] = json!(description);
     }
+    schema
 }
 
 /// Leaks everything to get `&'static` lifetimes for `ParamSchema`. Each
@@ -204,20 +191,16 @@ pub fn try_from_json(v: &Value) -> Result<&'static ParamSchema, String> {
     }
 }
 
-fn hint_of(schema: &Value) -> &'static str {
-    schema
-        .get("hint")
-        .and_then(Value::as_str)
-        .map(|s| -> &'static str { Box::leak(s.to_owned().into_boxed_str()) })
-        .unwrap_or("")
+fn leak(s: &str) -> &'static str {
+    Box::leak(Box::from(s))
+}
+
+fn leaked_field(schema: &Value, key: &str) -> &'static str {
+    schema.get(key).and_then(Value::as_str).map_or("", leak)
 }
 
 fn build_schema(v: &Value) -> Result<&'static ParamSchema, String> {
-    let description: &'static str = v
-        .get("description")
-        .and_then(|d| d.as_str())
-        .map(|s| -> &'static str { Box::leak(s.to_owned().into_boxed_str()) })
-        .unwrap_or("");
+    let description = leaked_field(v, "description");
 
     let type_str = v.get("type").and_then(|t| t.as_str());
 
@@ -230,7 +213,7 @@ fn build_schema(v: &Value) -> Result<&'static ParamSchema, String> {
                     .iter()
                     .map(|e| -> Result<&'static str, String> {
                         let s = e.as_str().ok_or("enum variant must be a string")?;
-                        Ok(Box::leak(s.to_owned().into_boxed_str()))
+                        Ok(leak(s))
                     })
                     .collect::<Result<Vec<_>, _>>()?
                     .into_boxed_slice(),
@@ -253,10 +236,7 @@ fn build_schema(v: &Value) -> Result<&'static ParamSchema, String> {
                                             "value_alias target '{target}' is not an enum variant"
                                         ));
                                     }
-                                    Ok((
-                                        Box::leak(alias.clone().into_boxed_str()),
-                                        Box::leak(target.to_owned().into_boxed_str()),
-                                    ))
+                                    Ok((leak(alias), leak(target)))
                                 },
                             )
                             .collect::<Result<Vec<_>, _>>()?
@@ -267,7 +247,7 @@ fn build_schema(v: &Value) -> Result<&'static ParamSchema, String> {
             ParamSchema::Enum {
                 variants,
                 aliases,
-                hint: hint_of(v),
+                hint: leaked_field(v, "hint"),
                 description,
             }
         }
@@ -339,7 +319,6 @@ fn parse_object_schema(v: &Value, description: &'static str) -> Result<ParamSche
         props_map
             .iter()
             .map(|(name, sub)| -> Result<Property, String> {
-                let static_name: &'static str = Box::leak(name.clone().into_boxed_str());
                 let inline_required = sub
                     .get("required")
                     .and_then(|r| r.as_bool())
@@ -347,25 +326,22 @@ fn parse_object_schema(v: &Value, description: &'static str) -> Result<ParamSche
                 let static_schema: &'static ParamSchema = build_schema(sub)?;
                 let is_required = inline_required || required.contains(&name.as_str());
                 let aliases: &'static [&'static str] = match sub.get("alias") {
-                    Some(Value::String(s)) => {
-                        let leaked: &'static str = Box::leak(s.clone().into_boxed_str());
-                        Box::leak(vec![leaked].into_boxed_slice())
-                    }
+                    Some(Value::String(s)) => Box::leak(Box::new([leak(s)])),
                     Some(Value::Array(arr)) => Box::leak(
                         arr.iter()
                             .filter_map(|v| v.as_str())
-                            .map(|s| -> &'static str { Box::leak(s.to_owned().into_boxed_str()) })
+                            .map(leak)
                             .collect::<Vec<_>>()
                             .into_boxed_slice(),
                     ),
                     _ => &[],
                 };
                 Ok((
-                    static_name,
+                    leak(name),
                     static_schema,
                     is_required,
                     aliases,
-                    hint_of(sub),
+                    leaked_field(sub, "hint"),
                 ))
             })
             .collect::<Result<Vec<_>, _>>()?
@@ -731,7 +707,16 @@ fn validate_object(
         match map.remove(*name) {
             Some(v) if v.is_null() && !required => {}
             Some(v) => {
-                let validated = path.with_field(name, |p| walk(sub_schema, v, p))?;
+                let is_null = v.is_null();
+                let validated =
+                    path.with_field(name, |p| walk(sub_schema, v, p))
+                        .map_err(|mut err| {
+                            // To a model, null is how you leave a field out.
+                            if is_null && err.hint.is_empty() {
+                                err.hint = *hint;
+                            }
+                            err
+                        })?;
                 out.insert((*name).into(), validated);
             }
             None if *required => {
@@ -889,24 +874,36 @@ fn parse_bool_like(s: &str) -> Option<bool> {
 }
 
 fn coerce_str_to(s: &str, expected: ParamKind) -> Option<Value> {
-    let trimmed = s.trim();
-    if !matches!(trimmed.as_bytes().first(), Some(b'[' | b'{')) {
-        return None;
-    }
+    serde_json::from_str::<Value>(s)
+        .ok()
+        .or_else(|| serde_json::from_str(&escape_raw_controls(s)?).ok())
+        .filter(|parsed| ParamKind::of(parsed) == expected)
+}
 
-    if let Ok(parsed) = serde_json::from_str::<Value>(s)
-        && ParamKind::of(&parsed) == expected
-    {
-        return Some(parsed);
+/// Escapes the line breaks and tabs a model left raw inside a string literal.
+/// None when the string also holds escapes other than `\"`: the model may have
+/// skipped one level of escaping, and then a `\n` meant for the code it writes
+/// would silently turn into a line break.
+fn escape_raw_controls(json: &str) -> Option<String> {
+    let mut out = String::with_capacity(json.len());
+    let mut in_string = false;
+    let mut chars = json.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                if chars.next() != Some('"') {
+                    return None;
+                }
+                out.push_str("\\\"");
+            }
+            _ if in_string && ch < ' ' => out.push_str(&format!("\\u{:04x}", u32::from(ch))),
+            _ => {
+                in_string ^= ch == '"';
+                out.push(ch);
+            }
+        }
     }
-
-    let repaired = repair_loads(s, &RepairOpts::default()).ok()?;
-    if ParamKind::of(&repaired) == expected {
-        debug!(input = %preview(s), "repaired malformed JSON");
-        Some(repaired)
-    } else {
-        None
-    }
+    Some(out)
 }
 
 fn log_coercion(
@@ -926,12 +923,13 @@ fn log_coercion(
     );
 }
 
-/// Sanitize a tool input schema to comply with OpenAI function-calling requirements.
+/// Sanitize a tool input schema to comply with what strict providers require.
 ///
 /// OpenAI requires the top-level `parameters` of every function to be an object
 /// schema with `properties` and `required` as an array. MCP servers and plugins
 /// can return schemas that break these rules, so this function repairs them
-/// before they are sent to a provider.
+/// before they are sent to a provider. Gemini also wants a `type` on every
+/// schema, see `infer_literal_types`.
 ///
 /// A root without `type` is always made an object. The root describes the named
 /// arguments of a function, so nothing else fits, and strict providers (MiniMax,
@@ -945,6 +943,7 @@ pub fn sanitize_tool_input_schema(mut schema: Value) -> Value {
         schema = json!({ "type": "object" });
     }
     sanitize_property_schema(&mut schema);
+    infer_literal_types(&mut schema);
     if schema != original {
         tracing::debug!(
             from = %original,
@@ -976,6 +975,61 @@ fn sanitize_object_schema(map: &mut serde_json::Map<String, Value>) {
         for (_, prop_schema) in props {
             sanitize_property_schema(prop_schema);
         }
+    }
+}
+
+/// The one JSON type every literal of an `enum` (or the `const` value) can
+/// have, or `None` when they disagree or are not primitives.
+fn literal_type(map: &serde_json::Map<String, Value>) -> Option<&'static str> {
+    let values = match map.get("enum") {
+        Some(Value::Array(values)) if !values.is_empty() => values.as_slice(),
+        _ => slice::from_ref(map.get("const")?),
+    };
+    let mut inferred: Option<&'static str> = None;
+    for value in values {
+        let kind = match value {
+            Value::String(_) => "string",
+            Value::Bool(_) => "boolean",
+            Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+            Value::Number(_) => "number",
+            _ => return None,
+        };
+        inferred = match (inferred, kind) {
+            (None, kind) => Some(kind),
+            (Some(prev), kind) if prev == kind => Some(prev),
+            (Some("integer" | "number"), "integer" | "number") => Some("number"),
+            _ => return None,
+        };
+    }
+    inferred
+}
+
+/// Gemini and Vertex reject a schema without `type`, but a bare
+/// `{"enum": [...]}` or `{"const": ...}` is legal JSON Schema and common in MCP
+/// servers. The literals already pin the type, so spelling it out never changes
+/// what the schema accepts, and it is safe anywhere, even in `not` or a union
+/// branch. Mixed literals stay typeless rather than guessing wrong.
+fn infer_literal_types(schema: &mut Value) {
+    match schema {
+        Value::Object(map) => {
+            if !map.contains_key("type")
+                && let Some(inferred) = literal_type(map)
+            {
+                map.insert("type".to_string(), json!(inferred));
+            }
+            for key in SUBSCHEMA_KEYS {
+                if let Some(subschema) = map.get_mut(*key) {
+                    infer_literal_types(subschema);
+                }
+            }
+            for key in SUBSCHEMA_MAP_KEYS {
+                if let Some(subschemas) = map.get_mut(*key).and_then(Value::as_object_mut) {
+                    subschemas.values_mut().for_each(infer_literal_types);
+                }
+            }
+        }
+        Value::Array(schemas) => schemas.iter_mut().for_each(infer_literal_types),
+        _ => {}
     }
 }
 
@@ -1011,38 +1065,29 @@ fn sanitize_array_schema(map: &mut serde_json::Map<String, Value>) {
     // Only the first element is kept; multi-element tuples are a non-goal
     // for the current tool schema boundary.
     if let Some(prefix) = map.remove("prefixItems") {
-        let items = match prefix {
-            Value::Array(mut arr) if !arr.is_empty() => {
-                let mut first = arr.remove(0);
-                sanitize_property_schema(&mut first);
-                first
-            }
-            _ => Value::Object(serde_json::Map::new()),
-        };
-        map.insert("items".to_string(), items);
+        map.insert("items".to_string(), first_item(prefix));
     }
 
-    if let Some(items) = map.get_mut("items") {
-        if items.is_array() {
-            let old = std::mem::take(items);
-            let mut arr = match old {
-                Value::Array(arr) => arr,
-                _ => Vec::new(),
-            };
-            let new_items = if arr.is_empty() {
-                Value::Object(serde_json::Map::new())
-            } else {
-                let mut first = arr.remove(0);
-                sanitize_property_schema(&mut first);
-                first
-            };
-            *items = new_items;
-        } else {
-            sanitize_property_schema(items);
+    match map.get_mut("items") {
+        Some(items) if items.is_array() => *items = first_item(items.take()),
+        Some(items) => sanitize_property_schema(items),
+        None => {
+            map.insert("items".to_string(), json!({}));
         }
-    } else {
-        map.insert("items".to_string(), Value::Object(serde_json::Map::new()));
     }
+}
+
+fn first_item(tuple: Value) -> Value {
+    let Value::Array(items) = tuple else {
+        return json!({});
+    };
+    items.into_iter().next().map_or_else(
+        || json!({}),
+        |mut first| {
+            sanitize_property_schema(&mut first);
+            first
+        },
+    )
 }
 
 fn sanitize_required(map: &mut serde_json::Map<String, Value>) {
@@ -1564,9 +1609,9 @@ mod tests {
     }
 
     #[test]
-    fn coerce_stringified_array_with_unescaped_inner_quotes_via_repair() {
-        let broken = r#"[{"old_string": "const x = { \"color\": 1 };", "new_string": "fixed"}]"#;
-        let input = json!({"path": "/x", "edits": broken});
+    fn coerce_stringified_array_with_escaped_inner_quotes() {
+        let edits = r#"[{"old_string": "const x = { \"color\": 1 };", "new_string": "fixed"}]"#;
+        let input = json!({"path": "/x", "edits": edits});
         let out = validate(&MULTIEDIT_LIKE, input).unwrap();
         assert_eq!(out["edits"][0]["new_string"], "fixed");
     }
@@ -1644,6 +1689,14 @@ mod tests {
         assert_eq!(out["edits"][0]["old_string"], "a");
     }
 
+    #[test_case("[{\"old_string\": \"a\n\tb\", \"new_string\": \"c\"}]",        "a\n\tb"   ; "line_break_and_tab")]
+    #[test_case("[\n\t{\"old_string\": \"a\r\nb\", \"new_string\": \"c\"}\n]",   "a\r\nb"   ; "whitespace_between_tokens_is_kept")]
+    #[test_case("[{\"old_string\": \"\\\"a\nb\\\"\", \"new_string\": \"c\"}]", "\"a\nb\"" ; "next_to_escaped_quotes")]
+    fn raw_control_characters_in_stringified_json_are_kept(edits: &str, old_string: &str) {
+        let out = validate(&MULTIEDIT_LIKE, json!({"path": "/x", "edits": edits})).unwrap();
+        assert_eq!(out["edits"][0]["old_string"], old_string);
+    }
+
     #[test]
     fn prose_string_where_array_expected_still_errors() {
         let input = json!({"path": "/x", "edits": "please edit the file"});
@@ -1655,6 +1708,31 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test_case(&EDIT_ENTRY,  r#"{"tool": "bash">"#,                          ParamKind::Object ; "truncated_object")]
+    #[test_case(&EDITS_ARRAY, r#"[{"tool": "bash">"#,                         ParamKind::Array  ; "truncated_array")]
+    #[test_case(&EDIT_ENTRY,  r#"{"a": "b"c" >"#,                             ParamKind::Object ; "stray_quote_then_punctuation")]
+    #[test_case(&EDIT_ENTRY,  r#"{"old_string": "a", "new_string": "\d+"}"#,  ParamKind::Object ; "invalid_escape")]
+    #[test_case(&EDIT_ENTRY,  "{\"old_string\": \"a\\\n\", \"new_string\": \"b\"}", ParamKind::Object ; "backslash_before_a_raw_line_break")]
+    #[test_case(&EDIT_ENTRY,  "{\"old_string\": \"a\", \"new_string\": \"'\\n'\nb\"}", ParamKind::Object ; "raw_line_break_next_to_an_ambiguous_escape")]
+    fn malformed_stringified_json_is_a_type_error(
+        schema: &ParamSchema,
+        malformed: &str,
+        wanted: ParamKind,
+    ) {
+        let err = validate(schema, json!(malformed)).unwrap_err();
+        assert!(
+            matches!(
+                err.kind,
+                ToolInputErrorKind::TypeMismatch {
+                    expected,
+                    got: ParamKind::String,
+                    ..
+                } if expected == wanted
+            ),
+            "render: {err}"
+        );
     }
 
     const ALIAS_SCHEMA: ParamSchema = ParamSchema::Object {
@@ -1783,9 +1861,90 @@ mod tests {
     #[test_case(json!({"type": ["string", "null"]}) ; "type_union")]
     #[test_case(json!({"type": ["object", "null"], "properties": {}}) ; "nullable_object_union")]
     #[test_case(json!({"type": ["array", "null"], "items": {"type": "string"}}) ; "nullable_array_union")]
+    #[test_case(json!({"type": ["string", "null"], "enum": ["a"]}) ; "nullable_enum_union")]
     fn sanitize_leaves_unrecognized_untouched(input: Value) {
         let result = sanitize_tool_input_schema(input.clone());
         assert_eq!(result, input);
+    }
+
+    #[test_case(json!({"enum": ["wire_to_labels", "labels_to_wire"]}), json!({"type": "string", "enum": ["wire_to_labels", "labels_to_wire"]}) ; "string_enum")]
+    #[test_case(json!({"enum": [1, 2, 3]}), json!({"type": "integer", "enum": [1, 2, 3]}) ; "integer_enum")]
+    #[test_case(json!({"enum": [true, false]}), json!({"type": "boolean", "enum": [true, false]}) ; "boolean_enum")]
+    #[test_case(json!({"const": "fast"}), json!({"type": "string", "const": "fast"}) ; "string_const")]
+    #[test_case(json!({"enum": [1, 2.5]}), json!({"type": "number", "enum": [1, 2.5]}) ; "number_enum")]
+    #[test_case(json!({"type": "object", "additionalProperties": {"enum": ["a", "b"]}}), json!({"type": "object", "properties": {}, "additionalProperties": {"type": "string", "enum": ["a", "b"]}}) ; "additional_properties_enum")]
+    #[test_case(json!({"not": {"enum": ["a", "b"]}}), json!({"not": {"type": "string", "enum": ["a", "b"]}}) ; "not_enum")]
+    #[test_case(json!({"$defs": {"Mode": {"enum": ["a", "b"]}}}), json!({"$defs": {"Mode": {"type": "string", "enum": ["a", "b"]}}}) ; "defs_enum")]
+    #[test_case(json!({"definitions": {"Mode": {"enum": ["a", "b"]}}}), json!({"definitions": {"Mode": {"type": "string", "enum": ["a", "b"]}}}) ; "definitions_enum")]
+    fn sanitize_infers_type_for_typeless_literals(input: Value, expected: Value) {
+        let nested = json!({"type": "object", "properties": { ANY_PROP: input }});
+        let result = sanitize_tool_input_schema(nested);
+        assert_eq!(result["properties"][ANY_PROP], expected);
+    }
+
+    #[test]
+    fn sanitize_infers_type_inside_combinators() {
+        let input = json!({
+            "type": "object",
+            "properties": {
+                "mode": {"anyOf": [{"enum": ["fast", "slow"]}, {"type": "boolean"}]}
+            }
+        });
+        let result = sanitize_tool_input_schema(input);
+        assert_eq!(
+            result["properties"]["mode"]["anyOf"],
+            json!([{"type": "string", "enum": ["fast", "slow"]}, {"type": "boolean"}])
+        );
+    }
+
+    #[test]
+    fn sanitize_keeps_oneof_branch_required_lists() {
+        let input = json!({
+            "type": "object",
+            "properties": {
+                "target": {
+                    "oneOf": [
+                        {"type": "object", "required": ["path"]},
+                        {"type": "object", "required": ["url"]}
+                    ]
+                }
+            }
+        });
+        let result = sanitize_tool_input_schema(input.clone());
+        assert_eq!(result, input);
+    }
+
+    #[test]
+    fn sanitize_keeps_allof_extension_fields() {
+        let input = json!({
+            "type": "object",
+            "properties": {
+                "config": {
+                    "allOf": [
+                        {"type": "object", "properties": {"base": {"type": "string"}}, "required": ["base"]},
+                        {"type": "object", "properties": {"extra": {"enum": ["a", "b"]}}}
+                    ]
+                }
+            }
+        });
+        let result = sanitize_tool_input_schema(input.clone());
+        assert_eq!(
+            result["properties"]["config"]["allOf"][1]["properties"]["extra"],
+            json!({"type": "string", "enum": ["a", "b"]})
+        );
+        assert_eq!(
+            result["properties"]["config"]["allOf"][0],
+            input["properties"]["config"]["allOf"][0]
+        );
+    }
+
+    #[test_case(json!({"enum": ["fast", 1]}) ; "mixed_enum")]
+    #[test_case(json!({"enum": ["fast", null]}) ; "nullable_enum")]
+    #[test_case(json!({"enum": [{}]}) ; "object_enum")]
+    #[test_case(json!({"const": null}) ; "null_const")]
+    fn sanitize_leaves_ambiguous_literals_typeless(literals: Value) {
+        let input = json!({"type": "object", "properties": { ANY_PROP: literals }});
+        assert_eq!(sanitize_tool_input_schema(input.clone()), input);
     }
 
     #[test]
@@ -1793,7 +1952,7 @@ mod tests {
         let input = json!({
             "type": "object",
             "properties": {
-                "mode": {"enum": [1, 2, 3]},
+                "mode": {"enum": ["fast", 1]},
                 "name": {"type": ["string", "null"]},
                 "tags": {"items": {"type": "string"}}
             }

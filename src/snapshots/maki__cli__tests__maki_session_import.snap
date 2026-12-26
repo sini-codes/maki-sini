@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 Store a JSON transcript as a new session in this directory and print its ID
 
-Usage: maki session import [FILE]
+Usage: maki-sini session import [FILE]
 
 Arguments:
   [FILE]

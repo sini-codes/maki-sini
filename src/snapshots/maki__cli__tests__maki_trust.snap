@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 Manage projects that may load automatic shared project configuration
 
-Usage: maki trust <COMMAND>
+Usage: maki-sini trust <COMMAND>
 
 Commands:
   add     Trust a project to load automatic shared .maki configuration

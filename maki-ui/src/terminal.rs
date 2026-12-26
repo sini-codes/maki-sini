@@ -3,11 +3,11 @@ use std::env;
 use std::io::{self, Write, stdout};
 use std::panic;
 use std::path::Path;
-use std::process::Stdio;
-use std::sync::LazyLock;
+use std::process::{self, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -17,7 +17,7 @@ use crossterm::ExecutableCommand;
 use crossterm::clipboard::CopyToClipboard;
 use crossterm::cursor::{SetCursorStyle, Show};
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 #[cfg(not(windows))]
@@ -27,9 +27,11 @@ use crossterm::terminal::{
 };
 use maki_config::NotificationMethod;
 use maki_lua::{CursorShape, CursorStyle, GRAMMAR_THREAD_NAME};
+use maki_storage::id::MakiId;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui_image::picker::ProtocolType;
+use sha2::{Digest, Sha256};
 use tokio::process::Command as ProcessCommand;
 use tokio::time::timeout;
 
@@ -54,11 +56,29 @@ const PROGRAM_STATUS_ID_MAX_LEN: usize = 32;
 const PROGRAM_STATUS_ID_PUNCTUATION: &str = "_.+-";
 const TMUX_PANE_VAR: &str = "TMUX_PANE";
 const SCREEN_WINDOW_VAR: &str = "WINDOW";
+/// A terminal may drop anything longer, and would then bring back whatever was
+/// reported before.
+const PROGRAM_RESUME_MAX_BYTES: usize = 2048;
+const PROGRAM_RESUME_CLEAR: &str = "clear=1";
+/// Not the full path, because an update can move the binary.
+const RESUME_PROGRAM: &str = "maki";
+const RESUME_FLAG: &str = "-r";
 const HERDR_TERM_PROGRAM: &str = "herdr";
+const REX_TERM_PROGRAM: &str = "rex";
+const ITERM2_LC_TERMINAL: &str = "iTerm2";
+/// `ratatui-image` gives a Kitty virtual placement no size in cells, and 3.7.10
+/// is the first iTerm2 that takes it from the image. Older ones draw nothing.
+const ITERM2_KITTY_MIN_VERSION: (u32, u32, u32) = (3, 7, 10);
+const MUX_TERM_PREFIXES: [&str; 2] = ["tmux", "screen"];
+/// mosh gives its shell no variable with its own name. But mosh-server always
+/// sets this one, and ssh does not forward it, so it tells mosh from plain ssh.
+const MOSH_CHILD_VAR: &str = "NCURSES_NO_UTF8_ACS";
 
 static CAPS: LazyLock<TerminalCaps> = LazyLock::new(|| {
     TerminalCaps::from_env(|key| env::var_os(key).map(|value| value.to_string_lossy().into()))
 });
+
+static PROGRAM_RESUME_TOKEN: OnceLock<String> = OnceLock::new();
 
 pub(crate) struct TerminalGuard;
 
@@ -75,6 +95,10 @@ enum TerminalMux {
 /// client skips a write the native clipboard already made. So both go out
 /// there: the native write covers a client without wl-copy, xclip or xsel on
 /// a terminal that ignores OSC 52.
+///
+/// Rex does the same for a pane on another host's server, and over SSH the
+/// native clipboard is the remote machine's. A macOS host's pasteboard always
+/// accepts the write, so stopping there would never reach the user's clipboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClipboardRoute {
     NativeElseOsc52,
@@ -106,6 +130,7 @@ struct TmuxClient {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResolvedNotifier {
     Osc9,
+    Osc777,
     Bell,
     Notify,
 }
@@ -117,7 +142,7 @@ pub(crate) struct TerminalNotifier {
 
 impl TerminalNotifier {
     pub(crate) async fn new(configured: NotificationMethod) -> Option<Self> {
-        let notifier = resolve_notifier(configured, detect_osc9_support).await?;
+        let notifier = resolve_notifier(configured, detect_osc).await?;
         Some(Self {
             notifier,
             mux: caps().mux,
@@ -133,11 +158,16 @@ impl TerminalNotifier {
             desktop_notification(message, reason);
             return Ok(());
         }
-        write_sequence(&notification_sequence(self.notifier, self.mux, message))
+        write_sequence(&notification_sequence(
+            self.notifier,
+            self.mux,
+            message,
+            reason,
+        ))
     }
 }
 
-async fn detect_osc9_support() -> bool {
+async fn detect_osc() -> Option<ResolvedNotifier> {
     let term_program = env::var("TERM_PROGRAM").ok();
     let term = env::var("TERM").ok();
     let env = TerminalEnvironment {
@@ -145,7 +175,8 @@ async fn detect_osc9_support() -> bool {
         wezterm: env::var_os("WEZTERM_VERSION").is_some(),
         iterm: env::var_os("ITERM_SESSION_ID").is_some()
             || env::var_os("ITERM_PROFILE").is_some()
-            || env::var_os("ITERM_PROFILE_NAME").is_some(),
+            || env::var_os("ITERM_PROFILE_NAME").is_some()
+            || lc_terminal_is_iterm2(|key| env::var(key).ok()),
         kitty: env::var_os("KITTY_WINDOW_ID").is_some(),
         term: term.as_deref(),
     };
@@ -153,7 +184,7 @@ async fn detect_osc9_support() -> bool {
         Some(value) if normalize_terminal_id(value) == "tmux" => query_tmux_client().await,
         _ => None,
     };
-    auto_supports_osc9(&env, tmux.as_ref())
+    auto_osc(&env, tmux.as_ref())
 }
 
 fn normalize_terminal_id(value: &str) -> String {
@@ -165,54 +196,52 @@ fn normalize_terminal_id(value: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn supports_osc9(value: &str) -> bool {
-    matches!(
-        normalize_terminal_id(value).as_str(),
-        "ghostty"
-            | "iterm"
-            | "iterm2"
-            | "itermapp"
-            | "kitty"
-            | "warp"
-            | "warpterminal"
-            | "wezterm"
-            | "xtermghostty"
-            | "xtermkitty"
-    )
+/// Which OSC a terminal reads, by how it names itself. OSC 777 carries a
+/// title and a body, OSC 9 only a body, and iTerm2 is the one that reads
+/// just the latter. An unlisted terminal gets nothing here.
+fn osc_for(value: &str) -> Option<ResolvedNotifier> {
+    match normalize_terminal_id(value).as_str() {
+        "ghostty" | "kitty" | "rio" | "warp" | "warpterminal" | "wezterm" | "xtermghostty"
+        | "xtermkitty" | "xtermrio" => Some(ResolvedNotifier::Osc777),
+        "iterm" | "iterm2" | "itermapp" => Some(ResolvedNotifier::Osc9),
+        _ => None,
+    }
 }
 
 async fn resolve_notifier(
     configured: NotificationMethod,
-    auto_supports_osc9: impl AsyncFnOnce() -> bool,
+    detect: impl AsyncFnOnce() -> Option<ResolvedNotifier>,
 ) -> Option<ResolvedNotifier> {
     match configured {
         NotificationMethod::Off => None,
         NotificationMethod::Osc9 => Some(ResolvedNotifier::Osc9),
         NotificationMethod::Bell => Some(ResolvedNotifier::Bell),
-        NotificationMethod::Auto => Some(if auto_supports_osc9().await {
-            ResolvedNotifier::Osc9
-        } else {
-            ResolvedNotifier::Bell
-        }),
+        NotificationMethod::Auto => Some(detect().await.unwrap_or(ResolvedNotifier::Bell)),
         NotificationMethod::Notify => Some(ResolvedNotifier::Notify),
     }
 }
 
-fn auto_supports_osc9(env: &TerminalEnvironment<'_>, tmux: Option<&TmuxClient>) -> bool {
+fn auto_osc(env: &TerminalEnvironment<'_>, tmux: Option<&TmuxClient>) -> Option<ResolvedNotifier> {
     if let Some(term_program) = env.term_program.filter(|value| !value.trim().is_empty()) {
         if normalize_terminal_id(term_program) == "tmux" {
-            return tmux.is_some_and(|client| {
+            return tmux.and_then(|client| {
                 client
                     .term_type
                     .split_whitespace()
                     .next()
-                    .is_some_and(supports_osc9)
-                    || supports_osc9(&client.term_name)
+                    .and_then(osc_for)
+                    .or_else(|| osc_for(&client.term_name))
             });
         }
-        return supports_osc9(term_program);
+        return osc_for(term_program);
     }
-    env.wezterm || env.iterm || env.kitty || env.term.is_some_and(supports_osc9)
+    if env.wezterm || env.kitty {
+        Some(ResolvedNotifier::Osc777)
+    } else if env.iterm {
+        Some(ResolvedNotifier::Osc9)
+    } else {
+        env.term.and_then(osc_for)
+    }
 }
 
 async fn query_tmux_client() -> Option<TmuxClient> {
@@ -244,11 +273,27 @@ async fn query_tmux_client() -> Option<TmuxClient> {
 }
 
 fn sanitize_notification_message(message: &str) -> String {
-    let sanitized = visible_text(message);
-    if sanitized.is_empty() {
+    let message = sanitized_or_fallback(visible_text(message));
+    // OSC 9 reads a leading number as a ConEmu subcommand, so `4;` would
+    // turn a progress-looking preview into a progress report.
+    if message.starts_with(|c: char| c.is_ascii_digit()) {
+        format!(" {message}")
+    } else {
+        message
+    }
+}
+
+/// OSC 777 splits title and body on `;`, so a semicolon inside either would
+/// shift the fields.
+fn sanitize_osc777_field(text: &str) -> String {
+    sanitized_or_fallback(visible_text(&text.replace(';', " ")))
+}
+
+fn sanitized_or_fallback(text: String) -> String {
+    if text.is_empty() {
         FALLBACK_NOTIFICATION_MESSAGE.into()
     } else {
-        sanitized
+        text
     }
 }
 
@@ -411,6 +456,74 @@ fn push_program_status_text(body: &mut String, key: &str, text: &str, max_bytes:
     STANDARD.encode_string(text, body);
 }
 
+/// The value of `OSC7577_TOKEN`, which `main` takes out of the environment.
+pub fn set_resume_token(token: String) {
+    let _ = PROGRAM_RESUME_TOKEN.set(token);
+}
+
+/// Never wrapped for tmux (OSC 7577). The secret in a tmux pane belongs to the
+/// terminal around it, which would then bring back maki where tmux used to be.
+pub(crate) struct ProgramResumeReporter {
+    token: &'static str,
+    last: Option<(MakiId, String)>,
+}
+
+impl ProgramResumeReporter {
+    /// GNU screen gets no reports. What does not fit its buffer (256 bytes on
+    /// macOS) shows up as garbage on the user's screen.
+    pub(crate) fn new() -> Option<Self> {
+        let token = PROGRAM_RESUME_TOKEN.get()?;
+        (caps().mux != TerminalMux::Screen).then_some(Self { token, last: None })
+    }
+
+    /// `None` takes back the last report.
+    pub(crate) fn report(&mut self, session: Option<(MakiId, &str)>) {
+        if let Some(sequence) = self.update(session)
+            && let Err(error) = write_sequence(&sequence)
+        {
+            tracing::warn!(%error, "failed to report the resume command");
+        }
+    }
+
+    /// Another program may have taken our place while maki was suspended.
+    pub(crate) fn repeat(&mut self) {
+        let last = self.last.take();
+        self.report(last.as_ref().map(|(id, cwd)| (*id, cwd.as_str())));
+    }
+
+    fn update(&mut self, session: Option<(MakiId, &str)>) -> Option<String> {
+        if session == self.last.as_ref().map(|(id, cwd)| (*id, cwd.as_str())) {
+            return None;
+        }
+        self.last = session.map(|(id, cwd)| (id, cwd.to_owned()));
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let osc = |fields: &str| program_resume_osc(self.token, process::id(), time, fields);
+        session
+            .map(|(id, cwd)| osc(&program_resume_fields(id, cwd)))
+            .filter(|sequence| sequence.len() <= PROGRAM_RESUME_MAX_BYTES)
+            .or_else(|| Some(osc(PROGRAM_RESUME_CLEAR)))
+    }
+}
+
+/// `maki -r` moves a session to the folder it runs in, so without `cwd` a
+/// restart could quietly move it.
+fn program_resume_fields(id: MakiId, cwd: &str) -> String {
+    let argv = [RESUME_PROGRAM, RESUME_FLAG, &id.to_string()].map(|arg| STANDARD.encode(arg));
+    format!("argv={}:cwd={}", argv.join(","), STANDARD.encode(cwd))
+}
+
+fn program_resume_osc(token: &str, pid: u32, time: u64, fields: &str) -> String {
+    let body = format!("pid={pid}:time={time}:{fields}");
+    let mac: String = Sha256::digest(format!("{body}:{token}"))
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("\u{1b}]7577;{body}:mac={mac}\u{7}")
+}
+
 fn write_mux_sequence(sequence: &str) {
     let _ = write_sequence(&caps().mux.wrap_for_mux(sequence.into()));
 }
@@ -422,11 +535,21 @@ fn write_sequence(sequence: &str) -> std::io::Result<()> {
         .and_then(|()| stdout.flush())
 }
 
-fn notification_sequence(notifier: ResolvedNotifier, mux: TerminalMux, message: &str) -> String {
+fn notification_sequence(
+    notifier: ResolvedNotifier,
+    mux: TerminalMux,
+    message: &str,
+    reason: &str,
+) -> String {
     match notifier {
         ResolvedNotifier::Osc9 => {
             let message = sanitize_notification_message(message);
             mux.wrap_for_mux(format!("\u{1b}]9;{message}\u{7}"))
+        }
+        ResolvedNotifier::Osc777 => {
+            let reason = sanitize_osc777_field(reason);
+            let message = sanitize_osc777_field(message);
+            mux.wrap_for_mux(format!("\u{1b}]777;notify;{reason};{message}\u{7}"))
         }
         ResolvedNotifier::Bell => BELL_SEQUENCE.to_string(),
         ResolvedNotifier::Notify => {
@@ -462,12 +585,15 @@ impl TerminalCaps {
     /// blank on an outer terminal without graphics.
     fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
         let mux = TerminalMux::from_env(&get);
-        let (image_protocol, clipboard) = match mux {
-            TerminalMux::Zellij | TerminalMux::Tmux | TerminalMux::Screen => {
-                (None, ClipboardRoute::NativeElseOsc52)
-            }
-            TerminalMux::Herdr => (Some(ProtocolType::Kitty), ClipboardRoute::NativeAndOsc52),
-            TerminalMux::None => (outer_image_protocol(&get), ClipboardRoute::NativeElseOsc52),
+        let image_protocol = match mux {
+            TerminalMux::Zellij | TerminalMux::Tmux | TerminalMux::Screen => None,
+            TerminalMux::Herdr => Some(ProtocolType::Kitty),
+            TerminalMux::None => outer_image_protocol(&get),
+        };
+        let clipboard = if mux == TerminalMux::Herdr || clipboard_may_be_remote(&get) {
+            ClipboardRoute::NativeAndOsc52
+        } else {
+            ClipboardRoute::NativeElseOsc52
         };
         Self {
             mux,
@@ -477,20 +603,93 @@ impl TerminalCaps {
     }
 }
 
+/// Rex sets no SSH variables, and its panes look the same whether the server
+/// runs here or on another host, so every Rex pane counts.
+fn clipboard_may_be_remote(get: impl Fn(&str) -> Option<String>) -> bool {
+    get("TERM_PROGRAM").as_deref() == Some(REX_TERM_PROGRAM)
+        || get("SSH_CONNECTION").is_some()
+        || get("SSH_TTY").is_some()
+}
+
+/// ssh forwards `LC_TERMINAL` and `TERM` but not `TMUX` or `STY`, so for an ssh
+/// started inside tmux or screen only `TERM` tells that iTerm2 is not the
+/// terminal Maki writes to. mosh logs in over ssh, so it gets `LC_TERMINAL` too,
+/// but then it draws the screen itself and drops OSC 9 and images.
+fn lc_terminal_is_iterm2(get: impl Fn(&str) -> Option<String>) -> bool {
+    get("LC_TERMINAL").as_deref() == Some(ITERM2_LC_TERMINAL)
+        && get(MOSH_CHILD_VAR).is_none()
+        && get("TERM").is_none_or(|term| {
+            !MUX_TERM_PREFIXES
+                .iter()
+                .any(|prefix| term.starts_with(*prefix))
+        })
+}
+
 /// An allowlist rather than trusting what the terminal advertises: one that
 /// claims graphics it does not have paints escape bytes all over the UI. When
 /// the guess is wrong anyway, `ui.inline_images = false` is the way out. An
 /// unrecognized `TERM_PROGRAM` (some shell configs set it) falls through to
-/// `TERM`, which kitty sets itself and forwards over ssh.
+/// `TERM` (forwarded over ssh by kitty/ghostty), and an unset `TERM_PROGRAM`
+/// falls through to `LC_TERMINAL=iTerm2` (forwarded over ssh by iTerm2).
 fn outer_image_protocol(get: impl Fn(&str) -> Option<String>) -> Option<ProtocolType> {
-    match get("TERM_PROGRAM").as_deref() {
+    let term_program = get("TERM_PROGRAM");
+    match term_program.as_deref() {
         Some("ghostty" | "kitty") => return Some(ProtocolType::Kitty),
-        Some("iTerm.app" | "WezTerm") => return Some(ProtocolType::Iterm2),
+        Some("WezTerm") => return Some(ProtocolType::Iterm2),
+        Some("iTerm.app") => {
+            let version = iterm2_version_from_env(&get);
+            return Some(iterm2_protocol_for_version(version.as_deref()));
+        }
         _ => {}
     }
-    match get("TERM").as_deref() {
-        Some("xterm-kitty" | "xterm-ghostty") => Some(ProtocolType::Kitty),
-        _ => None,
+    if let Some("xterm-kitty" | "xterm-ghostty") = get("TERM").as_deref() {
+        return Some(ProtocolType::Kitty);
+    }
+    if term_program.is_none_or(|value| value.trim().is_empty()) && lc_terminal_is_iterm2(&get) {
+        let version = iterm2_version_from_env(&get);
+        return Some(iterm2_protocol_for_version(version.as_deref()));
+    }
+    None
+}
+
+fn parse_version_part(part: &str) -> Option<u32> {
+    let end = part
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(part.len());
+    part.get(..end)?.parse().ok()
+}
+
+fn parse_version_triple(version: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = version.trim().split('.');
+    let major = parse_version_part(parts.next()?)?;
+    let minor = parse_version_part(parts.next()?)?;
+    let patch = match parts.next() {
+        Some(raw) => parse_version_part(raw)?,
+        None => 0,
+    };
+    Some((major, minor, patch))
+}
+
+fn iterm2_version_from_env(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    if lc_terminal_is_iterm2(&get)
+        && let Some(version) = get("LC_TERMINAL_VERSION").filter(|v| !v.trim().is_empty())
+    {
+        return Some(version);
+    }
+    if get("TERM_PROGRAM").as_deref() == Some("iTerm.app") {
+        return get("TERM_PROGRAM_VERSION").filter(|v| !v.trim().is_empty());
+    }
+    None
+}
+
+fn iterm2_protocol_for_version(version: Option<&str>) -> ProtocolType {
+    if version
+        .and_then(parse_version_triple)
+        .is_some_and(|v| v >= ITERM2_KITTY_MIN_VERSION)
+    {
+        ProtocolType::Kitty
+    } else {
+        ProtocolType::Iterm2
     }
 }
 
@@ -765,6 +964,33 @@ fn push_keyboard_enhancement() {
     }
 }
 
+static CTRL_H_IS_BACKSPACE: OnceLock<bool> = OnceLock::new();
+
+/// Some terminals send 0x08 for Backspace, the same byte as Ctrl+H. Only the
+/// Kitty protocol tells the two apart, so without it both are Backspace, like
+/// in readline. Windows reports real keys.
+///
+/// `tty_probe::query` would throw away what you type while maki starts, so we
+/// ask through crossterm, which keeps it for the input reader. The price: a
+/// terminal that knows the protocol but keeps it off counts as on. Like
+/// `appearance::init`, call this before the input reader starts, and only the
+/// first call decides.
+pub(crate) fn detect_ctrl_h() {
+    CTRL_H_IS_BACKSPACE.get_or_init(|| {
+        // Where crossterm cannot watch the terminal, such as a piped stdin on
+        // macOS, the query would retry forever. The poll fails there instead.
+        let kitty_keys = event::poll(Duration::ZERO)
+            .and_then(|_| terminal::supports_keyboard_enhancement())
+            .unwrap_or(false);
+        tracing::info!(kitty_keys, "terminal keyboard protocol");
+        cfg!(unix) && !kitty_keys
+    });
+}
+
+pub(crate) fn ctrl_h_is_backspace() -> bool {
+    CTRL_H_IS_BACKSPACE.get().copied().unwrap_or(false)
+}
+
 pub(crate) fn edit_temp_content(content: &str, terminal: &mut Tui) -> Result<String, String> {
     let tmp = tempfile::Builder::new()
         .prefix("maki-input-")
@@ -907,11 +1133,14 @@ mod tests {
             None
         );
         assert_eq!(
-            resolve_notifier(NotificationMethod::Auto, async || true).await,
-            Some(ResolvedNotifier::Osc9)
+            resolve_notifier(NotificationMethod::Auto, async || Some(
+                ResolvedNotifier::Osc777
+            ))
+            .await,
+            Some(ResolvedNotifier::Osc777)
         );
         assert_eq!(
-            resolve_notifier(NotificationMethod::Auto, async || false).await,
+            resolve_notifier(NotificationMethod::Auto, async || None).await,
             Some(ResolvedNotifier::Bell)
         );
     }
@@ -936,12 +1165,27 @@ mod tests {
     #[test_case(&[("TERM_PROGRAM", HERDR_TERM_PROGRAM), ("TERM", "xterm-256color")], Some(ProtocolType::Kitty), ClipboardRoute::NativeAndOsc52 ; "herdr_draws_kitty_and_forwards_osc52")]
     #[test_case(&[("TERM_PROGRAM", HERDR_TERM_PROGRAM), ("TMUX", "/tmp/tmux")], None, ClipboardRoute::NativeElseOsc52 ; "tmux_inside_herdr_passes_no_graphics")]
     #[test_case(&[("TERM_PROGRAM", "kitty"), ("TMUX", "/tmp/tmux")], None, ClipboardRoute::NativeElseOsc52 ; "multiplexer_hides_outer_graphics")]
+    #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TMUX", "/tmp/tmux")], None, ClipboardRoute::NativeElseOsc52 ; "tmux_ignores_stale_lc_terminal")]
     #[test_case(&[("TERM_PROGRAM", "kitty"), ("ZELLIJ", "0")], None, ClipboardRoute::NativeElseOsc52 ; "zellij_passes_no_graphics")]
-    #[test_case(&[("TERM_PROGRAM", "iTerm.app")], Some(ProtocolType::Iterm2), ClipboardRoute::NativeElseOsc52 ; "known_terminal")]
+    #[test_case(&[("TERM_PROGRAM", "WezTerm")], Some(ProtocolType::Iterm2), ClipboardRoute::NativeElseOsc52 ; "wezterm_uses_iterm2")]
+    #[test_case(&[("TERM_PROGRAM", "iTerm.app")], Some(ProtocolType::Iterm2), ClipboardRoute::NativeElseOsc52 ; "iterm2_without_version_uses_osc1337")]
+    #[test_case(&[("TERM_PROGRAM", "iTerm.app"), ("LC_TERMINAL", "OtherTerm"), ("LC_TERMINAL_VERSION", "9.0.0")], Some(ProtocolType::Iterm2), ClipboardRoute::NativeElseOsc52 ; "iterm2_ignores_foreign_lc_terminal_version")]
+    #[test_case(&[("TERM_PROGRAM", "iTerm.app"), ("TERM_PROGRAM_VERSION", "3.7")], Some(ProtocolType::Iterm2), ClipboardRoute::NativeElseOsc52 ; "iterm2_3_7_without_patch_keeps_osc1337")]
+    #[test_case(&[("TERM_PROGRAM", "iTerm.app"), ("TERM_PROGRAM_VERSION", "3.7.9")], Some(ProtocolType::Iterm2), ClipboardRoute::NativeElseOsc52 ; "iterm2_3_7_9_keeps_osc1337")]
+    #[test_case(&[("TERM_PROGRAM", "iTerm.app"), ("TERM_PROGRAM_VERSION", "3.7.10beta3")], Some(ProtocolType::Kitty), ClipboardRoute::NativeElseOsc52 ; "iterm2_3_7_10_uses_kitty")]
+    #[test_case(&[("TERM_PROGRAM", "iTerm.app"), ("TERM_PROGRAM_VERSION", "3.8")], Some(ProtocolType::Kitty), ClipboardRoute::NativeElseOsc52 ; "iterm2_3_8_without_patch_uses_kitty")]
+    #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TERM", "xterm-256color")], Some(ProtocolType::Iterm2), ClipboardRoute::NativeElseOsc52 ; "iterm2_over_ssh_via_lc_terminal")]
+    #[test_case(&[("LC_TERMINAL", "iTerm2"), ("LC_TERMINAL_VERSION", "3.7.9"), ("TERM", "xterm-256color")], Some(ProtocolType::Iterm2), ClipboardRoute::NativeElseOsc52 ; "iterm2_3_7_9_over_ssh_keeps_osc1337")]
+    #[test_case(&[("LC_TERMINAL", "iTerm2"), ("LC_TERMINAL_VERSION", "3.7.10"), ("TERM", "xterm-256color")], Some(ProtocolType::Kitty), ClipboardRoute::NativeElseOsc52 ; "iterm2_3_7_10_over_ssh_uses_kitty")]
+    #[test_case(&[("LC_TERMINAL", "iTerm2"), ("LC_TERMINAL_VERSION", "3.7.10"), ("TERM", "tmux-256color")], None, ClipboardRoute::NativeElseOsc52 ; "ssh_from_local_tmux_ignores_lc_terminal")]
+    #[test_case(&[("TERM_PROGRAM", "Alacritty"), ("LC_TERMINAL", "iTerm2")], None, ClipboardRoute::NativeElseOsc52 ; "term_program_overrides_leaked_lc_terminal")]
     #[test_case(&[("TERM", "xterm-kitty")], Some(ProtocolType::Kitty), ClipboardRoute::NativeElseOsc52 ; "known_term")]
     #[test_case(&[("TERM_PROGRAM", "unknown"), ("TERM", "xterm-kitty")], Some(ProtocolType::Kitty), ClipboardRoute::NativeElseOsc52 ; "unsupported_program_falls_back_to_term")]
     #[test_case(&[("TERM_PROGRAM", "unknown"), ("TERM", "xterm-256color")], None, ClipboardRoute::NativeElseOsc52 ; "unsupported_program_and_term")]
     #[test_case(&[], None, ClipboardRoute::NativeElseOsc52 ; "missing_env")]
+    #[test_case(&[("TERM_PROGRAM", REX_TERM_PROGRAM), ("TERM", "xterm-rex")], None, ClipboardRoute::NativeAndOsc52 ; "rex_pane_may_belong_to_a_remote_server")]
+    #[test_case(&[("SSH_CONNECTION", "100.64.0.1 50000 100.64.0.2 22")], None, ClipboardRoute::NativeAndOsc52 ; "ssh_session")]
+    #[test_case(&[("SSH_TTY", "/dev/pts/0"), ("TMUX", "/tmp/tmux")], None, ClipboardRoute::NativeAndOsc52 ; "tmux_over_ssh")]
     fn caps_from_env(
         env: &[(&str, &str)],
         image_protocol: Option<ProtocolType>,
@@ -952,24 +1196,35 @@ mod tests {
         assert_eq!(caps.clipboard, clipboard);
     }
 
+    #[test_case(&[("LC_TERMINAL", "iTerm2")], true ; "without_term")]
+    #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TERM", "xterm-256color")], true ; "direct_ssh")]
+    #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TERM", "tmux-256color")], false ; "ssh_from_tmux")]
+    #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TERM", "screen.xterm-256color")], false ; "ssh_from_screen")]
+    #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TERM", "xterm-256color"), (MOSH_CHILD_VAR, "1")], false ; "mosh")]
+    #[test_case(&[("LC_TERMINAL", "OtherTerm"), ("TERM", "xterm-256color")], false ; "other_terminal")]
+    fn lc_terminal_names_iterm2_only_outside_a_mux(env: &[(&str, &str)], expected: bool) {
+        assert_eq!(lc_terminal_is_iterm2(env_lookup(env)), expected);
+    }
+
     #[test]
-    fn auto_rings_inside_herdr_since_it_drops_osc9() {
+    fn auto_rings_inside_herdr_since_it_drops_osc() {
         let herdr = TerminalEnvironment {
             term_program: Some(HERDR_TERM_PROGRAM),
             wezterm: true,
             ..TerminalEnvironment::default()
         };
-        assert!(!auto_supports_osc9(&herdr, None));
+        assert_eq!(auto_osc(&herdr, None), None);
     }
 
-    #[test]
-    fn auto_supports_known_osc9_terminals() {
-        for value in ["Ghostty", "iTerm.app", "kitty", "WarpTerminal", "WezTerm"] {
-            assert!(
-                auto_supports_osc9(&env(Some(value)), None),
-                "terminal: {value}"
-            );
-        }
+    #[test_case("Ghostty", Some(ResolvedNotifier::Osc777) ; "ghostty_reads_osc777")]
+    #[test_case("WezTerm", Some(ResolvedNotifier::Osc777) ; "wezterm_reads_osc777")]
+    #[test_case("kitty", Some(ResolvedNotifier::Osc777) ; "kitty_reads_osc777")]
+    #[test_case("WarpTerminal", Some(ResolvedNotifier::Osc777) ; "warp_reads_osc777")]
+    #[test_case("rio", Some(ResolvedNotifier::Osc777) ; "rio_reads_osc777")]
+    #[test_case("iTerm.app", Some(ResolvedNotifier::Osc9) ; "iterm_reads_only_osc9")]
+    #[test_case("Alacritty", None ; "unknown_terminal")]
+    fn auto_picks_osc_by_terminal(value: &str, expected: Option<ResolvedNotifier>) {
+        assert_eq!(auto_osc(&env(Some(value)), None), expected);
     }
 
     #[test]
@@ -979,40 +1234,20 @@ mod tests {
             wezterm: true,
             ..TerminalEnvironment::default()
         };
-        assert!(!auto_supports_osc9(&terminal, None));
+        assert_eq!(auto_osc(&terminal, None), None);
     }
 
-    #[test]
-    fn auto_uses_specific_variables_and_term_fallbacks() {
-        for terminal in [
-            TerminalEnvironment {
-                wezterm: true,
-                ..TerminalEnvironment::default()
-            },
-            TerminalEnvironment {
-                iterm: true,
-                ..TerminalEnvironment::default()
-            },
-            TerminalEnvironment {
-                kitty: true,
-                ..TerminalEnvironment::default()
-            },
-            TerminalEnvironment {
-                term: Some("xterm-kitty"),
-                ..TerminalEnvironment::default()
-            },
-            TerminalEnvironment {
-                term: Some("xterm-ghostty"),
-                ..TerminalEnvironment::default()
-            },
-        ] {
-            assert!(auto_supports_osc9(&terminal, None));
-        }
-        let terminal = TerminalEnvironment {
-            term: Some("xterm-256color"),
-            ..TerminalEnvironment::default()
-        };
-        assert!(!auto_supports_osc9(&terminal, None));
+    #[test_case(TerminalEnvironment { wezterm: true, ..TerminalEnvironment::default() }, Some(ResolvedNotifier::Osc777) ; "wezterm_variable")]
+    #[test_case(TerminalEnvironment { kitty: true, ..TerminalEnvironment::default() }, Some(ResolvedNotifier::Osc777) ; "kitty_variable")]
+    #[test_case(TerminalEnvironment { iterm: true, ..TerminalEnvironment::default() }, Some(ResolvedNotifier::Osc9) ; "iterm_variable")]
+    #[test_case(TerminalEnvironment { term: Some("xterm-kitty"), ..TerminalEnvironment::default() }, Some(ResolvedNotifier::Osc777) ; "kitty_term")]
+    #[test_case(TerminalEnvironment { term: Some("xterm-ghostty"), ..TerminalEnvironment::default() }, Some(ResolvedNotifier::Osc777) ; "ghostty_term")]
+    #[test_case(TerminalEnvironment { term: Some("xterm-256color"), ..TerminalEnvironment::default() }, None ; "unknown_term")]
+    fn auto_uses_specific_variables_and_term_fallbacks(
+        terminal: TerminalEnvironment<'_>,
+        expected: Option<ResolvedNotifier>,
+    ) {
+        assert_eq!(auto_osc(&terminal, None), expected);
     }
 
     #[test]
@@ -1022,13 +1257,29 @@ mod tests {
             term_type: "ghostty 1.2.3".into(),
             term_name: "xterm-256color".into(),
         };
-        assert!(auto_supports_osc9(&terminal, Some(&ghostty)));
+        assert_eq!(
+            auto_osc(&terminal, Some(&ghostty)),
+            Some(ResolvedNotifier::Osc777)
+        );
+        let iterm = TmuxClient {
+            term_type: "iterm2 3.5".into(),
+            term_name: "xterm-256color".into(),
+        };
+        assert_eq!(
+            auto_osc(&terminal, Some(&iterm)),
+            Some(ResolvedNotifier::Osc9)
+        );
+        // The client termtype is what usually names the terminal, but tmux
+        // only fills it for terminals it recognizes, so TERM can carry the answer.
         let ghostty_name = TmuxClient {
             term_type: "xterm-256color".into(),
             term_name: "xterm-ghostty".into(),
         };
-        assert!(auto_supports_osc9(&terminal, Some(&ghostty_name)));
-        assert!(!auto_supports_osc9(&terminal, None));
+        assert_eq!(
+            auto_osc(&terminal, Some(&ghostty_name)),
+            Some(ResolvedNotifier::Osc777)
+        );
+        assert_eq!(auto_osc(&terminal, None), None);
     }
 
     #[test_case(None, ProgramState::Working, "", None, "state=working:app=maki" ; "empty_title_omitted")]
@@ -1081,25 +1332,91 @@ mod tests {
         assert_eq!(parse_dcs_passthrough(&tmux, "\u{1b}Ptmux;"), plain);
     }
 
+    /// Straight from the examples in the spec, like the hashes below.
+    const RESUME_TOKEN: &str = "dummy-token-replace-me";
+    const RESUME_PID: u32 = 74877;
+    const RESUME_TIME: u64 = 1_795_543_200;
+    const RESUME_ID: &str = "CiLaxDP7V4wekq41xKp93";
+    const RESUME_CWD: &str = "/home/user/src/project";
+    const NO_REPORT: &str = "";
+    const RESUME_FIELDS: &str =
+        "argv=bWFraQ==,LXI=,Q2lMYXhEUDdWNHdla3E0MXhLcDkz:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==";
+
+    #[test_case("argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt", "9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b" ; "command")]
+    #[test_case("argv=bGF6eWdpdA==:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==", "35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1" ; "command_with_cwd")]
+    #[test_case(PROGRAM_RESUME_CLEAR, "c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93" ; "clear")]
+    fn program_resume_osc_is_signed_like_the_spec(fields: &str, mac: &str) {
+        assert_eq!(
+            program_resume_osc(RESUME_TOKEN, RESUME_PID, RESUME_TIME, fields),
+            format!("\u{1b}]7577;pid=74877:time=1795543200:{fields}:mac={mac}\u{7}")
+        );
+    }
+
+    #[test]
+    fn program_resume_reports_only_what_changed() {
+        let id = RESUME_ID.parse().unwrap();
+        let session = Some((id, RESUME_CWD));
+        let too_long = "/a".repeat(PROGRAM_RESUME_MAX_BYTES);
+        let mut reporter = ProgramResumeReporter {
+            token: RESUME_TOKEN,
+            last: None,
+        };
+        for (session, expected) in [
+            (None, NO_REPORT),
+            (session, RESUME_FIELDS),
+            (session, NO_REPORT),
+            (None, PROGRAM_RESUME_CLEAR),
+            (None, NO_REPORT),
+            (session, RESUME_FIELDS),
+            (Some((id, &too_long)), PROGRAM_RESUME_CLEAR),
+        ] {
+            let sequence = reporter.update(session).unwrap_or_default();
+            assert_eq!(sequence.is_empty(), expected == NO_REPORT, "{session:?}");
+            assert!(sequence.contains(expected), "{session:?}: {sequence:?}");
+        }
+    }
+
     #[test]
     fn notification_sequences_encode_message_and_keep_bell_raw() {
         const MESSAGE: &str = "Task complete";
+        const REASON: &str = "Turn complete";
         const OSC9_SEQUENCE: &str = "\u{1b}]9;Task complete\u{7}";
+        const OSC777_SEQUENCE: &str = "\u{1b}]777;notify;Turn complete;Task complete\u{7}";
 
         assert_eq!(
-            notification_sequence(ResolvedNotifier::Osc9, TerminalMux::None, MESSAGE),
+            notification_sequence(ResolvedNotifier::Osc9, TerminalMux::None, MESSAGE, REASON),
             OSC9_SEQUENCE
         );
         assert_eq!(
-            notification_sequence(ResolvedNotifier::Bell, TerminalMux::Tmux, MESSAGE),
+            notification_sequence(ResolvedNotifier::Osc777, TerminalMux::None, MESSAGE, REASON),
+            OSC777_SEQUENCE
+        );
+        assert_eq!(
+            notification_sequence(ResolvedNotifier::Bell, TerminalMux::Tmux, MESSAGE, REASON),
             BELL_SEQUENCE
+        );
+    }
+
+    #[test]
+    fn osc777_semicolons_cannot_shift_fields() {
+        assert_eq!(
+            notification_sequence(ResolvedNotifier::Osc777, TerminalMux::None, "a;b", "c;d",),
+            "\u{1b}]777;notify;c d;a b\u{7}"
         );
     }
 
     #[test_case("\0Task\t\u{7f}complete\u{85}\nnow\u{2003}", "Task complete now" ; "strips_controls_and_collapses_whitespace")]
     #[test_case("\0\t\u{7f}\u{85}\n\u{2003}", FALLBACK_NOTIFICATION_MESSAGE ; "all_control_input_falls_back")]
+    #[test_case("4; 50%", " 4; 50%" ; "leading_digit_cannot_read_as_conemu_subcommand")]
+    #[test_case("done", "done" ; "text_without_leading_digit_is_untouched")]
     fn sanitize_notification_message_cases(message: &str, expected: &str) {
         assert_eq!(sanitize_notification_message(message), expected);
+    }
+
+    #[test_case("\0\t", FALLBACK_NOTIFICATION_MESSAGE ; "empty_field_falls_back")]
+    #[test_case("a;b", "a b" ; "semicolon_becomes_space")]
+    fn sanitize_osc777_field_cases(field: &str, expected: &str) {
+        assert_eq!(sanitize_osc777_field(field), expected);
     }
 
     #[test]
@@ -1135,14 +1452,21 @@ mod tests {
     }
 
     #[test]
-    fn osc9_roundtrips_mux_passthrough() {
+    fn osc_sequences_roundtrip_mux_passthrough() {
         const MESSAGE: &str = "Task complete";
+        const REASON: &str = "Turn complete";
         const OSC9_SEQUENCE: &str = "\u{1b}]9;Task complete\u{7}";
+        const OSC777_SEQUENCE: &str = "\u{1b}]777;notify;Turn complete;Task complete\u{7}";
 
-        let tmux = notification_sequence(ResolvedNotifier::Osc9, TerminalMux::Tmux, MESSAGE);
-        let screen = notification_sequence(ResolvedNotifier::Osc9, TerminalMux::Screen, MESSAGE);
-        assert_eq!(parse_dcs_passthrough(&tmux, "\u{1b}Ptmux;"), OSC9_SEQUENCE);
-        assert_eq!(parse_dcs_passthrough(&screen, "\u{1b}P"), OSC9_SEQUENCE);
+        for (notifier, expected) in [
+            (ResolvedNotifier::Osc9, OSC9_SEQUENCE),
+            (ResolvedNotifier::Osc777, OSC777_SEQUENCE),
+        ] {
+            let tmux = notification_sequence(notifier, TerminalMux::Tmux, MESSAGE, REASON);
+            let screen = notification_sequence(notifier, TerminalMux::Screen, MESSAGE, REASON);
+            assert_eq!(parse_dcs_passthrough(&tmux, "\u{1b}Ptmux;"), expected);
+            assert_eq!(parse_dcs_passthrough(&screen, "\u{1b}P"), expected);
+        }
     }
 
     #[test_case(TerminalMux::None ; "none")]
@@ -1192,5 +1516,93 @@ mod tests {
             .expect("crossterm write_ansi");
         let wrapped = TerminalMux::Tmux.wrap_for_mux(sequence.clone());
         assert_eq!(parse_dcs_passthrough(&wrapped, "\u{1b}Ptmux;"), sequence);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pty_tests {
+    use std::env;
+    use std::io::{Read, stdin};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use maki_providers::test_support::isolated_home;
+    use tui_test::logger::Logger;
+    use tui_test::terminal::emu::{KeyboardMode, TerminalMode};
+    use tui_test::{Backend, Engine, Operation, OperationResult, RunOptions, State};
+
+    use super::TerminalGuard;
+
+    const PANIC_MESSAGE: &str = "panicked with the ui up";
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// The child side of `a_panic_restores_the_terminal`, which runs it in a pty.
+    #[test]
+    #[ignore = "needs a terminal of its own"]
+    fn panics_with_the_ui_up() {
+        let (_guard, _terminal) = TerminalGuard::init(0).unwrap();
+        stdin().read_exact(&mut [0]).unwrap();
+        panic!("{PANIC_MESSAGE}");
+    }
+
+    fn state(tui: &Engine) -> Box<State> {
+        match tui.execute(Operation::State) {
+            Ok(OperationResult::State(state)) => state,
+            other => panic!("no terminal state: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_panic_restores_the_terminal() {
+        let home = isolated_home();
+        let tui = Engine::new(
+            "panic".into(),
+            Arc::new(Logger::disabled()),
+            home.path().join("panic.cast"),
+        );
+        tui.execute(Operation::Run(RunOptions {
+            backend: Backend::default(),
+            program: env::current_exe().unwrap().to_string_lossy().into_owned(),
+            args: [
+                "--exact",
+                "terminal::pty_tests::panics_with_the_ui_up",
+                "--ignored",
+                "--nocapture",
+            ]
+            .map(Into::into)
+            .into(),
+            profile: Default::default(),
+            cols: 100,
+            rows: 30,
+            cwd: None,
+            env: Vec::new(),
+            wait_ready: None,
+            restart: false,
+            timeouts: Default::default(),
+            recording: Default::default(),
+            style: Default::default(),
+        }))
+        .unwrap();
+        // The keyboard flags go out last, so by then everything else is on.
+        let deadline = Instant::now() + TIMEOUT;
+        while tui.frame().unwrap().keyboard_mode.is_empty() {
+            assert!(Instant::now() < deadline, "{}", state(&tui).text);
+            thread::yield_now();
+        }
+
+        tui.execute(Operation::Write { data: "x".into() }).unwrap();
+        tui.execute(Operation::WaitExit {
+            timeout_ms: Some(TIMEOUT.as_millis() as u64),
+        })
+        .unwrap();
+
+        let state = state(&tui);
+        for mode in TerminalMode::ALL {
+            assert_eq!(state.modes[mode.name()], mode.default_enabled(), "{mode:?}");
+        }
+        assert_eq!(state.mouse_mode, "none");
+        assert_eq!(tui.frame().unwrap().keyboard_mode, KeyboardMode::empty());
+        assert!(state.text.contains(PANIC_MESSAGE), "{}", state.text);
     }
 }

@@ -5,14 +5,18 @@ use super::*;
 use crate::AppSession;
 use crate::agent::shared_queue;
 use crate::app::tasks::{TaskParent, TaskStatus};
-use crate::chat::{CANCELLED_TEXT, DONE_TEXT, ERROR_TEXT, INBOX_DROPPED_SUFFIX, LOST_TEXT};
+use crate::chat::{
+    CANCELLED_TEXT, DONE_TEXT, ERROR_BUBBLE_MAX_CHARS, ERROR_TEXT, INBOX_DROPPED_SUFFIX, LOST_TEXT,
+};
 use crate::components::btw_modal::BtwEvent;
-use crate::components::command::{PROMPT_NEEDS, ParsedCommand, USER_ONLY_SUFFIX};
+use crate::components::command::{BUILTIN_COMMANDS, PROMPT_NEEDS, ParsedCommand, USER_ONLY_SUFFIX};
 use crate::components::file_picker::UNREADABLE_DIR_MSG;
 use crate::components::keybindings::key as kb;
 use crate::components::lua_float::CURSOR_STYLE_NAME;
 use crate::components::messages::{ClickOutcome, ScrollPos};
 use crate::components::rewind_picker::RewindEntry;
+use crate::components::scrollbar::ScrollOwner;
+use crate::components::scrollbar::test_support as scrollbar_test;
 use crate::components::split_layout::MIN_CHAT_ROWS;
 use crate::components::usage_modal::{ProviderQuota, UsageFetchState};
 use crate::components::{
@@ -40,7 +44,7 @@ use maki_agent::{
     ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent, result_notice,
 };
 use maki_config::project::{TrustQuestion, TrustState};
-use maki_config::{PluginsConfig, ThinkingDisplay, UiConfig};
+use maki_config::{PluginsConfig, SessionDefaults, ThinkingDisplay, UiConfig};
 use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
     HintWriterHandle, RequestProbe, TestBinding, hint_writer_pair, keymap_reader_from,
@@ -73,6 +77,7 @@ use ratatui::style::{Modifier, Style};
 use std::env;
 use std::fs;
 use std::iter;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -121,9 +126,12 @@ const STEERED_TEXT: &str = "rewritten by a plugin";
 const MISSING_DIR: &str = "gone";
 const RESUMED_PROMPT: &str = "carry me over";
 const SONNET_SPEC: &str = "anthropic/claude-sonnet-4-5";
-const SONNET_ID: &str = "claude-sonnet-4-5";
 const OPUS_SPEC: &str = "anthropic/claude-opus-4-8";
 const PLAIN_MODEL_SPEC: &str = "ollama/qwen3";
+const PROMPT_ERROR: &str = "API error (400)";
+/// The task plugin puts its own words before the error of the prompt.
+const FAILED_LEAD: &str = "sub-agent error: ";
+const FAILED_REASON: &str = "sub-agent error: API error (400)";
 const THINKING_OPTIONS: &str = "thinking_options";
 const THINKING_SHOWN: &str = "thinking_shown";
 const FIXED_ADAPTIVE_PROVIDER: &str = "xai";
@@ -202,6 +210,7 @@ fn build_app_with_session(
         InputRulesReader::empty(),
         writer,
         UiConfig::default(),
+        SessionDefaults::default(),
         100,
         Arc::from([]),
         maki_lua::EventHandle::disconnected_for_test(),
@@ -405,6 +414,7 @@ pub(crate) fn tool_start(id: &str, tool: &str) -> AgentEvent {
         id: id.into(),
         tool: tool.into(),
         summary: id.into(),
+        compact_header: None,
         annotation: None,
         input: None,
         raw_input: None,
@@ -423,6 +433,8 @@ fn turn_complete(usage: TokenUsage, model: &str, cost: Option<f64>) -> AgentEven
         subsidised_list_cost: None,
         context_size: None,
         context_window: 0,
+        duration_ms: 0,
+        ttft_ms: None,
     }))
 }
 
@@ -595,6 +607,7 @@ fn a_notice_line_keeps_its_history_position(live: &[LiveStep], saved: &[SavedSte
         &history,
         &HashMap::new(),
         &app.ui_config.tool_output_lines,
+        app.ui_config.clock_format,
     );
 
     let chat = app.main_chat();
@@ -706,7 +719,7 @@ fn ctrl_c_after_a_copy(between: &[KeyCode]) -> CtrlC {
 }
 
 #[test_case(done(), ExitRequest::Success ; "done_exits_success")]
-#[test_case(AgentEvent::Error { message: "boom".into(), auth: false, totals: RunTotals::default() }, ExitRequest::Error ; "error_exits_error")]
+#[test_case(agent_error(AGENT_ERROR_MSG), ExitRequest::Error ; "error_exits_error")]
 fn exit_on_done_flag_triggers_exit(event: AgentEvent, expected: ExitRequest) {
     let mut app = test_app();
     app.exit_when_done(None);
@@ -903,11 +916,7 @@ fn queue_item_consumed_marks_agent_streaming() {
 fn agent_error_lands_in_chat(message: String, expected: String) {
     let mut app = test_app();
     app.run_id = 1;
-    app.update(agent_msg(AgentEvent::Error {
-        message,
-        auth: false,
-        totals: RunTotals::default(),
-    }));
+    app.update(agent_msg(agent_error(message)));
     assert_eq!(app.chats[0].last_message_role(), Some(&DisplayRole::Error));
     assert_eq!(app.chats[0].last_message_text(), expected);
 }
@@ -993,11 +1002,7 @@ pub(crate) fn cancel_app(app: &mut App) {
 }
 
 pub(crate) fn error_app(app: &mut App) {
-    app.update(agent_msg(AgentEvent::Error {
-        message: AGENT_ERROR_MSG.into(),
-        auth: false,
-        totals: RunTotals::default(),
-    }));
+    app.update(agent_msg(agent_error(AGENT_ERROR_MSG)));
 }
 
 /// Splits the line the way the palette does, so a test can write what the
@@ -1015,6 +1020,26 @@ fn cmd(cmdline: &str) -> ParsedCommand {
 
 fn type_slash(app: &mut App) {
     app.update(Msg::Key(key(KeyCode::Char('/'))));
+}
+
+#[test]
+fn late_lua_command_owes_one_frame_for_an_unmatched_query() {
+    let mut app = app_without_splash();
+    let (writer, reader) = maki_lua::test_support::lua_command_writer_pair();
+    app.command_palette = CommandPalette::new(Arc::from([]), McpSnapshotReader::empty(), reader);
+    app.input_box.buffer.set_value(RUNNING_PLUGIN_COMMAND);
+    assert!(!palette_open(&mut app));
+
+    assert_owes_one_frame(&mut app, || {
+        writer.publish(vec![LuaCommandInfo {
+            name: RUNNING_PLUGIN_COMMAND.into(),
+            description: String::new().into(),
+            plugin: RUNNING_PLUGIN.into(),
+            reach: only(Permission::Run),
+            max_args: 0,
+        }]);
+    });
+    assert!(palette_open(&mut app));
 }
 
 #[test]
@@ -1721,9 +1746,9 @@ fn next_prompt() -> AgentEvent {
     }
 }
 
-fn agent_error() -> AgentEvent {
+fn agent_error(message: impl Into<String>) -> AgentEvent {
     AgentEvent::Error {
-        message: AGENT_ERROR_MSG.into(),
+        message: message.into(),
         auth: false,
         totals: RunTotals::default(),
     }
@@ -1768,7 +1793,7 @@ fn plugin_event_without_a_task_shows_nowhere() {
 /// with nothing said in the main chat, and the next prompt shows as a user
 /// bubble and brings the spinner back.
 #[test_case(done(),        DisplayRole::Assistant ; "done")]
-#[test_case(agent_error(), DisplayRole::Error     ; "error")]
+#[test_case(agent_error(AGENT_ERROR_MSG), DisplayRole::Error     ; "error")]
 fn plugin_task_idles_between_prompts(ending: AgentEvent, shown_as: DisplayRole) {
     let mut app = app_with_plugin_task();
 
@@ -1787,7 +1812,7 @@ fn plugin_task_idles_between_prompts(ending: AgentEvent, shown_as: DisplayRole) 
 /// sweep reaches a plugin chat, so the ending itself has to settle the tool,
 /// or it spins forever in an idle or done transcript.
 #[test_case(done()                   ; "run_end")]
-#[test_case(agent_error()            ; "run_error")]
+#[test_case(agent_error(AGENT_ERROR_MSG)            ; "run_error")]
 #[test_case(AgentEvent::StreamClosed ; "session_closed")]
 fn plugin_task_ending_settles_its_tools_in_progress(ending: AgentEvent) {
     let mut app = app_with_plugin_task();
@@ -2033,20 +2058,7 @@ fn new_session_drops_the_old_sessions_plugin_task() {
 #[test]
 fn cancel_resets_all_chats_and_indices() {
     let mut app = app_with_subagent();
-    app.update(subagent_msg(
-        AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: "sub_t1".into(),
-            tool: "bash".into(),
-            summary: "running".into(),
-            annotation: None,
-            input: None,
-            raw_input: None,
-            output: None,
-            render_header: None,
-        })),
-        TASK_ID,
-        None,
-    ));
+    app.update(subagent_msg(tool_start("sub_t1", "bash"), TASK_ID, None));
     let buf = Arc::new(maki_agent::SharedBuf::new());
     app.update(subagent_msg(
         AgentEvent::LiveToolBuf {
@@ -2123,6 +2135,55 @@ fn subagent_already_done_not_double_marked(terminate: fn(&mut App)) {
     terminate(&mut app);
     assert_eq!(app.chats[1].message_count(), count_before);
     assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
+}
+
+fn report_failure(app: &mut App, reason: &str) {
+    let control = app.chats[1].control.clone().unwrap();
+    let reply = format!("{reason}\npartial answer");
+    control.report(Err(reply), Some(reason.into()));
+}
+
+/// No `ToolDone` ever reaches the tab of a batch child, so the close is its
+/// only chance to say why it failed. A plugin task may fail with no failed
+/// prompt before it, say on a missing summary, so its close must say it too.
+#[test_case(app_with_subagent, |app| close_subagent_transcript(app, TASK_ID) ; "tool_task")]
+#[test_case(app_with_plugin_task, |app| plugin_event(app, AgentEvent::StreamClosed) ; "plugin_task")]
+fn reported_error_ends_the_tab(start: fn() -> App, close: fn(&mut App)) {
+    let mut app = start();
+    report_failure(&mut app, FAILED_REASON);
+    close(&mut app);
+    assert_eq!(app.chats[1].last_message_text(), FAILED_REASON);
+    assert_eq!(app.chats[1].finish_outcome(), Some(TaskOutcome::Error));
+}
+
+/// A huge error is cut in its bubble, and must still be known as the same one.
+#[test_case(PROMPT_ERROR.into() ; "short")]
+#[test_case(PROMPT_ERROR.repeat(ERROR_BUBBLE_MAX_CHARS) ; "cut")]
+fn an_error_the_prompt_already_showed_is_not_repeated(prompt_error: String) {
+    let mut app = app_with_plugin_task();
+    plugin_event(
+        &mut app,
+        AgentEvent::Error {
+            message: prompt_error.clone(),
+            auth: false,
+            totals: RunTotals::default(),
+        },
+    );
+    let shown = app.chats[1].message_count();
+    report_failure(&mut app, &format!("{FAILED_LEAD}{prompt_error}"));
+    plugin_event(&mut app, AgentEvent::StreamClosed);
+    assert_eq!(app.chats[1].message_count(), shown);
+    assert!(app.chats[1].last_message_text().starts_with(FAILED_LEAD));
+}
+
+#[test]
+fn reload_keeps_why_a_task_failed() {
+    let mut app = app_with_subagent();
+    report_failure(&mut app, FAILED_REASON);
+    close_subagent_transcript(&mut app, TASK_ID);
+    reload(&mut app);
+    assert_eq!(app.chats[1].last_message_text(), FAILED_REASON);
+    assert_eq!(app.chats[1].finish_outcome(), Some(TaskOutcome::Error));
 }
 
 #[test_case(false, DONE_TEXT,  &DisplayRole::Done  ; "batch_subagent_success")]
@@ -2443,6 +2504,77 @@ fn mouse_up_clears_edge_scroll() {
     assert!(state.is_pending_copy());
 }
 
+const SCROLLBAR_AREA: Rect = Rect::new(79, 0, 1, 20);
+const SCROLLBAR_MAX_SCROLL: u32 = 100;
+
+fn app_on_scrollbar(thumb: RangeInclusive<u16>) -> App {
+    let mut app = app_with_transcript(Rect::new(0, 0, 80, 20));
+    app.active_chat().enable_auto_scroll();
+    app.scroll_targets = vec![scrollbar_test::target(
+        ScrollOwner::Messages,
+        SCROLLBAR_AREA,
+        SCROLLBAR_MAX_SCROLL,
+        thumb,
+    )];
+    app
+}
+
+fn press_scrollbar(app: &mut App, row: u16) {
+    app.update(mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        SCROLLBAR_AREA.x,
+        row,
+    ));
+}
+
+#[test]
+fn a_click_beside_the_thumb_selects_text() {
+    let mut app = app_on_scrollbar(18..=19);
+    press_scrollbar(&mut app, SCROLLBAR_AREA.y);
+    assert!(app.scrollbar_drag.is_none());
+    assert!(
+        app.selection_state.is_some(),
+        "the track is invisible, so it takes no click"
+    );
+}
+
+#[test]
+fn a_modal_hides_the_thumb_from_the_mouse() {
+    let mut app = app_on_scrollbar(18..=19);
+    app.usage_modal.toggle();
+    press_scrollbar(&mut app, SCROLLBAR_AREA.y);
+    assert!(app.scrollbar_drag.is_none());
+    assert!(app.active_chat().auto_scroll());
+}
+
+#[test]
+fn pressing_the_thumb_does_not_jump() {
+    let mut app = app_on_scrollbar(8..=10);
+    press_scrollbar(&mut app, 9);
+    assert!(app.scrollbar_drag.is_some());
+    assert!(app.active_chat().auto_scroll());
+    assert!(app.selection_state.is_none());
+}
+
+#[test]
+fn dragging_the_thumb_scrolls_and_release_ends_the_drag() {
+    let mut app = app_on_scrollbar(8..=10);
+    press_scrollbar(&mut app, 9);
+    app.update(mouse_event(MouseEventKind::Drag(MouseButton::Left), 0, 0));
+    assert!(!app.active_chat().auto_scroll());
+
+    app.update(mouse_event(MouseEventKind::Up(MouseButton::Left), 0, 0));
+    assert!(app.scrollbar_drag.is_none());
+}
+
+#[test]
+fn scrollbar_drag_does_not_start_a_selection() {
+    let mut app = app_on_scrollbar(8..=10);
+    press_scrollbar(&mut app, 9);
+    app.update(mouse_event(MouseEventKind::Drag(MouseButton::Left), 10, 0));
+    assert!(app.selection_state.is_none());
+}
+
 #[test]
 fn double_esc_cancels_flushes_and_fails_tools() {
     let mut app = test_app();
@@ -2451,16 +2583,7 @@ fn double_esc_cancels_flushes_and_fails_tools() {
     app.update(agent_msg(AgentEvent::TextDelta {
         text: "partial".into(),
     }));
-    app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: "t1".into(),
-        tool: "bash".into(),
-        summary: "running".into(),
-        annotation: None,
-        input: None,
-        raw_input: None,
-        output: None,
-        render_header: None,
-    }))));
+    app.update(agent_msg(tool_start("t1", "bash")));
 
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
     assert!(actions.is_empty());
@@ -3985,29 +4108,14 @@ fn resolve_or_create_chat_sets_subagent_opts() {
     assert_eq!(app.chats[1].opts, Some(opts));
 }
 
-/// The tab always knows its model, the row names only what is news: the id
-/// under the parent's provider (`anthropic`), the spec under another.
-#[test_case(None, None ; "parent_model_is_not_annotated")]
-#[test_case(Some(SONNET_SPEC), Some(SONNET_ID) ; "same_provider_is_annotated_by_id")]
-#[test_case(Some(PLAIN_MODEL_SPEC), Some(PLAIN_MODEL_SPEC) ; "other_provider_is_annotated_by_spec")]
-fn resolve_or_create_chat_sets_model_id_and_annotation(
-    subagent_spec: Option<&str>,
-    expected: Option<&str>,
-) {
+/// The parent's own model too, which the row once left out.
+#[test]
+fn a_task_row_and_its_tab_name_the_model() {
     let mut app = test_app();
-    let model = subagent_spec.map_or_else(|| app.state.model.spec(), str::to_owned);
+    let model = app.state.model.spec();
     app.status = Status::Streaming;
     app.run_id = 1;
-    app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: TASK_ID.into(),
-        tool: "task".into(),
-        summary: "research".into(),
-        annotation: None,
-        input: None,
-        raw_input: None,
-        output: None,
-        render_header: None,
-    }))));
+    app.update(agent_msg(tool_start(TASK_ID, "task")));
 
     app.update(subagent_msg_with_model(
         AgentEvent::TextDelta { text: "hi".into() },
@@ -4018,7 +4126,7 @@ fn resolve_or_create_chat_sets_model_id_and_annotation(
 
     assert_eq!(app.chats.len(), 2);
     assert_eq!(app.chats[1].model_id.as_deref(), Some(model.as_str()));
-    assert_eq!(app.chats[0].tool_annotation(TASK_ID), expected);
+    assert_eq!(app.chats[0].tool_annotation(TASK_ID), Some(model.as_str()));
 }
 
 #[test]
@@ -4085,6 +4193,37 @@ fn a_tab_stays_blank_until_the_user_touches_it() {
         .session_mut()
         .push_message(Message::user("hello".into()));
     assert!(!chatted.is_blank());
+
+    let mut shelled = test_app();
+    shelled.checkpoint();
+    assert!(shelled.is_blank());
+    let id = shelled.shell.reserve_id();
+    assert!(!shelled.is_blank());
+    shelled.handle_shell_event(shell_done(&id));
+    assert!(!shelled.is_blank());
+}
+
+fn shell_done(id: &str) -> shell::ShellEvent {
+    shell::ShellEvent::Done {
+        id: id.to_owned(),
+        command: "true".into(),
+        output: String::new(),
+        is_error: false,
+        visible: true,
+    }
+}
+
+#[test]
+fn shell_output_does_not_follow_into_a_new_session() {
+    let mut app = test_app();
+    let finished = app.shell.reserve_id();
+    let running = app.shell.reserve_id();
+    app.handle_shell_event(shell_done(&finished));
+
+    app.reset_session();
+    app.handle_shell_event(shell_done(&running));
+
+    assert!(app.shell.drain_results().is_empty());
 }
 
 #[test]
@@ -4159,6 +4298,49 @@ fn restore_resumed_session_flushes_queued_messages_and_round_trips() {
     assert_eq!(app.state.session.meta.queued_messages, ["q1", "q2"]);
 }
 
+/// A process start sends nothing by itself, Enter does. A queued image without
+/// text is stored empty and leaves no gap behind.
+#[test_case(None,          &["q1", "q2"], "q1\n\nq2"           ; "several_prompts")]
+#[test_case(Some("draft"), &["q1"],       "draft\n\nq1"        ; "after_the_draft")]
+#[test_case(None,          &["", "q1"],   "q1"                 ; "an_image_without_text")]
+fn a_process_start_holds_queued_prompts(draft: Option<&str>, queued: &[&str], expected: &str) {
+    let mut session = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
+    session.push_message(Message::user(RESUMED_PROMPT.into()));
+    session.meta.input_draft = draft.map(Into::into);
+    session.meta.queued_messages = queued.iter().map(ToString::to_string).collect();
+    let mut tab = tmp_tab(session);
+
+    tab.hold_queued_prompts();
+    let mut app = spawned_app(tab);
+    app.restore_resumed_session();
+
+    assert!(app.queue.is_empty());
+    assert_eq!(app.input_box.buffer.value(), format!("{expected}\n\n"));
+    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let [Action::SendMessage(input)] = actions.as_slice() else {
+        panic!("Enter sends the held prompts");
+    };
+    assert_eq!(input.message, expected);
+}
+
+/// A plugin may have queued the prompt, so Enter must not run it as the user's
+/// shell line, and it must not clear what is known about the draft.
+#[test_case(None,                         SHELL_LINE => Some(StoredWriters::Agent)   ; "a_shell_line")]
+#[test_case(None,                         PLAIN_LINE => None                         ; "a_message")]
+#[test_case(Some(StoredWriters::Unknown), PLAIN_LINE => Some(StoredWriters::Unknown) ; "a_draft_a_plugin_wrote")]
+fn held_prompts_keep_their_writers(
+    draft: Option<StoredWriters>,
+    queued: &str,
+) -> Option<StoredWriters> {
+    let mut session = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
+    session.meta.input_draft = draft.map(|_| TYPED_DRAFT.into());
+    session.meta.input_draft_writers = draft;
+    session.meta.queued_messages = vec![queued.into()];
+    let mut tab = tmp_tab(session);
+    tab.hold_queued_prompts();
+    tab.session.meta.input_draft_writers
+}
+
 const LOST_ID: &str = "toolu_lost";
 const STORED_RECEIPT_ID: &str = "toolu_stored";
 const RECEIPTS_KEPT: &str = "a checkpoint must never erase receipts it cannot read";
@@ -4186,6 +4368,134 @@ fn checkpoint_keeps_pending_background(held: bool, expected: &[&str]) {
         app.state.session.meta.pending_background, expected,
         "{RECEIPTS_KEPT}"
     );
+}
+
+const BATCH_CALL: &str = "batch-call";
+const NESTED_TASK: &str = "session-nested";
+const NESTED_TOOL: &str = "nested-tool";
+
+/// While it runs its output is stored, but not yet the transcript naming it.
+fn run_nested_task(app: &mut App, finished: bool) {
+    let nested = |event| {
+        Msg::Agent(Box::new(Envelope {
+            event,
+            subagent: Some(SubagentInfo {
+                parent_call: Some(BATCH_CALL.into()),
+                ..subagent_info(NESTED_TASK, RESEARCH_NAME)
+            }),
+            run_id: 1,
+        }))
+    };
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    app.update(nested(tool_start(NESTED_TOOL, "read")));
+    app.state.session_mut().insert_tool_output(
+        NESTED_TOOL.into(),
+        Arc::new(ToolOutput::Plain("out".into())),
+    );
+    if finished {
+        app.update(nested(AgentEvent::SubagentHistory {
+            tool_use_id: NESTED_TASK.into(),
+            messages: vec![tool_use_msg(NESTED_TOOL)],
+        }));
+    }
+}
+
+fn adopt_history(app: &mut App, messages: Vec<Message>) {
+    app.shared_history = Some(Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(
+        messages,
+    ))));
+    app.checkpoint();
+}
+
+#[test_case(true, false, false ; "a_finished_task_goes_with_its_batch")]
+#[test_case(true, true, true ; "a_finished_task_stays_with_its_batch")]
+#[test_case(false, false, true ; "a_running_task_outlives_its_batch")]
+fn compaction_keeps_nested_task_state_only_while_owned(
+    finished: bool,
+    keeps_batch: bool,
+    kept: bool,
+) {
+    let mut app = test_app();
+    adopt_history(
+        &mut app,
+        vec![Message::user(String::new()), tool_use_msg(BATCH_CALL)],
+    );
+    run_nested_task(&mut app, finished);
+
+    let mut compacted = vec![Message::user("summary".into())];
+    compacted.extend(keeps_batch.then(|| tool_use_msg(BATCH_CALL)));
+    adopt_history(&mut app, compacted);
+
+    let session = &app.state.session;
+    assert_eq!(session.tool_outputs().contains_key(NESTED_TOOL), kept);
+    assert_eq!(
+        session.subagent_messages().contains_key(NESTED_TASK),
+        kept && finished
+    );
+}
+
+/// The tab holds the owner, so a reload that loses it lets the next compaction
+/// take a task its `batch` still shows.
+#[test]
+fn a_reloaded_nested_task_still_knows_its_batch() {
+    let mut app = test_app();
+    adopt_history(&mut app, vec![tool_use_msg(BATCH_CALL)]);
+    run_nested_task(&mut app, true);
+    app.checkpoint();
+
+    app.reset_ui_chrome();
+    assert!(app.chat_of_task(NESTED_TASK).is_err());
+    app.restore_display();
+    app.checkpoint();
+
+    let row = &app.state.session.subagents()[0];
+    assert_eq!(row.tool_use_id, NESTED_TASK);
+    assert_eq!(row.parent_call.as_deref(), Some(BATCH_CALL));
+}
+
+#[test_case(2, true ; "keeping_the_batch_keeps_it")]
+#[test_case(0, false ; "dropping_the_batch_drops_it")]
+fn rewind_takes_a_nested_task_only_with_its_batch(turn_index: usize, kept: bool) {
+    let mut app = test_app();
+    let messages = vec![
+        Message::user("first prompt".into()),
+        tool_use_msg(BATCH_CALL),
+        Message::user("second prompt".into()),
+    ];
+    adopt_history(&mut app, messages);
+    run_nested_task(&mut app, true);
+    app.checkpoint();
+
+    app.rewind_to(RewindEntry {
+        turn_index,
+        prompt_preview: String::new(),
+        prompt_text: String::new(),
+    });
+
+    let session = &app.state.session;
+    assert_eq!(session.subagent_messages().contains_key(NESTED_TASK), kept);
+    assert_eq!(session.tool_outputs().contains_key(NESTED_TOOL), kept);
+    assert_eq!(app.chat_of_task(NESTED_TASK).is_ok(), kept);
+}
+
+/// Its stored transcript used to survive as a plugin's, and brought the tab
+/// back.
+#[test]
+fn rewind_forgets_a_moved_subagent_with_its_receipt() {
+    let mut app = build_rewind_app();
+    move_receipt_turn_call(&mut app, true);
+    app.state
+        .session_mut()
+        .set_subagent_messages(RECEIPT_TURN_ID.into(), vec![], |_: &Message| Vec::new());
+
+    app.rewind_to(RewindEntry {
+        turn_index: 0,
+        ..rewind_to_second_turn()
+    });
+
+    assert!(app.state.session.subagent_messages().is_empty());
+    assert!(app.chat_of_task(RECEIPT_TURN_ID).is_err());
 }
 
 /// Between a result settling and its run starting, the session must still look
@@ -4284,14 +4594,7 @@ fn ctrl_r_refreshes_usage_while_modal_open() {
 #[test]
 fn cd_command_behavior() {
     let mut app = test_app();
-    app.execute_command(
-        ParsedCommand {
-            name: "/cd".into(),
-            args: "/tmp".into(),
-            bang: false,
-        },
-        0,
-    );
+    app.execute_command(cmd("/cd /tmp"), 0);
     let flash = app.status_bar.flash_text().unwrap();
     assert!(flash.starts_with("cd /tmp"), "flash={flash:?}");
     // Use `canonicalize_clean` (resolves symlinks like the OS does) rather
@@ -4301,14 +4604,7 @@ fn cd_command_behavior() {
     let resolved = maki_storage::paths::canonicalize_clean(Path::new("/tmp"));
     assert_eq!(app.state.session.cwd, resolved.to_string_lossy());
 
-    app.execute_command(
-        ParsedCommand {
-            name: "/cd".into(),
-            args: "/nonexistent_path_12345".into(),
-            bang: false,
-        },
-        0,
-    );
+    app.execute_command(cmd("/cd /nonexistent_path_12345"), 0);
     let flash = app.status_bar.flash_text().unwrap();
     assert!(flash.starts_with("cd: "), "error flash={flash:?}");
 }
@@ -4320,14 +4616,7 @@ fn cd_fires_cwd_changed_with_the_new_directory() {
     let mut app = test_app();
     let probe = probe_events(&mut app);
 
-    app.execute_command(
-        ParsedCommand {
-            name: "/cd".into(),
-            args: "/tmp".into(),
-            bang: false,
-        },
-        0,
-    );
+    app.execute_command(cmd("/cd /tmp"), 0);
 
     let (event, data) = probe.try_recv_autocmd().expect("SessionCwdChanged fired");
     assert_eq!(event, "SessionCwdChanged");
@@ -4344,14 +4633,7 @@ fn failed_cd_fires_no_cwd_changed() {
     let mut app = test_app();
     let probe = probe_events(&mut app);
 
-    app.execute_command(
-        ParsedCommand {
-            name: "/cd".into(),
-            args: "/nonexistent_path_12345".into(),
-            bang: false,
-        },
-        0,
-    );
+    app.execute_command(cmd("/cd /nonexistent_path_12345"), 0);
 
     assert!(
         probe.try_recv_autocmd().is_none(),
@@ -4369,14 +4651,7 @@ fn cd_swaps_input_history_to_the_new_dir() {
     seeded.push(CD_TARGET_PROMPT.into());
     seeded.save().unwrap();
 
-    app.execute_command(
-        ParsedCommand {
-            name: "/cd".into(),
-            args: target.to_string_lossy().into_owned(),
-            bang: false,
-        },
-        0,
-    );
+    app.execute_command(cmd(&format!("/cd {}", target.display())), 0);
 
     assert_eq!(app.input_box.history().get(0), Some(CD_TARGET_PROMPT));
 }
@@ -5098,14 +5373,7 @@ fn alt_o_opens_editor_for_input() {
 #[test]
 fn btw_empty_flashes_error() {
     let mut app = test_app();
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/btw".into(),
-            args: String::new(),
-            bang: false,
-        },
-        0,
-    );
+    let actions = app.execute_command(cmd("/btw"), 0);
     assert!(actions.is_empty());
     assert_eq!(app.status_bar.flash_text().unwrap(), BTW_USAGE_MSG);
 }
@@ -5113,14 +5381,7 @@ fn btw_empty_flashes_error() {
 #[test]
 fn btw_with_question_returns_action() {
     let mut app = test_app();
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/btw".into(),
-            args: "what is rust?".into(),
-            bang: false,
-        },
-        0,
-    );
+    let actions = app.execute_command(cmd("/btw what is rust?"), 0);
     assert!(matches!(&actions[..], [Action::Btw(q)] if q == "what is rust?"));
 }
 
@@ -5190,7 +5451,7 @@ fn streaming_app_with_history() -> App {
 /// next frame's checkpoint syncs the mirror whatever event arrived.
 #[test_case(done() ; "stale_done")]
 #[test_case(
-    AgentEvent::Error { message: "timeout".into(), auth: false, totals: RunTotals::default() } ; "stale_error"
+    agent_error("timeout") ; "stale_error"
 )]
 fn checkpoint_after_cancel_persists_the_cancelled_turn(event: AgentEvent) {
     let mut app = streaming_app_with_history();
@@ -5207,27 +5468,9 @@ fn checkpoint_after_cancel_persists_the_cancelled_turn(event: AgentEvent) {
 #[test]
 fn parent_done_reconciles_unresolved_children_and_tools() {
     let mut app = streaming_app_with_history();
-    app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: "task1".into(),
-        tool: "task".into(),
-        summary: "research".into(),
-        annotation: None,
-        input: None,
-        raw_input: None,
-        output: None,
-        render_header: None,
-    }))));
+    app.update(agent_msg(tool_start("task1", "task")));
     app.update(subagent_msg(
-        AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: "child-tool".into(),
-            tool: "read".into(),
-            summary: "reading".into(),
-            annotation: None,
-            input: None,
-            raw_input: None,
-            output: None,
-            render_header: None,
-        })),
+        tool_start("child-tool", "read"),
         "task1",
         Some("research"),
     ));
@@ -5284,11 +5527,7 @@ fn parent_error_refreshes_picker_and_persists_every_child() {
     ));
     finish_subagent(&mut app, "task3", false);
 
-    app.update(agent_msg(AgentEvent::Error {
-        message: "boom".into(),
-        auth: false,
-        totals: RunTotals::default(),
-    }));
+    app.update(agent_msg(agent_error(AGENT_ERROR_MSG)));
 
     app.checkpoint();
     let saved: Vec<_> = app
@@ -5378,16 +5617,7 @@ fn plugin_item(chat: &crate::chat::Chat) -> Option<&crate::components::DisplayMe
 
 fn start_running_item_and_agent_tool(app: &mut App) {
     app.handle_chat_item(&running_plugin_item());
-    app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: AGENT_TOOL_ID.into(),
-        tool: "read".into(),
-        summary: "reading".into(),
-        annotation: None,
-        input: None,
-        raw_input: None,
-        output: None,
-        render_header: None,
-    }))));
+    app.update(agent_msg(tool_start(AGENT_TOOL_ID, "read")));
 }
 
 #[test]
@@ -5450,36 +5680,14 @@ fn active_shell_survives_agent_error_while_agent_and_child_tools_fail() {
         id: shell_id.clone(),
         command: "true".into(),
     });
-    app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: "agent-tool".into(),
-        tool: "read".into(),
-        summary: "reading".into(),
-        annotation: None,
-        input: None,
-        raw_input: None,
-        output: None,
-        render_header: None,
-    }))));
+    app.update(agent_msg(tool_start("agent-tool", "read")));
     app.update(subagent_msg(
-        AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: "child-tool".into(),
-            tool: "read".into(),
-            summary: "reading".into(),
-            annotation: None,
-            input: None,
-            raw_input: None,
-            output: None,
-            render_header: None,
-        })),
+        tool_start("child-tool", "read"),
         "task1",
         Some("research"),
     ));
 
-    app.update(agent_msg(AgentEvent::Error {
-        message: "provider overloaded".into(),
-        auth: false,
-        totals: RunTotals::default(),
-    }));
+    app.update(agent_msg(agent_error("provider overloaded")));
 
     assert_eq!(app.chats[0].in_progress_count(), 1);
     assert_eq!(app.chats[1].in_progress_count(), 0);
@@ -5505,16 +5713,7 @@ fn main_shell_exclusion_does_not_protect_same_id_in_child_chat() {
         command: "true".into(),
     });
     app.update(subagent_msg(
-        AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: id.clone(),
-            tool: "read".into(),
-            summary: "reading".into(),
-            annotation: None,
-            input: None,
-            raw_input: None,
-            output: None,
-            render_header: None,
-        })),
+        tool_start(&id, "read"),
         "task1",
         Some("research"),
     ));
@@ -5531,11 +5730,7 @@ fn error_event_matching_run_id_saves_session_and_queued_messages() {
     let mut app = streaming_app_with_history();
     app.queue_and_notify(queued_msg("next"));
 
-    app.update(agent_msg(AgentEvent::Error {
-        message: "boom".into(),
-        auth: false,
-        totals: RunTotals::default(),
-    }));
+    app.update(agent_msg(agent_error(AGENT_ERROR_MSG)));
     app.checkpoint();
 
     assert_eq!(app.state.session.messages().len(), 2);
@@ -5553,11 +5748,7 @@ fn error_event_matching_run_id_saves_session_and_queued_messages() {
 fn flush_restored_queue_drops_recovery_snapshot() {
     let mut app = streaming_app_with_history();
     app.queue_and_notify(queued_msg("next"));
-    app.update(agent_msg(AgentEvent::Error {
-        message: "boom".into(),
-        auth: false,
-        totals: RunTotals::default(),
-    }));
+    app.update(agent_msg(agent_error(AGENT_ERROR_MSG)));
     app.checkpoint();
     assert_eq!(app.state.session.meta.queued_messages, ["next"]);
 
@@ -6374,6 +6565,22 @@ fn fallback_is_dropped_once_the_keyboard_moved() {
     assert_eq!(app.input_box.buffer.value(), "");
 }
 
+/// `win:hide()` keeps the focus, like the question form hidden to read the
+/// chat. A binding that falls back there must still type into the input.
+#[test]
+fn a_fallback_skips_a_hidden_focused_window() {
+    let (mut app, probe) = app_binding(KeyCode::Char('a'));
+    let (mut events, cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
+    cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
+    let _ = app.float_mgr.drain_commands();
+
+    let pressed = press_bound(&mut app, &probe, KeyCode::Char('a'));
+    app.keybind_fallback(pressed.id());
+
+    assert!(!took_a_key(&mut events));
+    assert_eq!(app.input_box.buffer.value(), "a");
+}
+
 #[test]
 fn a_paste_binding_gets_the_text_and_its_fallback_pastes_it() {
     const MULTILINE: &str = "line one\nline two";
@@ -6853,6 +7060,76 @@ fn a_submitted_slash_command_runs_like_enter() {
     app.submit_input(req, TEST_AREA).unwrap();
     assert!(app.help_modal.is_open());
     assert_eq!(app.input_box.buffer.value(), "");
+}
+
+const TYPED_COMMAND: &str = "/btw why";
+const WRITTEN_BY_PLUGIN: &str = "/usage";
+const AN_EARLIER_PROMPT: &str = "an earlier prompt";
+
+/// A command the user typed comes back on ↑, since its arguments can hold the
+/// whole prompt, and ↑ keeps walking the history past it.
+#[test]
+fn a_command_runs_into_history() {
+    let mut app = test_app();
+    let mut history = InputHistory::default();
+    history.push(AN_EARLIER_PROMPT.to_owned());
+    app.input_box.set_history(history);
+    type_keys(&mut app, TYPED_COMMAND);
+    press_enter(&mut app).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "");
+
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert_eq!(app.input_box.buffer.value(), TYPED_COMMAND);
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert_eq!(app.input_box.buffer.value(), AN_EARLIER_PROMPT);
+}
+
+/// The palette matches loosely, so what was typed can run another row the next
+/// time. History gets the command that ran.
+#[test_case("/bt why", "/btw", "/btw why" ; "args")]
+#[test_case("/pack! demo", "/packdel", "/packdel! demo" ; "bang_and_args")]
+fn a_row_picked_with_the_arrows_comes_back_by_its_full_name(
+    typed: &str,
+    picked: &str,
+    recalled: &str,
+) {
+    let mut app = test_app();
+    app.input_box.set_history(InputHistory::default());
+    type_keys(&mut app, typed);
+    for _ in BUILTIN_COMMANDS {
+        let target = app.command_palette.enter_target(&app.input_box.buffer);
+        if target.as_deref() == Some(picked) {
+            break;
+        }
+        app.update(Msg::Key(key(KeyCode::Down)));
+    }
+    press_enter(&mut app).unwrap();
+
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert_eq!(app.input_box.buffer.value(), recalled);
+}
+
+/// Without arguments there is nothing to get back, and `/exit` on top of the
+/// history would be the first thing ↑ shows in the next session.
+#[test]
+fn a_command_without_arguments_stays_out_of_history() {
+    let mut app = test_app();
+    app.input_box.set_history(InputHistory::default());
+    type_keys(&mut app, "/exit");
+    press_enter(&mut app).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "");
+    assert!(app.input_box.history().is_empty());
+}
+
+/// A command a plugin wrote stays out of the history, as on a submit.
+#[test]
+fn a_command_a_plugin_wrote_stays_out_of_history() {
+    let mut app = test_app();
+    app.input_box.set_history(InputHistory::default());
+    write_as(&mut app, WRITTEN_BY_PLUGIN, named(only(Permission::Input)));
+    press_enter(&mut app).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "");
+    assert!(app.input_box.history().is_empty());
 }
 
 /// A plugin's submit needs what doing the same thing directly needs. Holding
@@ -8373,14 +8650,7 @@ fn package_update_preserves_typed_bang() {
 fn invalid_package_command_stays_in_the_current_tui() {
     let mut app = test_app();
 
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/packdel".into(),
-            args: "one two".into(),
-            bang: false,
-        },
-        0,
-    );
+    let actions = app.execute_command(cmd("/packdel one two"), 0);
 
     assert!(actions.is_empty());
     assert_eq!(app.exit_request, ExitRequest::None);
@@ -8400,21 +8670,6 @@ fn completed_package_preparation_reports_all_failures_without_exit() {
     assert!(actions.is_empty());
     assert_eq!(app.exit_request, ExitRequest::None);
     assert_eq!(app.status_bar.flash_text(), Some(PACK_FAILURES));
-}
-
-#[test]
-fn thinking_restored_from_session_meta() {
-    let tmp = TempDir::new().unwrap();
-    let storage = StateDir::from_path(tmp.path().to_path_buf());
-    let mut session = AppSession::new("test-model", "/tmp/test");
-    session.meta.thinking = Some(StoredThinking::Budget { tokens: 4096 });
-
-    let state = SessionState::from_session(
-        OpenSession::claimed(session, &storage),
-        &test_model(),
-        &storage,
-    );
-    assert_eq!(state.thinking, ThinkingConfig::Budget(4096));
 }
 
 fn set_opus_model(app: &mut App) {
@@ -8489,38 +8744,6 @@ fn fast_flashes_error_on_ineligible_model(spec: &str) {
     app.execute_command(cmd("/fast"), 0);
     assert!(!app.state.fast);
     assert_eq!(app.status_bar.flash_text(), Some(FAST_UNSUPPORTED_MSG));
-}
-
-#[test]
-fn fast_restored_from_session_meta() {
-    let tmp = TempDir::new().unwrap();
-    let storage = StateDir::from_path(tmp.path().to_path_buf());
-    let mut session = AppSession::new(OPUS_SPEC, "/tmp/test");
-    session.meta.fast = true;
-
-    let state = SessionState::from_session(
-        OpenSession::claimed(session, &storage),
-        &Model::from_spec(OPUS_SPEC).unwrap(),
-        &storage,
-    );
-    assert!(state.fast);
-}
-
-#[test]
-fn fast_normalized_off_when_restored_onto_ineligible_model() {
-    let tmp = TempDir::new().unwrap();
-    let storage = StateDir::from_path(tmp.path().to_path_buf());
-    // Saved as fast=true, but sonnet cannot do fast mode, so restoring must drop
-    // it to false or the UI would show a phantom [fast] badge.
-    let mut session = AppSession::new(SONNET_SPEC, "/tmp/test");
-    session.meta.fast = true;
-
-    let state = SessionState::from_session(
-        OpenSession::claimed(session, &storage),
-        &test_model(),
-        &storage,
-    );
-    assert!(!state.fast);
 }
 
 #[test]
@@ -8716,7 +8939,12 @@ fn checkpoint_preserves_thinking_until_discovery_finishes(stored: StoredThinking
     let session = AppSession::load(id, &dir).unwrap();
     assert_eq!(session.meta.thinking, Some(stored));
     model.thinking_override = Some(ThinkingSupport::Yes);
-    let state = SessionState::from_session(OpenSession::claimed(session, &dir), &model, &dir);
+    let state = SessionState::from_session(
+        OpenSession::claimed(session, &dir),
+        &model,
+        &dir,
+        SessionDefaults::default(),
+    );
     assert_eq!(state.thinking, ThinkingConfig::from(stored));
 }
 
@@ -9213,24 +9441,11 @@ fn agent_error_creates_synthetic_tool_done_with_message() {
     app.status = Status::Streaming;
     app.run_id = 1;
 
-    app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: "t1".into(),
-        tool: "bash".into(),
-        summary: "echo hello".into(),
-        annotation: None,
-        input: None,
-        raw_input: None,
-        output: None,
-        render_header: None,
-    }))));
+    app.update(agent_msg(tool_start("t1", "bash")));
     assert_eq!(app.main_chat().in_progress_count(), 1);
 
     let error_msg = "Provider is overloaded";
-    app.update(agent_msg(AgentEvent::Error {
-        message: error_msg.into(),
-        auth: false,
-        totals: RunTotals::default(),
-    }));
+    app.update(agent_msg(agent_error(error_msg)));
 
     assert_eq!(app.main_chat().in_progress_count(), 0);
     let text = app.main_chat().last_message_text();
@@ -9262,8 +9477,7 @@ fn open_split_window(app: &mut App, dir: maki_lua::Split) {
     app.float_mgr.open(buf, config, true, event_tx, cmd_rx);
 }
 
-/// A plan form waits for the turn to end, but the review takes the keys as
-/// soon as it opens. So it waits on the user even while a turn streams.
+/// The review takes the keys as soon as it opens, even while a turn streams.
 #[test]
 fn a_package_review_waits_on_the_user_while_a_turn_streams() {
     let mut app = streaming_app();
@@ -9383,17 +9597,21 @@ fn split_question_keeps_transcript_selectable_and_keyboard_focus(dir: Split) {
 #[test]
 fn below_split_reserves_bottom_and_suppresses_input() {
     let mut app = test_app();
-    let (msg_before, _b, _s, input_before, splits_before) = app.layout_geometry(TEST_AREA);
+    let before = app.compute_layout(TEST_AREA);
     assert!(
-        splits_before.rect(maki_lua::Split::Below).is_none(),
+        before.splits.rect(maki_lua::Split::Below).is_none(),
         "no split open yet"
     );
-    assert!(input_before.height > 0, "input box visible before split");
+    assert!(
+        before.input_area.height > 0,
+        "input box visible before split"
+    );
 
     open_split_window(&mut app, maki_lua::Split::Below);
-    let (msg_after, _bottom, _s, input_after, splits_after) = app.layout_geometry(TEST_AREA);
+    let after = app.compute_layout(TEST_AREA);
 
-    let band = splits_after
+    let band = after
+        .splits
         .rect(maki_lua::Split::Below)
         .expect("below split should reserve a bottom band");
     assert_eq!(
@@ -9401,11 +9619,11 @@ fn below_split_reserves_bottom_and_suppresses_input() {
         "below band reserves the requested rows",
     );
     assert!(
-        msg_after.height < msg_before.height,
+        after.msg_area.height < before.msg_area.height,
         "chat must shrink to make room for the below split",
     );
     assert_eq!(
-        input_after.height, 0,
+        after.input_area.height, 0,
         "input box is suppressed under a below split"
     );
 }
@@ -9418,18 +9636,21 @@ fn below_split_reserves_bottom_and_suppresses_input() {
 #[test_case(maki_lua::Split::Right ; "right")]
 fn non_below_split_reserves_band_and_keeps_status_full_width(dir: maki_lua::Split) {
     let mut app = test_app();
-    let (msg_before, _b, _s, _i, _sp) = app.layout_geometry(TEST_AREA);
+    let before = app.compute_layout(TEST_AREA);
 
     open_split_window(&mut app, dir);
-    let (msg_after, _bottom, status_after, _input, splits) = app.layout_geometry(TEST_AREA);
+    let after = app.compute_layout(TEST_AREA);
 
-    assert!(splits.rect(dir).is_some(), "split must reserve a band");
     assert!(
-        msg_after.area() < msg_before.area(),
+        after.splits.rect(dir).is_some(),
+        "split must reserve a band"
+    );
+    assert!(
+        after.msg_area.area() < before.msg_area.area(),
         "chat must shrink to make room for the split",
     );
     assert_eq!(
-        status_after.width, TEST_AREA.width,
+        after.status_area.width, TEST_AREA.width,
         "status bar stays full width regardless of the split",
     );
 }
@@ -9437,12 +9658,12 @@ fn non_below_split_reserves_band_and_keeps_status_full_width(dir: maki_lua::Spli
 #[test]
 fn closing_split_restores_layout() {
     let mut app = test_app();
-    let before = app.layout_geometry(TEST_AREA);
+    let before = app.compute_layout(TEST_AREA);
 
     open_split_window(&mut app, maki_lua::Split::Below);
     app.float_mgr.close_all();
 
-    let after = app.layout_geometry(TEST_AREA);
+    let after = app.compute_layout(TEST_AREA);
     assert_eq!(after, before, "closing the split restores the layout");
 }
 
@@ -9971,6 +10192,7 @@ fn reset_session_stamps_the_new_main_chat_with_the_new_session() {
         ],
         &HashMap::new(),
         &app.ui_config.tool_output_lines,
+        app.ui_config.clock_format,
     );
 
     app.reset_session();
@@ -10375,12 +10597,11 @@ fn shutdown_writes_a_draft_that_is_still_waiting() {
 }
 
 #[test]
-fn a_draft_in_plan_mode_is_not_saved_without_a_message() {
+fn a_draft_is_not_saved_without_a_message() {
     let (_tmp, dir, writer, mut app) = tempdir_app();
     for c in TYPED_DRAFT.chars() {
         app.update(Msg::Key(key(KeyCode::Char(c))));
     }
-    app.update(Msg::Key(key(KeyCode::Tab)));
     app.checkpoint_now();
 
     drain_writer(app, writer);
@@ -10880,6 +11101,7 @@ fn a_notice_keeps_its_detail_live_and_on_restore(markdown: bool) {
         &[notice],
         &HashMap::new(),
         &app.ui_config.tool_output_lines,
+        app.ui_config.clock_format,
     );
     let restored = restored
         .into_iter()
@@ -10986,9 +11208,11 @@ fn a_restored_receipt_nobody_answered_reads_lost() {
         thinking: None,
         fast: false,
         plugin: Some(Arc::from(SLOW_TOOL)),
+        parent_call: None,
         cost: None,
         started_at: None,
         ended_at: None,
+        error: None,
     }]);
     session.set_subagent_messages(RECEIPT_TURN_ID.into(), vec![], |_: &Message| Vec::new());
 
@@ -11615,11 +11839,7 @@ fn exit_on_done_app(background_wait: Option<Duration>) -> (App, SessionMailbox) 
 #[test]
 fn exit_on_done_exits_a_failed_turn_without_waiting() {
     let (mut app, _mailbox) = exit_on_done_app(Some(BACKGROUND_WAIT));
-    app.update(agent_msg(AgentEvent::Error {
-        message: AGENT_ERROR_MSG.into(),
-        auth: false,
-        totals: RunTotals::default(),
-    }));
+    app.update(agent_msg(agent_error(AGENT_ERROR_MSG)));
 
     assert_eq!(app.exit_request, ExitRequest::Error);
     assert!(!app.awaits_background(Instant::now()));

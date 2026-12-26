@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 List sessions
 
-Usage: maki session list [OPTIONS]
+Usage: maki-sini session list [OPTIONS]
 
 Options:
   -g, --global

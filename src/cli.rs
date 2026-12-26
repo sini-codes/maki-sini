@@ -39,8 +39,8 @@ impl fmt::Display for RunPath {
             Self::Tui => "the TUI",
             Self::Print => "--print",
             Self::Sdk => "SDK mode (--print --input-format stream-json)",
-            Self::Acp => "maki acp",
-            Self::SystemPromptPreview => "maki prompt system (without --tools)",
+            Self::Acp => "maki-sini acp",
+            Self::SystemPromptPreview => "maki-sini prompt system (without --tools)",
             Self::Other => "this subcommand",
         })
     }
@@ -75,8 +75,21 @@ pub enum InputFormat {
     StreamJson,
 }
 
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UsagePeriod {
+    #[default]
+    Month,
+    Day,
+    Week,
+    Year,
+}
+
 #[derive(Parser)]
-#[command(name = "maki", version, about = "AI coding agent for the terminal")]
+#[command(
+    name = "maki-sini",
+    version,
+    about = "AI coding agent for the terminal"
+)]
 // Only one way to name the session to load, or the resolver would quietly pick
 // one. `--fork-session` requires it, since forking nothing used to start a
 // blank session.
@@ -105,14 +118,14 @@ pub struct Cli {
     #[arg(short = 'c', long = "continue")]
     pub continue_session: bool,
 
-    /// Resume a specific session by its ID
+    /// Resume a specific session by its ID, or open the session picker when no ID is given
     #[arg(
         short = 'r',
         long,
         visible_short_alias = 's',
         visible_alias = "session"
     )]
-    pub resume: Option<String>,
+    pub resume: Option<Option<String>>,
 
     /// Output format for --print mode
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
@@ -190,7 +203,7 @@ pub struct Cli {
     )]
     pub background_timeout: Option<u64>,
 
-    /// Permission prompt tool (accepted for compat, used in SDK mode)
+    /// Accepted but ignored for SDK compatibility.
     #[arg(long, hide = true)]
     pub permission_prompt_tool: Option<String>,
 
@@ -377,6 +390,33 @@ pub enum Command {
     Session {
         #[command(subcommand)]
         action: SessionAction,
+    },
+    /// Token usage per model and provider by day, week, month or year
+    Usage {
+        /// Bucket size: day, week, month (default) or year
+        #[arg(long, value_enum, default_value_t = UsagePeriod::Month)]
+        by: UsagePeriod,
+        /// Include sessions from all projects, not just the current one
+        #[arg(short, long)]
+        global: bool,
+        /// Only this project directory (default: the current one)
+        #[arg(long, value_name = "CWD", conflicts_with = "global")]
+        project: Option<String>,
+        /// Only models whose spec contains this substring
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Only models from this provider (the part before the first '/')
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
+        /// Only rounds billed on or after this date (YYYY, YYYY-MM or YYYY-MM-DD)
+        #[arg(long, value_name = "DATE")]
+        since: Option<String>,
+        /// Only rounds billed before this date (YYYY, YYYY-MM or YYYY-MM-DD)
+        #[arg(long, value_name = "DATE")]
+        before: Option<String>,
+        /// Print JSON instead of a table
+        #[arg(long)]
+        json: bool,
     },
     /// Run the index tool on a file to see how it looks like
     Index { path: String },
@@ -575,6 +615,8 @@ mod tests {
     #[test_case(&["-c", "-r", SESSION_ID], false ; "two sessions to load")]
     #[test_case(&["-c", "-s", SESSION_ID], false ; "two sessions to load through the short alias")]
     #[test_case(&["-c", "--session", SESSION_ID], false ; "two sessions to load through the long alias")]
+    #[test_case(&["-r"], true ; "bare resume opens the picker")]
+    #[test_case(&["-c", "-r"], false ; "continue and bare resume conflict")]
     #[test_case(&["--fork-session"], false ; "a fork with nothing to fork")]
     #[test_case(&["--fork-session", "-c"], true ; "a fork of the latest")]
     #[test_case(&["--fork-session", "-r", SESSION_ID], true ; "a fork of a named session")]

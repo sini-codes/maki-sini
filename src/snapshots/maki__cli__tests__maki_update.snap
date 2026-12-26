@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 Update maki to the latest version
 
-Usage: maki update [OPTIONS]
+Usage: maki-sini update [OPTIONS]
 
 Options:
   -y, --yes

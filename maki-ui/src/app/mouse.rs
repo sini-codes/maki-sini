@@ -2,20 +2,20 @@ use std::time::{Duration, Instant};
 
 use crate::clipboard::{self, CopyResult};
 use crate::components::messages::ClickOutcome;
-use crate::components::scrollbar::Thumbs;
+use crate::components::scrollbar::{ScrollOwner, ScrollTarget, Thumbs};
 use crate::selection::{
     self, ContentRegion, DocPos, EdgeScroll, RowPos, ScreenSelection, Selection, SelectionState,
     SelectionZone,
 };
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 
 use crate::components::input::InputAction;
 use crate::image;
 use crate::repaint::Dirty;
 
 use super::image_paste::{spawn_read, take_ready};
-use super::{App, InputWriter, MAIN_CHAT, Msg};
+use super::{App, InputWriter, MAIN_CHAT, Msg, ScrollDrag};
 
 pub(super) const EDGE_SCROLL_LINES: i32 = 1;
 pub(super) const EDGE_SCROLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -37,10 +37,21 @@ impl App {
                 self.mouse_paste_rx.push(spawn_read(clipboard::read_text));
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.has_modal_overlay()
+                    && self
+                        .zone_at(event.row, event.column)
+                        .is_some_and(|zone| zone.zone != SelectionZone::Overlay)
+                {
+                    return;
+                }
+                if let Some(target) = self.scrollbar_at(event.row, event.column).cloned() {
+                    self.scrollbar_drag = Some(ScrollDrag {
+                        grab: target.grab_offset(event.row),
+                        owner: target.owner,
+                    });
+                    return;
+                }
                 if let Some(zone) = self.zone_at(event.row, event.column) {
-                    if self.has_modal_overlay() && zone.zone != SelectionZone::Overlay {
-                        return;
-                    }
                     // Move the cursor to the click position in the input area.
                     if zone.zone == SelectionZone::Input {
                         self.input_box
@@ -55,9 +66,23 @@ impl App {
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(position) = self.scrollbar_drag.as_ref().and_then(|drag| {
+                    self.scroll_targets
+                        .iter()
+                        .find(|t| t.owner == drag.owner)
+                        .map(|t| (drag.owner.clone(), t.position_at_row(event.row, drag.grab)))
+                }) {
+                    self.scroll_to(&position.0, position.1);
+                }
+                if self.scrollbar_drag.is_some() {
+                    return;
+                }
                 self.handle_drag(event.row, event.column);
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if self.scrollbar_drag.take().is_some() {
+                    return;
+                }
                 if let Some(SelectionState::Dragging { sel, .. }) = self.selection_state {
                     if !sel.is_empty() {
                         self.selection_state = Some(SelectionState::PendingCopy { sel });
@@ -71,6 +96,36 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The topmost thumb under {col}, {row}. A popup drawn last wins the cell
+    /// it covers, the way it wins it on screen.
+    fn scrollbar_at(&self, row: u16, col: u16) -> Option<&ScrollTarget> {
+        self.scroll_targets
+            .iter()
+            .rposition(|t| t.holds_thumb(row) && t.area.contains(Position::new(col, row)))
+            .map(|idx| &self.scroll_targets[idx])
+    }
+
+    /// Scrolls the component that painted the dragged thumb to {position},
+    /// which is in the same units its scrollbar draws.
+    fn scroll_to(&mut self, owner: &ScrollOwner, position: u32) {
+        let row = u16::try_from(position).unwrap_or(u16::MAX);
+        match owner {
+            ScrollOwner::Messages => self.chats[self.active_chat].scroll_to_row(position),
+            ScrollOwner::Input => self.input_box.scroll_to(position),
+            ScrollOwner::Btw => self.btw_modal.scroll_to(row),
+            ScrollOwner::Help => self.help_modal.scroll_to(row),
+            ScrollOwner::Usage => self.usage_modal.scroll_to(row),
+            ScrollOwner::Search => self.search_modal.scroll_to(position),
+            ScrollOwner::Float(id) => self.float_mgr.scroll_to(*id, position),
+            ScrollOwner::FilePicker => self.file_picker.scroll_to(position),
+            ScrollOwner::RewindPicker => self.rewind_picker.scroll_to(position),
+            ScrollOwner::ThemePicker => self.theme_picker.scroll_to(position),
+            ScrollOwner::ModelPicker => self.model_picker.scroll_to(position),
+            ScrollOwner::LoginPicker => self.login_picker.scroll_to(position),
+            ScrollOwner::McpPicker => self.mcp_picker.scroll_to(position),
         }
     }
 
@@ -150,17 +205,16 @@ impl App {
     }
 
     fn handle_drag(&mut self, row: u16, col: u16) {
-        let (zone, area) = match self.selection_state {
-            Some(SelectionState::Dragging {
-                ref sel,
-                ref mut last_drag_col,
-                ..
-            }) => {
-                *last_drag_col = col;
-                (sel.zone, sel.area)
-            }
-            _ => return,
+        let Some(SelectionState::Dragging {
+            sel,
+            edge_scroll,
+            last_drag_col,
+        }) = &mut self.selection_state
+        else {
+            return;
         };
+        *last_drag_col = col;
+        let (zone, area) = (sel.zone, sel.area);
 
         let at_top = row <= area.y;
         let at_bottom = row + 1 >= area.bottom();
@@ -171,31 +225,19 @@ impl App {
             } else {
                 -EDGE_SCROLL_LINES
             };
-            let first_edge_hit = if let Some(SelectionState::Dragging { edge_scroll, .. }) =
-                &mut self.selection_state
-            {
-                let first = edge_scroll.is_none();
-                match edge_scroll {
-                    Some(es) => es.dir = dir,
-                    None => {
-                        *edge_scroll = Some(EdgeScroll {
-                            dir,
-                            last_tick: Instant::now(),
-                        });
-                    }
-                }
-                first
-            } else {
-                false
-            };
+            let first_edge_hit = edge_scroll.is_none();
+            edge_scroll
+                .get_or_insert_with(|| EdgeScroll {
+                    dir,
+                    last_tick: Instant::now(),
+                })
+                .dir = dir;
             if first_edge_hit {
                 self.scroll_zone(zone, dir);
             }
             self.update_selection_to_edge(col);
         } else {
-            if let Some(SelectionState::Dragging { edge_scroll, .. }) = &mut self.selection_state {
-                *edge_scroll = None;
-            }
+            *edge_scroll = None;
             self.drag_selection_to(row, col);
         }
     }

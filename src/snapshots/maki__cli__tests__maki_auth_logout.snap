@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 Remove stored credentials for a provider
 
-Usage: maki auth logout <PROVIDER>
+Usage: maki-sini auth logout <PROVIDER>
 
 Arguments:
   <PROVIDER>

@@ -26,6 +26,7 @@ use crate::markdown::{
 use maki_agent::tools::{BASH_TOOL_NAME, PWSH_TOOL_NAME, is_timeout_annotation};
 use maki_agent::{
     BufferSnapshot, InstructionBlock, SnapshotSpan, SpanColor, SpanStyle, ToolInput, ToolOutput,
+    parse_reveal,
 };
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -68,7 +69,6 @@ pub struct RoleStyle {
     pub label: &'static str,
     pub text_style: Style,
     pub use_markdown: bool,
-    pub max_line_bytes: Option<usize>,
 }
 
 impl RoleStyle {
@@ -83,7 +83,6 @@ pub fn assistant_style() -> RoleStyle {
         label: ASSISTANT_LABEL,
         text_style: theme::current().assistant,
         use_markdown: true,
-        max_line_bytes: None,
     }
 }
 
@@ -93,7 +92,6 @@ pub fn user_style() -> RoleStyle {
         label: USER_LABEL,
         text_style: theme::current().user_text,
         use_markdown: false,
-        max_line_bytes: None,
     }
 }
 
@@ -103,7 +101,6 @@ pub fn thinking_style() -> RoleStyle {
         label: THINKING_LABEL,
         text_style: theme::current().thinking,
         use_markdown: true,
-        max_line_bytes: None,
     }
 }
 
@@ -113,7 +110,6 @@ pub fn error_style() -> RoleStyle {
         label: "",
         text_style: theme::current().error,
         use_markdown: false,
-        max_line_bytes: None,
     }
 }
 
@@ -123,7 +119,6 @@ pub fn notice_style() -> RoleStyle {
         label: "",
         text_style: theme::current().tool_dim,
         use_markdown: false,
-        max_line_bytes: None,
     }
 }
 
@@ -133,7 +128,6 @@ pub fn done_style() -> RoleStyle {
         label: "",
         text_style: theme::current().tool_success.add_modifier(Modifier::BOLD),
         use_markdown: false,
-        max_line_bytes: None,
     }
 }
 
@@ -141,6 +135,7 @@ pub struct ToolLines {
     pub lines: Vec<Line<'static>>,
     pub highlight: Option<HighlightRequest>,
     pub spinner_lines: Vec<(usize, usize)>,
+    pub reveals: Vec<RevealSpan>,
     pub gutter: Span<'static>,
     pub gutter_spins: bool,
     /// Index of the first live-buffer snapshot line, recorded in the same
@@ -148,6 +143,15 @@ pub struct ToolLines {
     pub snapshot_base: Option<usize>,
     pub truncation: SectionFlags,
     pub elapsed: Option<ElapsedSpan>,
+}
+
+/// A span the typewriter types out, see [`maki_agent::reveal_style`]. It bakes
+/// at its full text, followed by a hidden span the untyped rest moves to, so
+/// the row wraps, copies and searches as it does in full.
+pub struct RevealSpan {
+    pub line: usize,
+    pub span: usize,
+    pub key: u64,
 }
 
 /// The header span that shows how long a moved call has been running.
@@ -223,9 +227,13 @@ impl ToolLines {
     }
 }
 
-pub fn format_timestamp_now(format: ClockFormat) -> String {
-    let zoned = Timestamp::now().to_zoned_datetime(TimeZone::system());
+pub fn format_timestamp(at: Timestamp, format: ClockFormat) -> String {
+    let zoned = at.to_zoned_datetime(TimeZone::system());
     zoned.strftime(crate::clock::hms(format)).to_string()
+}
+
+pub fn format_timestamp_now(format: ClockFormat) -> String {
+    format_timestamp(Timestamp::now(), format)
 }
 
 type RightPart<'a> = Option<(&'a str, Style)>;
@@ -451,12 +459,12 @@ fn resolve_output<'a>(
 struct ToolLineBuilder {
     lines: Vec<Line<'static>>,
     spinner_lines: Vec<(usize, usize)>,
+    reveals: Vec<RevealSpan>,
     snapshot_base: Option<usize>,
     content_range: (usize, usize),
     width: u16,
     truncation: SectionFlags,
     limits: RenderLimits,
-    markdown: bool,
     indicator: Indicator,
     elapsed: Option<ElapsedSpan>,
 }
@@ -472,20 +480,14 @@ impl ToolLineBuilder {
         Self {
             lines: Vec::new(),
             spinner_lines: Vec::new(),
+            reveals: Vec::new(),
             snapshot_base: None,
             content_range: (0, 0),
             width,
             truncation: SectionFlags::default(),
             limits,
-            markdown: false,
             indicator,
             elapsed: None,
-        }
-    }
-
-    fn apply_output_format(&mut self, output: Option<&ToolOutput>) {
-        if output.is_some_and(ToolOutput::is_markdown) {
-            self.markdown = true;
         }
     }
 
@@ -502,17 +504,7 @@ impl ToolLineBuilder {
         )];
         if let Some(snapshot) = render_header {
             if let Some(first_line) = snapshot.lines.first() {
-                let line_idx = self.lines.len();
-                let spinners = &mut self.spinner_lines;
-                bake_spans(
-                    &first_line.spans,
-                    &mut spans,
-                    spinner_str(0),
-                    self.indicator,
-                    |span_idx| {
-                        spinners.push((line_idx, span_idx));
-                    },
-                );
+                self.bake_spans(&first_line.spans, &mut spans, spinner_str(0));
             }
         } else {
             spans.push(Span::styled(header.to_owned(), theme::current().tool));
@@ -555,7 +547,7 @@ impl ToolLineBuilder {
         self.content_range = (start, self.lines.len());
     }
 
-    fn push_resolved_output(&mut self, resolved: &ResolvedOutput<'_>) -> usize {
+    fn push_resolved_output(&mut self, resolved: &ResolvedOutput<'_>, markdown: bool) -> usize {
         let Some(text) = &resolved.text else {
             return self.lines.len();
         };
@@ -568,7 +560,7 @@ impl ToolLineBuilder {
         }
 
         let start = self.lines.len();
-        if self.markdown {
+        if markdown {
             self.push_markdown_body(text);
         } else {
             push_text_lines(&mut self.lines, text);
@@ -604,6 +596,7 @@ impl ToolLineBuilder {
             self.truncation.output = self.lines.len() > start;
             self.lines.truncate(start);
             self.spinner_lines.retain(|&(line, _)| line < start);
+            self.reveals.retain(|r| r.line < start);
             return;
         }
         if wrap::total_rows(&self.lines[start..], self.width) <= MAX_COLLAPSED_SHELL_OUTPUT_ROWS {
@@ -623,7 +616,7 @@ impl ToolLineBuilder {
         let (removed, spans) =
             wrap::retain_tail(&mut tail, self.width, MAX_COLLAPSED_SHELL_OUTPUT_ROWS - 1);
         let first = self.lines.len() + removed;
-        self.spinner_lines.retain_mut(|(line, span)| {
+        let rebase = |line: &mut usize, span: &mut usize| {
             if *line < start {
                 return true;
             }
@@ -635,7 +628,11 @@ impl ToolLineBuilder {
             }
             *line = start + 1 + (*line - first);
             true
-        });
+        };
+        self.spinner_lines
+            .retain_mut(|(line, span)| rebase(line, span));
+        self.reveals
+            .retain_mut(|r| rebase(&mut r.line, &mut r.span));
         self.lines.truncate(start);
         let notice = format!("{TRUNCATION_PREFIX} ({EXPAND_HINT})");
         self.lines.push(Line::from(Span::styled(
@@ -646,15 +643,53 @@ impl ToolLineBuilder {
         self.truncation.output = true;
     }
 
-    fn push_snapshot(&mut self, snapshot: &BufferSnapshot, started_at: Instant) {
-        let base = self.lines.len();
-        self.snapshot_base = Some(base);
-        let total = snapshot.lines.len();
-        let frame = spinner_str(started_at.elapsed().as_millis());
-        let (lines, spinners) = snapshot_to_lines_range(snapshot, 0..total, frame, self.indicator);
-        self.lines.extend(lines);
-        self.spinner_lines
-            .extend(spinners.into_iter().map(|(line, span)| (base + line, span)));
+    fn push_snapshot(&mut self, snapshot: &BufferSnapshot, live_frame: &'static str) {
+        self.snapshot_base = Some(self.lines.len());
+        for line in snapshot.lines.iter() {
+            let mut spans = Vec::new();
+            self.bake_spans(&line.spans, &mut spans, live_frame);
+            self.lines.push(Line::from(spans));
+        }
+    }
+
+    /// Bakes snapshot spans onto `out`, the next line. A `"spinner"`-styled
+    /// span bakes to the frame [`Indicator::spinner`] gives, and its position
+    /// is recorded in the same pass, so animation offsets can never drift from
+    /// the baked spans. Without a frame it bakes still and records no position,
+    /// so a stale `"spinner"` span can never keep animating, and a reveal span
+    /// shows in full.
+    fn bake_spans(
+        &mut self,
+        src: &[SnapshotSpan],
+        out: &mut Vec<Span<'static>>,
+        live_frame: &'static str,
+    ) {
+        let frame = self.indicator.spinner(live_frame);
+        for span in src {
+            if matches!(&span.style, SpanStyle::Named(n) if n == SPINNER_STYLE_NAME) {
+                match frame {
+                    Some(frame) => {
+                        self.spinner_lines.push((self.lines.len(), out.len()));
+                        out.push(Span::styled(frame, theme::current().spinner));
+                    }
+                    None => out.push(still_mark(self.indicator, &span.text)),
+                }
+                continue;
+            }
+            let style = resolve_span_style(&span.style);
+            out.push(Span::styled(span.text.clone(), style));
+            if frame.is_some()
+                && let SpanStyle::Named(name) = &span.style
+                && let Some((key, _)) = parse_reveal(name)
+            {
+                self.reveals.push(RevealSpan {
+                    line: self.lines.len(),
+                    span: out.len() - 1,
+                    key,
+                });
+                out.push(Span::styled("", style.add_modifier(Modifier::HIDDEN)));
+            }
+        }
     }
 
     fn finish(
@@ -675,6 +710,7 @@ impl ToolLineBuilder {
             lines: self.lines,
             highlight,
             spinner_lines: self.spinner_lines,
+            reveals: self.reveals,
             gutter,
             gutter_spins: matches!(self.indicator, Indicator::InProgress),
             snapshot_base: self.snapshot_base,
@@ -690,36 +726,6 @@ fn push_text_lines(lines: &mut Vec<Line<'static>>, text: &str) {
         text.lines()
             .map(|line| Line::from(Span::styled(line.to_owned(), style))),
     );
-}
-
-/// Bakes snapshot spans onto `out`. A `"spinner"`-styled span bakes to the
-/// frame [`Indicator::spinner`] gives, and `on_spinner` gets its span index in
-/// the same pass, so animation offsets can never drift from the baked spans.
-/// Without a frame it bakes still and records no spinner position, so a stale
-/// `"spinner"` span can never keep animating.
-fn bake_spans(
-    src: &[SnapshotSpan],
-    out: &mut Vec<Span<'static>>,
-    live_frame: &'static str,
-    indicator: Indicator,
-    mut on_spinner: impl FnMut(usize),
-) {
-    for span in src {
-        if matches!(&span.style, SpanStyle::Named(n) if n == SPINNER_STYLE_NAME) {
-            match indicator.spinner(live_frame) {
-                Some(frame) => {
-                    on_spinner(out.len());
-                    out.push(Span::styled(frame, theme::current().spinner));
-                }
-                None => out.push(still_mark(indicator, &span.text)),
-            }
-        } else {
-            out.push(Span::styled(
-                span.text.clone(),
-                resolve_span_style(&span.style),
-            ));
-        }
-    }
 }
 
 /// A restored moved row lost its clock but may still run, so it keeps the
@@ -747,33 +753,6 @@ fn finished_style(indicator: Indicator) -> Style {
         Indicator::Moved(_) => theme::current().tool_dim,
         Indicator::InProgress | Indicator::Success => theme::current().tool_success,
     }
-}
-
-fn snapshot_to_lines_range(
-    snapshot: &BufferSnapshot,
-    range: std::ops::Range<usize>,
-    live_frame: &'static str,
-    indicator: Indicator,
-) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
-    let mut spinners = Vec::new();
-    let lines = snapshot.lines[range]
-        .iter()
-        .enumerate()
-        .map(|(i, sline)| {
-            let mut spans = Vec::new();
-            bake_spans(
-                &sline.spans,
-                &mut spans,
-                live_frame,
-                indicator,
-                |span_idx| {
-                    spinners.push((i, span_idx));
-                },
-            );
-            Line::from(spans)
-        })
-        .collect();
-    (lines, spinners)
 }
 
 fn span_color(c: SpanColor) -> Option<Color> {
@@ -831,6 +810,7 @@ pub fn build_tool_lines(
     if shell && let Some(snapshot) = &msg.render_snapshot {
         expanded.output = snapshot.expanded;
     }
+    let live_frame = spinner_str(rctx.started_at.elapsed().as_millis());
     let mut b = ToolLineBuilder::new(
         rctx.width,
         expanded,
@@ -851,11 +831,10 @@ pub fn build_tool_lines(
             .as_ref()
             .and_then(BufferSnapshot::head_only)
         {
-            b.push_snapshot(&head, rctx.started_at);
+            b.push_snapshot(&head, live_frame);
         }
         return b.finish(rctx.started_at, None, None);
     }
-    b.apply_output_format(msg.tool_output.as_deref());
     b.push_header(
         tool_name,
         header,
@@ -873,15 +852,15 @@ pub fn build_tool_lines(
     );
     let mut output_start = b.lines.len();
     let show_output = if let Some(ref snapshot) = msg.render_snapshot {
-        b.push_snapshot(snapshot, rctx.started_at);
+        b.push_snapshot(snapshot, live_frame);
         output_start += snapshot.head.min(snapshot.lines.len());
         if snapshot.head > 0 && b.lines.get(output_start).is_some_and(|line| {
             matches!(line.spans.as_slice(), [span] if span.content == TOOL_VIEW_SEPARATOR)
         }) {
             output_start += 1;
         }
-        // A denial can land while the snapshot still shows only the
-        // pre-permission script preview, so the error goes below it.
+        // An error can land while the snapshot still shows only the
+        // script preview, so the error goes below it.
         // But a collapsed snapshot keeps just a window of the output,
         // so checking the full text would duplicate long outputs. The
         // last line is a reliable probe: a tail-keep view always shows
@@ -908,7 +887,11 @@ pub fn build_tool_lines(
             msg.truncated_lines,
             b.limits,
         );
-        let start = b.push_resolved_output(&resolved);
+        let markdown = msg
+            .tool_output
+            .as_deref()
+            .is_some_and(ToolOutput::is_markdown);
+        let start = b.push_resolved_output(&resolved, markdown);
         if !has_snapshot {
             output_start = start;
         }
@@ -1066,7 +1049,7 @@ pub fn build_instructions_lines(
     let mut b = ToolLineBuilder::new(
         width,
         exp,
-        code_view::instruction_limit(expanded),
+        code_view::MAX_INSTRUCTION_LINES,
         Indicator::Success,
     );
     b.push_header(INSTRUCTIONS_TOOL, header, annotation.as_deref(), None);
@@ -2327,6 +2310,21 @@ mod tests {
         );
     }
 
+    const LIVE_FRAME: &str = "⠹ ";
+    const REVEAL_KEY: u64 = 5;
+    const REVEAL_TEXT: &str = "typed out";
+
+    fn baked(snapshot: &BufferSnapshot) -> ToolLineBuilder {
+        let mut b = ToolLineBuilder::new(
+            80,
+            SectionFlags::default(),
+            usize::MAX,
+            Indicator::InProgress,
+        );
+        b.push_snapshot(snapshot, LIVE_FRAME);
+        b
+    }
+
     #[test]
     fn snapshot_multi_span_line_preserves_order() {
         let snapshot = make_snapshot(vec![vec![
@@ -2343,9 +2341,39 @@ mod tests {
                 style: SpanStyle::Default,
             },
         ]]);
-        let (lines, _) = snapshot_to_lines_range(&snapshot, 0..1, "⠋ ", Indicator::InProgress);
-        let texts: Vec<&str> = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        let b = baked(&snapshot);
+        let texts: Vec<&str> = b.lines[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
         assert_eq!(texts, vec!["aaa", "bbb", "ccc"]);
+    }
+
+    #[test]
+    fn collapsed_shell_rebases_live_spinners_and_reveals() {
+        let snapshot = make_snapshot(
+            (0..6)
+                .map(|key| {
+                    vec![
+                        SnapshotSpan {
+                            text: "· ".into(),
+                            style: SpanStyle::Named(SPINNER_STYLE_NAME.into()),
+                        },
+                        SnapshotSpan {
+                            text: REVEAL_TEXT.into(),
+                            style: maki_agent::reveal_style(key, "tool"),
+                        },
+                    ]
+                })
+                .collect(),
+        );
+        let mut msg = bash_msg("cmd", ToolStatus::InProgress, None, None);
+        msg.render_snapshot = Some(snapshot);
+        let tl = build_tool_lines(&msg, ToolStatus::InProgress, &test_rctx(80), exp(false));
+        assert_eq!(tl.spinner_lines, [(2, 0), (3, 0), (4, 0), (5, 0)]);
+        let reveals: Vec<_> = tl.reveals.iter().map(|r| (r.line, r.span, r.key)).collect();
+        assert_eq!(reveals, [(2, 1, 2), (3, 1, 3), (4, 1, 4), (5, 1, 5)]);
     }
 
     #[test]
@@ -2366,10 +2394,38 @@ mod tests {
                 },
             ],
         ]);
-        let (lines, spinners) =
-            snapshot_to_lines_range(&snapshot, 0..2, "⠹ ", Indicator::InProgress);
-        assert_eq!(spinners, vec![(1, 1)]);
-        assert_eq!(lines[1].spans[1].content.as_ref(), "⠹ ");
+        let b = baked(&snapshot);
+        assert_eq!(b.spinner_lines, vec![(1, 1)]);
+        assert_eq!(b.lines[1].spans[1].content.as_ref(), LIVE_FRAME);
+    }
+
+    #[test_case(ToolStatus::InProgress, &[(1, 0, REVEAL_KEY)], &[REVEAL_TEXT, ""] ; "running_row_types_it")]
+    #[test_case(ToolStatus::Success, &[], &[REVEAL_TEXT] ; "done_row_shows_it_in_full")]
+    fn reveal_span_gets_a_hidden_tail_only_while_running(
+        status: ToolStatus,
+        reveals: &[(usize, usize, u64)],
+        spans: &[&str],
+    ) {
+        let snapshot = make_snapshot(vec![vec![SnapshotSpan {
+            text: REVEAL_TEXT.into(),
+            style: maki_agent::reveal_style(REVEAL_KEY, "tool"),
+        }]]);
+        let tl = build_tool_lines(
+            &snapshot_msg(snapshot),
+            status,
+            &test_rctx(80),
+            SectionFlags::default(),
+        );
+        let recorded: Vec<_> = tl.reveals.iter().map(|r| (r.line, r.span, r.key)).collect();
+        assert_eq!(recorded, reveals);
+        let body = &tl.lines[1].spans;
+        let texts: Vec<&str> = body.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(texts, spans);
+        assert!(
+            body[1..]
+                .iter()
+                .all(|s| s.style.add_modifier.contains(Modifier::HIDDEN))
+        );
     }
 
     #[test_case(ToolStatus::Success ; "success_bakes_dot")]

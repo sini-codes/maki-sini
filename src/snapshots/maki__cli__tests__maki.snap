@@ -4,12 +4,13 @@ expression: command.render_long_help()
 ---
 AI coding agent for the terminal
 
-Usage: maki [OPTIONS] [PROMPT] [COMMAND]
+Usage: maki-sini [OPTIONS] [PROMPT] [COMMAND]
 
 Commands:
   auth      Manage API authentication
   models    List all available models
   session   Manage sessions
+  usage     Token usage per model and provider by day, week, month or year
   index     Run the index tool on a file to see how it looks like
   mcp       Manage MCP server authentication
   update    Update maki to the latest version
@@ -40,8 +41,8 @@ Options:
   -c, --continue
           Resume the most recent session in this directory
 
-  -r, --resume <RESUME>
-          Resume a specific session by its ID
+  -r, --resume [<RESUME>]
+          Resume a specific session by its ID, or open the session picker when no ID is given
           
           [aliases: -s, --session]
 

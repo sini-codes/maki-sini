@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 List all available models
 
-Usage: maki models [OPTIONS]
+Usage: maki-sini models [OPTIONS]
 
 Options:
       --refresh

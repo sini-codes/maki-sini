@@ -17,6 +17,7 @@ declare maki: {
     call_tool: @checked (ctx: any, name: string, input: any, opts: any) -> (string?, string?, string?),
     session: @checked (ctx: any, opts: any) -> (any, string?),
     list: @checked (opts: any) -> (any, string?),
+    load_checkpoint: @checked (path: string) -> (any, string?),
   },
   api: {
     register_tool: @checked (spec: any) -> (),
@@ -66,6 +67,8 @@ declare maki: {
     joblist: @checked (session: string?) -> (any),
     jobattach: @checked (job_id: number, opts: any) -> (boolean?, string?),
     jobfind: @checked (name: string) -> (number?, string?),
+    chansend: @checked (job_id: number, data: any) -> (number?, string?),
+    chanclose: @checked (job_id: number, stream: string?) -> (number?, string?),
     executable: @checked (name: string) -> (number),
     winsaveview: @checked () -> (any, string?),
     winrestview: @checked (view: any) -> (boolean?, string?),

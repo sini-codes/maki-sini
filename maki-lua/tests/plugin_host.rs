@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use maki_lua::test_support::wait_next;
@@ -13,28 +15,29 @@ use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
 use common::{end_session, poll_until};
+use maki_agent::agent::tool_dispatch;
 use maki_agent::prompt::PromptId;
 use maki_agent::template::Vars;
-use maki_agent::tools::test_support::stub_seed;
+use maki_agent::tools::test_support::{stub_ctx, stub_seed};
 use maki_agent::tools::{
-    DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolAudience,
-    ToolContext, ToolExecResult, ToolFilter, ToolInvocation, ToolLive, ToolReach, ToolRegistry,
-    ToolSource, timeout_annotation,
+    CallOrigin, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool,
+    ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation, ToolLive,
+    ToolOutputMode, ToolReach, ToolRegistry, ToolSource, timeout_annotation,
 };
 use maki_agent::{
-    AgentEvent, AgentSeed, CallScope, CancelToken, ModelSlot, SessionMailbox,
+    AgentEvent, AgentSeed, CallScope, CancelToken, EventSender, ModelSlot, SessionMailbox,
     ToolOutput, TurnCompleteEvent,
 };
 use maki_config::{
-    AlwaysThinking, EDIT_SUB_TOOLS, FILE_WRITE_TOOLS, Permission, PluginsConfig,
-    ThinkingDisplay, ThinkingLines, ToolOutputLines,
+    AlwaysThinking, EDIT_SUB_TOOLS, FILE_WRITE_TOOLS, Permission, PluginsConfig, ThinkingDisplay,
+    ThinkingLines, ToolOutputLines,
 };
 use maki_lua::test_support::{BundledLoad, fire_autocmd, load_source_as_bundled, runtime};
 use maki_lua::{
     INERT_WITH_MUTABLE_PATH_ERR, INERT_WITH_SCOPES_ERR, InitFiles, Interaction, KEY_WARNING,
-    MAX_INFLIGHT_TOOLS, MCP_HINT, NO_UI_ERR, PERMISSION_SHAPE_ERR,
-    PluginError, PluginHost, PluginPermissions, SKIPPED_PLUGIN_WARNING, SessionEndReason,
-    UNDECLARED_REACH, UNPAID_REACH_ERR, UiAction, WARM_TOOL_CAP, set_allowed_private_hosts,
+    MAX_INFLIGHT_TOOLS, MCP_HINT, NO_UI_ERR, PERMISSION_SHAPE_ERR, PluginError, PluginHost,
+    PluginPermissions, SKIPPED_PLUGIN_WARNING, SessionEndReason, UNDECLARED_REACH,
+    UNPAID_REACH_ERR, UiAction, WARM_TOOL_CAP, set_allowed_private_hosts,
 };
 use maki_providers::Timeouts;
 use maki_providers::provider::{BoxFuture, Provider};
@@ -129,6 +132,22 @@ fn fresh_registry() -> Arc<ToolRegistry> {
     Arc::new(ToolRegistry::new())
 }
 
+/// The shell creates the redirect target before `printf` writes to it, so this
+/// waits for a parseable pid, not for the file.
+#[cfg(unix)]
+fn read_pid(path: &Path) -> Pid {
+    poll_until("the job did not publish its process id", || {
+        let pid = std::fs::read_to_string(path).ok()?.parse().ok()?;
+        Pid::from_raw(pid)
+    })
+}
+
+/// The job has to outlive `WAIT`, or it ends on its own and passes for killed.
+#[cfg(unix)]
+fn wait_group_gone(pid: Pid, what: &str) {
+    poll_until(what, || test_kill_process_group(pid).is_err().then_some(()));
+}
+
 fn builtins_host() -> (Arc<ToolRegistry>, PluginHost) {
     builtins_host_with(&PluginsConfig::from_plugins(HashMap::new()))
 }
@@ -181,6 +200,25 @@ fn tool_description(reg: &ToolRegistry, agent: &maki_config::AgentConfig, name: 
 
 fn exec_tool(reg: &ToolRegistry, name: &str, input: serde_json::Value) -> Result<String, String> {
     exec_tool_in(reg, name, input, None)
+}
+
+/// Runs {handler}, the Lua source of a function, as the handler of a tool
+/// that takes no input.
+fn run_handler(handler: &str) -> Result<String, String> {
+    const TOOL: &str = "handler_under_test";
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "{TOOL}",
+            description = "runs one handler",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = {handler}
+        }})"#,
+    );
+    host.load_source("handler_plugin", &src).unwrap();
+    exec_tool(&reg, TOOL, serde_json::json!({}))
 }
 
 fn exec_tool_in(
@@ -323,6 +361,10 @@ const JOB_BAD_CWD: &str = "~/definitely/not/a/dir";
 const JOB_BAD_CWD_ERR_PREFIX: &str = "cwd is not a directory: ";
 const JOB_UNKNOWN_ID: u32 = 999_999;
 const JOBWAIT_UNKNOWN_ERR: &str = "jobwait: unknown job id or already waited";
+const NO_STDIN_ERR: &str = "job: stdin is not an open pipe";
+const JOB_NOT_FOUND_ERR: &str = "job: not found";
+const CHANCLOSE_STREAM_ERR: &str = "chanclose: you can close only \"stdin\"";
+const STDIN_MODE_ERR: &str = "jobstart: stdin must be \"pipe\" or \"null\"";
 const NIL_WITHOUT_JOBS_ERR: &str =
     "handler returned nil without calling ctx:finish() or starting jobs";
 const FINISH_CALLED_TWICE_ERR: &str = "ctx:finish() already called";
@@ -699,7 +741,7 @@ fn get_tool_returns_normalized_header_and_restore_handles() {
             description = "t",
             schema = {STRING_FIELD_SCHEMA},
             handler = function() return "ok" end,
-            header = function(input) return "H:" .. input.url end,
+            header = function(input) return "H:" .. input.url, "ignored" end,
             restore = function(input)
                 if input.with_body then
                     local b = maki.ui.buf()
@@ -725,7 +767,7 @@ fn get_tool_returns_normalized_header_and_restore_handles() {
                 local t = maki.api.get_tool("styled_tool")
                 if not t then return nil, "not found" end
                 local thrower = maki.api.get_tool("throwing_tool")
-                local h = t.header({{ url = "abc" }})
+                local h = t.header({{ url = "abc" }}, {{ compact = true }})
                 return table.concat({{
                     t.name,
                     h[1][1] .. "/" .. h[1][2],
@@ -749,6 +791,62 @@ fn get_tool_returns_normalized_header_and_restore_handles() {
     );
 }
 
+#[test_case::test_case(r#"{ header = buf, compact = "  short \nmore" }"#, Some("short"), "short/tool" ; "compact_first_line")]
+#[test_case::test_case(r#"{ header = buf, compact = " \nmore" }"#, None, "full/path" ; "blank_first_line")]
+#[test_case::test_case("{ header = buf }", None, "full/path" ; "optional_compact")]
+#[test_case::test_case(r#"buf, "ignored""#, None, "full/path" ; "legacy_buf")]
+fn compact_header_is_opt_in(reply: &str, compact: Option<&str>, expected: &str) {
+    const TOOL: &str = "header_probe";
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"
+        local calls = 0
+        maki.api.register_tool({{
+            name = "{TOOL}", description = "t", schema = {MINIMAL_SCHEMA},
+            header = function(input, ...)
+                assert(select('#', ...) == 0)
+                calls += 1
+                local buf = maki.ui.buf()
+                buf:line({{ {{ "full", "path" }} }})
+                return {reply}
+            end,
+            handler = function()
+                local header = maki.api.get_tool("{TOOL}").header
+                local full = header({{}})[1]
+                local short = header({{}}, {{ compact = true }})[1]
+                return table.concat({{ full[1], full[2], short[1], short[2], tostring(calls) }}, "/")
+            end,
+        }})
+        "#,
+    );
+    host.load_source(TOOL, &src).unwrap();
+    let (tx, mut rx) = unbounded_channel();
+    let mut ctx = stub_ctx();
+    ctx.registry = reg;
+    ctx.event_tx = EventSender::new(tx, 0);
+    let done = runtime().block_on(tool_dispatch::run(
+        TOOL.into(),
+        TOOL,
+        &json!({}),
+        &ctx,
+        CallOrigin::Model,
+    ));
+    let start = iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|env| match env.event {
+            AgentEvent::ToolStart(start) => Some(start),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(start.summary, "full");
+    assert_eq!(
+        start.render_header.unwrap().first_line_text(),
+        start.summary
+    );
+    assert_eq!(start.compact_header.as_deref(), compact);
+    assert_eq!(done.output.as_text(), format!("full/path/{expected}/3"));
+}
+
 /// `tool_search` and MCP tools have no registry entry, yet `get_tool`
 /// answers with the standalone call's header and format; a plain unknown
 /// name still comes back nil.
@@ -765,7 +863,7 @@ fn get_tool_describes_rust_routed_tools() {
             handler = function()
                 local search = maki.api.get_tool("tool_search")
                 local mcp = maki.api.get_tool("srv__thing")
-                local sh = search.header({{ query = "find prs" }})
+                local sh = search.header({{ query = "find prs" }}, {{ compact = true }})
                 local mh = mcp.header({{}})
                 return table.concat({{
                     search.name, sh[1][1] .. "/" .. sh[1][2], search.format, tostring(search.restore),
@@ -942,7 +1040,7 @@ fn restore_sees_canonical_input_from_shorthand(schema: &str, input: Value, probe
             description = "t",
             schema = {schema},
             handler = function() return "ok" end,
-            header = function(input) return "header=" .. probe(input) end,
+            header = function(input) return {{ header = "header=" .. probe(input), compact = "short" }} end,
             restore = function(input)
                 local buf = maki.ui.buf()
                 buf:line("body=" .. probe(input))
@@ -1258,78 +1356,30 @@ error("plugin blew up after register")
 
 #[test]
 fn is_error_propagated_as_error() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "returns_error",
-            description = "returns is_error=true",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                return {{ llm_output = "boom", is_error = true }}
-            end
-        }})"#,
-    );
-    host.load_source("err_plugin", &src).unwrap();
-
-    let err = exec_tool(&reg, "returns_error", serde_json::json!({})).unwrap_err();
+    let err = run_handler(
+        r#"function(input, ctx)
+            return { llm_output = "boom", is_error = true }
+        end"#,
+    )
+    .unwrap_err();
     assert_eq!(err, "boom");
 }
 
 #[test]
 fn handler_bad_return_type_is_error() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "bad_ret_num",
-            description = "bad return",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function() return 42 end
-        }})"#,
-    );
-    host.load_source("bad_ret", &src).unwrap();
-
-    let err = exec_tool(&reg, "bad_ret_num", serde_json::json!({})).unwrap_err();
+    let err = run_handler("function() return 42 end").unwrap_err();
     assert!(err.contains("must return string"), "got: {err}");
 }
 
 #[test]
 fn handler_nil_without_jobs_is_error() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = r#"maki.api.register_tool({
-        name = "nil_no_jobs",
-        description = "returns nil without starting jobs",
-        schema = { type = "object", properties = {} },
-        audiences = { "main" },
-        handler = function() return nil end
-    })"#;
-    host.load_source("nil_no_jobs", src).unwrap();
-    let err = exec_tool(&reg, "nil_no_jobs", serde_json::json!({})).unwrap_err();
+    let err = run_handler("function() return nil end").unwrap_err();
     assert!(err.contains(NIL_WITHOUT_JOBS_ERR), "got: {err}");
 }
 
 #[test]
 fn handler_lua_error_surfaces_as_tool_error() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "thrower",
-            description = "throws on call",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function() error("intentional kaboom") end
-        }})"#,
-    );
-    host.load_source("thrower_plugin", &src).unwrap();
-
-    let err = exec_tool(&reg, "thrower", serde_json::json!({})).unwrap_err();
+    let err = run_handler(r#"function() error("intentional kaboom") end"#).unwrap_err();
     assert!(err.contains("intentional kaboom"), "got: {err}");
 }
 
@@ -1915,96 +1965,297 @@ fn conflict_from_different_plugin_preserves_original() {
 
 #[test]
 fn ctx_finish_called_twice_is_error() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "double_finish",
-            description = "calls finish twice",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                ctx:finish("first")
-                ctx:finish("second")
-            end
-        }})"#,
-    );
-    host.load_source("double_finish", &src).unwrap();
-    let err = exec_tool(&reg, "double_finish", serde_json::json!({})).unwrap_err();
+    let err = run_handler(
+        r#"function(input, ctx)
+            ctx:finish("first")
+            ctx:finish("second")
+        end"#,
+    )
+    .unwrap_err();
     assert!(err.contains(FINISH_CALLED_TWICE_ERR), "got: {err}");
 }
 
 #[test]
 fn ctx_finish_with_is_error_propagates() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "finish_err",
-            description = "finishes with error",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                ctx:finish({{ llm_output = "async boom", is_error = true }})
-            end
-        }})"#,
-    );
-    host.load_source("finish_err", &src).unwrap();
-    let err = exec_tool(&reg, "finish_err", serde_json::json!({})).unwrap_err();
+    let err = run_handler(
+        r#"function(input, ctx)
+            ctx:finish({ llm_output = "async boom", is_error = true })
+        end"#,
+    )
+    .unwrap_err();
     assert_eq!(err, "async boom");
 }
 
 #[test]
 fn async_job_on_exit_receives_exit_code() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "job_exit_code",
-            description = "reports exit code",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                maki.fn.jobstart("exit 42", {{
-                    on_exit = function(job_id, code)
-                        ctx:finish("code=" .. tostring(code))
-                    end
-                }})
-            end
-        }})"#,
-    );
-    host.load_source("job_exit_code", &src).unwrap();
-    let out = exec_tool(&reg, "job_exit_code", serde_json::json!({})).unwrap();
+    let out = run_handler(
+        r#"function(input, ctx)
+            maki.fn.jobstart("exit 42", {
+                on_exit = function(job_id, code)
+                    ctx:finish("code=" .. tostring(code))
+                end
+            })
+        end"#,
+    )
+    .unwrap();
     assert_eq!(out, "code=42");
 }
 
 #[test]
 fn jobwait_fires_callbacks_while_waiting() {
+    let out = run_handler(
+        r#"function(input, ctx)
+            local seen = {}
+            local exit_code
+            local id = maki.fn.jobstart("echo a; echo b; exit 7", {
+                on_stdout = function(_, line) seen[#seen + 1] = line end,
+                on_exit = function(_, code) exit_code = code end,
+            })
+            local res = maki.fn.jobwait(id)
+            return table.concat(seen, ",")
+                .. " exit=" .. tostring(exit_code)
+                .. " stdout=" .. (res.stdout:gsub("\n", ","))
+        end"#,
+    )
+    .unwrap();
+    assert_eq!(out, "a,b exit=7 stdout=a,b");
+}
+
+#[test_case::test_case(r#"{ "hello", "world" }"#, "11", "hello\nworld" ; "a_list_of_lines")]
+#[test_case::test_case("42", "2", "42" ; "a_number")]
+fn chansend_and_chanclose_feed_a_job(payload: &str, written: &str, stdout: &str) {
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"maki.api.register_tool({{
-            name = "job_stream",
-            description = "streams lines during jobwait",
+            name = "job_stdin",
+            description = "writes to a job",
             schema = {MINIMAL_SCHEMA},
             audiences = {{ "main" }},
-            handler = function(input, ctx)
-                local seen = {{}}
-                local exit_code
-                local id = maki.fn.jobstart("echo a; echo b; exit 7", {{
-                    on_stdout = function(_, line) seen[#seen + 1] = line end,
-                    on_exit = function(_, code) exit_code = code end,
-                }})
-                local res = maki.fn.jobwait(id)
-                return table.concat(seen, ",")
-                    .. " exit=" .. tostring(exit_code)
-                    .. " stdout=" .. (res.stdout:gsub("\n", ","))
+            handler = function()
+                local id = maki.fn.jobstart({{ "cat" }}, {{ stdin = "pipe" }})
+                local written, write_err = maki.fn.chansend(id, {payload})
+                local closed, close_err = maki.fn.chanclose(id, "stdin")
+                local result = maki.fn.jobwait(id)
+                return tostring(written) .. "|" .. tostring(write_err) .. "|"
+                    .. tostring(closed) .. "|" .. tostring(close_err) .. "|" .. result.stdout
             end
         }})"#,
     );
-    host.load_source("job_stream", &src).unwrap();
-    let out = exec_tool(&reg, "job_stream", serde_json::json!({})).unwrap();
-    assert_eq!(out, "a,b exit=7 stdout=a,b");
+    host.load_source("job_stdin", &src).unwrap();
+    let out = exec_tool(&reg, "job_stdin", serde_json::json!({})).unwrap();
+    assert_eq!(out, format!("{written}|nil|1|nil|{stdout}"));
+}
+
+#[test]
+fn chansend_without_a_pipe_returns_err() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "job_stdin_null",
+            description = "writes to a job without a pipe",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                local id = maki.fn.jobstart({{ "cat" }}, {{ stdin = "null" }})
+                local written, write_err = maki.fn.chansend(id, "x")
+                local closed, close_err = maki.fn.chanclose(id, "stdin")
+                maki.fn.jobstop(id)
+                return tostring(written) .. "|" .. tostring(write_err) .. "|"
+                    .. tostring(closed) .. "|" .. tostring(close_err)
+            end
+        }})"#,
+    );
+    host.load_source("job_stdin_null", &src).unwrap();
+    let out = exec_tool(&reg, "job_stdin_null", serde_json::json!({})).unwrap();
+    let expected = format!("nil|{NO_STDIN_ERR}|nil|{NO_STDIN_ERR}");
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn chansend_and_chanclose_reject_an_unknown_job() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "stdin_unknown",
+            description = "writes to a job id that never existed",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                local written, write_err = maki.fn.chansend({JOB_UNKNOWN_ID}, "x")
+                local closed, close_err = maki.fn.chanclose({JOB_UNKNOWN_ID})
+                return tostring(written) .. "|" .. tostring(write_err) .. "|"
+                    .. tostring(closed) .. "|" .. tostring(close_err)
+            end
+        }})"#,
+    );
+    host.load_source("stdin_unknown", &src).unwrap();
+    let out = exec_tool(&reg, "stdin_unknown", serde_json::json!({})).unwrap();
+    let expected = format!("nil|{JOB_NOT_FOUND_ERR}|nil|{JOB_NOT_FOUND_ERR}");
+    assert_eq!(out, expected);
+}
+
+#[test_case::test_case(r#""inherit""# ; "unknown_mode")]
+#[test_case::test_case("42" ; "non_string")]
+fn jobstart_rejects_an_invalid_stdin_value(value: &str) {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "job_stdin_bad",
+            description = "passes an invalid stdin value",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                local ok, err = pcall(maki.fn.jobstart, {{ "cat" }}, {{ stdin = {value} }})
+                return tostring(ok) .. "|" .. tostring(err)
+            end
+        }})"#,
+    );
+    host.load_source("job_stdin_bad", &src).unwrap();
+    let out = exec_tool(&reg, "job_stdin_bad", serde_json::json!({})).unwrap();
+    assert!(out.starts_with("false|"), "got: {out}");
+    assert!(out.contains(STDIN_MODE_ERR), "got: {out}");
+}
+
+/// The point of a stdin pipe: a job outlives the call that started it, and a
+/// later call of the same plugin feeds it and sees the reply.
+#[cfg(unix)]
+#[test]
+fn chansend_feeds_a_plugin_job_from_a_later_call() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"local job
+local seen = {{}}
+maki.api.register_tool({{
+    name = "open_pipe",
+    description = "starts a plugin job that echoes its stdin",
+    schema = {MINIMAL_SCHEMA},
+    audiences = {{ "main" }},
+    handler = function()
+        job = maki.fn.jobstart('while IFS= read -r line; do printf "got: %s\n" "$line"; done', {{
+            scope = "plugin",
+            stdin = "pipe",
+            on_stdout = function(_, line) seen[#seen + 1] = line end,
+        }})
+        return job and "opened" or "failed"
+    end,
+}})
+maki.api.register_tool({{
+    name = "feed_pipe",
+    description = "writes to the job the first call left running",
+    schema = {MINIMAL_SCHEMA},
+    audiences = {{ "main" }},
+    handler = function()
+        local written, err = maki.fn.chansend(job, "hello\n")
+        maki.fn.chanclose(job)
+        maki.fn.jobwait(job)
+        return tostring(written) .. "|" .. tostring(err) .. "|" .. table.concat(seen, ",")
+    end,
+}})"#,
+    );
+    host.load_source("pipe_job", &src).unwrap();
+    assert_eq!(
+        exec_tool(&reg, "open_pipe", serde_json::json!({})).unwrap(),
+        "opened"
+    );
+    assert_eq!(
+        exec_tool(&reg, "feed_pipe", serde_json::json!({})).unwrap(),
+        "6|nil|got: hello"
+    );
+}
+
+/// A hook runs outside any coroutine, so this fails if `chansend` ever yields.
+#[test]
+fn chansend_works_in_an_on_cancel_hook() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "job_cancel_hook",
+            description = "writes to a plugin job from a cancel hook",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                local id = maki.fn.jobstart({{ "cat" }}, {{ scope = "plugin", stdin = "pipe" }})
+                local task, on_sent
+                maki.async.await(1, function(armed)
+                    task = maki.async.spawn(function()
+                        maki.async.on_cancel(function()
+                            on_sent(pcall(maki.fn.chansend, id, "bye\n"))
+                        end)
+                        armed()
+                        maki.async.sleep(3600000)
+                    end)
+                end)
+                local ok, written, err = maki.async.await(1, function(done)
+                    on_sent = done
+                    task:cancel()
+                end)
+                maki.fn.chanclose(id)
+                local result = maki.fn.jobwait(id)
+                return tostring(ok) .. "|" .. tostring(written) .. "|" .. tostring(err) .. "|"
+                    .. result.stdout
+            end
+        }})"#,
+    );
+    host.load_source("job_cancel_hook", &src).unwrap();
+    let out = exec_tool(&reg, "job_cancel_hook", serde_json::json!({})).unwrap();
+    assert_eq!(out, "true|4|nil|bye");
+}
+
+#[test]
+fn chanclose_defaults_to_stdin_and_a_second_close_errors() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "job_close_twice",
+            description = "closes stdin twice",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                local id = maki.fn.jobstart({{ "cat" }}, {{ stdin = "pipe" }})
+                maki.fn.chansend(id, "a")
+                local closed = maki.fn.chanclose(id)
+                local again, err = maki.fn.chanclose(id)
+                maki.fn.jobstop(id)
+                return tostring(closed) .. "|" .. tostring(again) .. "|" .. tostring(err)
+            end
+        }})"#,
+    );
+    host.load_source("job_close_twice", &src).unwrap();
+    let out = exec_tool(&reg, "job_close_twice", serde_json::json!({})).unwrap();
+    let expected = format!("1|nil|{NO_STDIN_ERR}");
+    assert_eq!(out, expected);
+}
+
+#[test_case::test_case(r#""stdout""# ; "another_stream")]
+#[test_case::test_case("42" ; "not_a_string")]
+fn chanclose_throws_for_any_stream_but_stdin(stream: &str) {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "job_close_wrong_type",
+            description = "closes a stream other than stdin",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                local id = maki.fn.jobstart({{ "cat" }}, {{ stdin = "pipe" }})
+                local ok, err = pcall(maki.fn.chanclose, id, {stream})
+                maki.fn.jobstop(id)
+                return tostring(ok) .. "|" .. tostring(err)
+            end
+        }})"#,
+    );
+    host.load_source("job_close_wrong_type", &src).unwrap();
+    let out = exec_tool(&reg, "job_close_wrong_type", serde_json::json!({})).unwrap();
+    assert!(out.starts_with("false|"), "got: {out}");
+    assert!(out.contains(CHANCLOSE_STREAM_ERR), "got: {out}");
 }
 
 #[test]
@@ -2057,22 +2308,13 @@ fn jobstart_invalid_cwd_errors_with_expanded_path() {
 /// comes through whole.
 #[test]
 fn jobstart_treats_zero_max_line_bytes_as_the_default() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "job_zero_line_bytes",
-            description = "jobstart with max_line_bytes = 0",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                local id = maki.fn.jobstart("echo abcdef", {{ max_line_bytes = 0 }})
-                return maki.fn.jobwait(id).stdout
-            end
-        }})"#,
-    );
-    host.load_source("job_zero_line_bytes", &src).unwrap();
-    let out = exec_tool(&reg, "job_zero_line_bytes", serde_json::json!({})).unwrap();
+    let out = run_handler(
+        r#"function(input, ctx)
+            local id = maki.fn.jobstart("echo abcdef", { max_line_bytes = 0 })
+            return maki.fn.jobwait(id).stdout
+        end"#,
+    )
+    .unwrap();
     assert_eq!(out, "abcdef");
 }
 
@@ -2080,78 +2322,51 @@ fn jobstart_treats_zero_max_line_bytes_as_the_default() {
 /// uncut length after it: `abcdef` is cut to 3 bytes plus the marker.
 #[test]
 fn job_line_callbacks_get_the_stream_and_the_uncut_length() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "job_line_args",
-            description = "records line callback arguments",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                local seen = {{}}
-                local function record(_, line, stream, bytes)
-                    seen[#seen + 1] = line .. " " .. stream .. " " .. bytes
-                end
-                local id = maki.fn.jobstart("echo abcdef; echo xy >&2", {{
-                    max_line_bytes = 3,
-                    on_stdout = record,
-                    on_stderr = record,
-                }})
-                maki.fn.jobwait(id)
-                table.sort(seen)
-                return table.concat(seen, ",")
+    let out = run_handler(
+        r#"function(input, ctx)
+            local seen = {}
+            local function record(_, line, stream, bytes)
+                seen[#seen + 1] = line .. " " .. stream .. " " .. bytes
             end
-        }})"#,
-    );
-    host.load_source("job_line_args", &src).unwrap();
-    let out = exec_tool(&reg, "job_line_args", serde_json::json!({})).unwrap();
+            local id = maki.fn.jobstart("echo abcdef; echo xy >&2", {
+                max_line_bytes = 3,
+                on_stdout = record,
+                on_stderr = record,
+            })
+            maki.fn.jobwait(id)
+            table.sort(seen)
+            return table.concat(seen, ",")
+        end"#,
+    )
+    .unwrap();
     assert_eq!(out, "abc... stdout 6,xy stderr 2");
 }
 
 #[test]
 fn async_job_exits_without_finish_is_error() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "job_no_finish",
-            description = "job exits but never calls finish",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                maki.fn.jobstart("echo oops", {{
-                    on_exit = function(job_id, code) end
-                }})
-            end
-        }})"#,
-    );
-    host.load_source("job_no_finish", &src).unwrap();
-    let err = exec_tool(&reg, "job_no_finish", serde_json::json!({})).unwrap_err();
+    let err = run_handler(
+        r#"function(input, ctx)
+            maki.fn.jobstart("echo oops", {
+                on_exit = function(job_id, code) end
+            })
+        end"#,
+    )
+    .unwrap_err();
     assert!(err.contains(NIL_WITHOUT_JOBS_ERR), "got: {err}");
 }
 
 #[test]
 fn async_job_callback_error_surfaces() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "job_cb_err",
-            description = "callback throws",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                maki.fn.jobstart("echo trigger", {{
-                    on_exit = function(job_id, code)
-                        error("callback exploded")
-                    end
-                }})
-            end
-        }})"#,
-    );
-    host.load_source("job_cb_err", &src).unwrap();
-    let err = exec_tool(&reg, "job_cb_err", serde_json::json!({})).unwrap_err();
+    let err = run_handler(
+        r#"function(input, ctx)
+            maki.fn.jobstart("echo trigger", {
+                on_exit = function(job_id, code)
+                    error("callback exploded")
+                end
+            })
+        end"#,
+    )
+    .unwrap_err();
     assert!(err.contains("callback exploded"), "got: {err}");
 }
 
@@ -2169,10 +2384,7 @@ fn click_until_finished(
     let entry = reg.get(tool).expect("tool registered");
     let inv = entry.tool.parse(&serde_json::json!({})).expect("parse");
     let worker = std::thread::spawn(move || {
-        let ctx = maki_agent::tools::test_support::stub_ctx_with(
-            None,
-            Some(click_id),
-        );
+        let ctx = maki_agent::tools::test_support::stub_ctx_with(None, Some(click_id));
         runtime().block_on(inv.execute(&ctx)).output
     });
     for _ in 0..500 {
@@ -2351,10 +2563,7 @@ fn warm_ctx(
 ) {
     let (tx, rx) = unbounded_channel::<maki_agent::Envelope>();
     let event_tx = maki_agent::EventSender::new(tx, 0);
-    let ctx = maki_agent::tools::test_support::stub_ctx_with(
-        Some(&event_tx),
-        Some(id),
-    );
+    let ctx = maki_agent::tools::test_support::stub_ctx_with(Some(&event_tx), Some(id));
     (ctx, rx)
 }
 
@@ -2812,26 +3021,17 @@ maki.api.register_tool({{
 
 #[test]
 fn jobstop_kills_running_job() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "job_stop",
-            description = "starts and immediately stops a job",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                local id = maki.fn.jobstart("sleep 60", {{
-                    on_exit = function(job_id, code)
-                        ctx:finish("killed=" .. tostring(code ~= 0))
-                    end
-                }})
-                maki.fn.jobstop(id)
-            end
-        }})"#,
-    );
-    host.load_source("job_stop", &src).unwrap();
-    let out = exec_tool(&reg, "job_stop", serde_json::json!({})).unwrap();
+    let out = run_handler(
+        r#"function(input, ctx)
+            local id = maki.fn.jobstart("sleep 60", {
+                on_exit = function(job_id, code)
+                    ctx:finish("killed=" .. tostring(code ~= 0))
+                end
+            })
+            maki.fn.jobstop(id)
+        end"#,
+    )
+    .unwrap();
     assert_eq!(out, "killed=true");
 }
 
@@ -2881,18 +3081,10 @@ maki.api.register_tool({{
     );
     std::fs::write(&gate, "").unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
+    poll_until("plugin-owned callbacks did not run", || {
         let state = exec_tool(&reg, "plugin_job_state", json!({})).unwrap();
-        if state == "plugin-output/7" {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "plugin-owned callbacks did not run: {state}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        (state == "plugin-output/7").then_some(())
+    });
 }
 
 #[cfg(unix)]
@@ -2902,42 +3094,19 @@ fn unloading_plugin_kills_its_jobs() {
     let dir = tempfile::tempdir().unwrap();
     let pid_path = dir.path().join("job.pid");
     let src = format!(
-        r#"maki.fn.jobstart("printf %s $$ > '{}'; exec sleep 30", {{
+        r#"maki.fn.jobstart("printf %s $$ > '{}'; exec sleep 600", {{
             scope = "plugin",
         }})"#,
         pid_path.display()
     );
     host.load_source("plugin_job", &src).unwrap();
 
-    // The shell creates the redirect target before printf writes to it,
-    // so poll until the file holds a parseable pid, not until it exists.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let pid = loop {
-        if let Ok(pid) = std::fs::read_to_string(&pid_path)
-            .unwrap_or_default()
-            .parse::<i32>()
-        {
-            break pid;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "plugin job did not publish its process id"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let pid = Pid::from_raw(pid).unwrap();
+    let pid = read_pid(&pid_path);
     assert!(test_kill_process_group(pid).is_ok());
 
     host.unload("plugin_job").unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while test_kill_process_group(pid).is_ok() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "plugin process group survived unload"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_group_gone(pid, "plugin process group survived unload");
 }
 
 /// The shell exits at once and leaves `sleep` holding the pipe, so the direct
@@ -2950,38 +3119,18 @@ fn unloading_plugin_kills_a_job_whose_shell_already_exited() {
     let dir = tempfile::tempdir().unwrap();
     let pid_path = dir.path().join("group.pid");
     let src = format!(
-        r#"maki.fn.jobstart("sleep 30 & printf %s $$ > '{}'", {{
+        r#"maki.fn.jobstart("sleep 600 & printf %s $$ > '{}'", {{
             scope = "plugin",
         }})"#,
         pid_path.display()
     );
     host.load_source("plugin_job", &src).unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let pid = loop {
-        if let Ok(pid) = std::fs::read_to_string(&pid_path)
-            .unwrap_or_default()
-            .parse::<i32>()
-        {
-            break Pid::from_raw(pid).unwrap();
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "plugin job did not publish its process group"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let pid = read_pid(&pid_path);
 
     host.unload("plugin_job").unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while test_kill_process_group(pid).is_ok() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "backgrounded process survived unload"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_group_gone(pid, "backgrounded process survived unload");
 }
 
 #[test]
@@ -3039,18 +3188,10 @@ maki.api.register_tool({{
     host.load_source("job_inspect", &src).unwrap();
     let _id = exec_tool(&reg, "start_listed_job", json!({})).unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let state = loop {
+    let state = poll_until("jobinfo never saw the live job", || {
         let state = exec_tool(&reg, "inspect_listed_job", json!({})).unwrap();
-        if state.starts_with("running|") && state.contains("hello-tail") {
-            break state;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "jobinfo never saw the live job: {state}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
+        (state.starts_with("running|") && state.contains("hello-tail")).then_some(state)
+    });
     assert!(
         state.contains("|true|"),
         "joblist should include the live job, got {state}"
@@ -3077,7 +3218,7 @@ maki.api.register_tool({{
     schema = {MINIMAL_SCHEMA},
     audiences = {{ "main" }},
     handler = function()
-        local id = maki.fn.jobstart("printf %s $$ > '{pid}'; exec sleep 30", {{
+        local id = maki.fn.jobstart("printf %s $$ > '{pid}'; exec sleep 600", {{
             scope = {{ session = "{sid}" }},
         }})
         return tostring(id)
@@ -3089,21 +3230,7 @@ maki.api.register_tool({{
     );
     host.load_source("session_job", &src).unwrap();
     let id = exec_tool(&reg, "start_session_job", json!({})).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let pid = loop {
-        if let Ok(pid) = std::fs::read_to_string(&pid_path)
-            .unwrap_or_default()
-            .parse::<i32>()
-        {
-            break pid;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "session job did not publish its process id"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let pid = Pid::from_raw(pid).unwrap();
+    let pid = read_pid(&pid_path);
     assert!(test_kill_process_group(pid).is_ok());
 
     host.unload("session_job").unwrap();
@@ -3136,14 +3263,7 @@ maki.api.register_tool({{
     );
 
     end_session(&host, session, SessionEndReason::Shutdown);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while test_kill_process_group(pid).is_ok() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "end_session must kill the session job"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_group_gone(pid, "end_session must kill the session job");
 }
 
 #[cfg(unix)]
@@ -3166,7 +3286,7 @@ maki.api.register_tool({{
     schema = {MINIMAL_SCHEMA},
     audiences = {{ "main" }},
     handler = function()
-        shared = maki.fn.jobstart("printf %s $$ > '{pid}'; exec sleep 30", {{
+        shared = maki.fn.jobstart("printf %s $$ > '{pid}'; exec sleep 600", {{
             scope = {{ session = "{sid}" }},
             shared = true,
         }})
@@ -3218,21 +3338,7 @@ maki.api.register_tool({{
     );
     host.load_source("job_watcher", &watcher).unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let pid = loop {
-        if let Ok(pid) = std::fs::read_to_string(&pid_path)
-            .unwrap_or_default()
-            .parse::<i32>()
-        {
-            break pid;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "shared job did not publish its process id"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let pid = Pid::from_raw(pid).unwrap();
+    let pid = read_pid(&pid_path);
     assert!(test_kill_process_group(pid).is_ok());
     exec_tool(&reg, "try_stop_shared_with_wrong_session", json!({})).unwrap();
     assert!(
@@ -3245,13 +3351,7 @@ maki.api.register_tool({{
         listed, shared,
         "only the shared job crosses the plugin boundary"
     );
-    while test_kill_process_group(pid).is_ok() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "a shared job must stop for the plugin that listed it"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_group_gone(pid, "a shared job must stop for the plugin that listed it");
 
     end_session(&host, session, SessionEndReason::Shutdown);
 }
@@ -3261,7 +3361,6 @@ maki.api.register_tool({{
 fn jobattach_re_arms_session_jobs_a_reload_dropped() {
     const EXIT_CODE: i32 = 3;
     const ATTACHED: &str = "attached";
-    const NOT_FOUND: &str = "job: not found";
     // Status of the doomed job, whether ticks arrived, and the codes seen.
     const BEFORE_ATTACH: &str = "exited|false|";
     let reg = fresh_registry();
@@ -3351,7 +3450,10 @@ maki.api.register_tool({{
 "#
     );
     host.load_source("spy", &spy).unwrap();
-    assert_eq!(exec_tool(&reg, "spy_attach", json!({})).unwrap(), NOT_FOUND);
+    assert_eq!(
+        exec_tool(&reg, "spy_attach", json!({})).unwrap(),
+        JOB_NOT_FOUND_ERR
+    );
 
     end_session(&host, session, SessionEndReason::Shutdown);
 }
@@ -3612,7 +3714,7 @@ maki.api.register_tool({{
     schema = {MINIMAL_SCHEMA},
     audiences = {{ "main" }},
     handler = function()
-        job_id = maki.fn.jobstart("printf %s $$ > '{pid}'; exec sleep 30", {{
+        job_id = maki.fn.jobstart("printf %s $$ > '{pid}'; exec sleep 600", {{
             scope = {{ session = "{sid}" }},
         }})
         return tostring(job_id)
@@ -3646,21 +3748,7 @@ local seen
     host.load_source("order_probe", &src).unwrap();
     exec_tool(&reg, "start_order_job", json!({})).unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let pid = loop {
-        if let Ok(pid) = std::fs::read_to_string(&pid_path)
-            .unwrap_or_default()
-            .parse::<i32>()
-        {
-            break pid;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "session job did not publish its process id"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let pid = Pid::from_raw(pid).unwrap();
+    let pid = read_pid(&pid_path);
     assert!(test_kill_process_group(pid).is_ok());
 
     end_session(&host, session, SessionEndReason::Shutdown);
@@ -3673,14 +3761,10 @@ local seen
         "SessionEnd handler should see the live job, got {seen}"
     );
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while test_kill_process_group(pid).is_ok() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "end_session must reap the job after dispatching SessionEnd"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_group_gone(
+        pid,
+        "end_session must reap the job after dispatching SessionEnd",
+    );
 }
 
 #[test]
@@ -3762,15 +3846,11 @@ maki.api.register_tool({{
         json!({ "dir": dir.display().to_string() }),
     );
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let seen = loop {
-        match exec_tool(&reg, "rm_probe", json!({})) {
-            Ok(seen) if seen != "unset" => break seen,
-            _ if std::time::Instant::now() < deadline => {}
-            other => panic!("SessionEnd probe never settled: {other:?}"),
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let seen = poll_until("SessionEnd probe never settled", || {
+        exec_tool(&reg, "rm_probe", json!({}))
+            .ok()
+            .filter(|seen| seen != "unset")
+    });
     assert_eq!(seen, "ok", "fs.rm must not die on a yield boundary");
     assert!(!marker.exists(), "fs.rm should have removed the tree");
 
@@ -5636,50 +5716,32 @@ fn builtin_plugins_register_their_commands() {
 
 #[test]
 fn job_callback_finishes_after_handler_returns_nil() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "job_after_return",
-            description = "on_exit finishes after handler returns nil",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                maki.fn.jobstart("true", {{
-                    on_exit = function(_, code)
-                        ctx:finish("exit=" .. tostring(code))
-                    end,
-                }})
-                return nil
-            end
-        }})"#,
-    );
-    host.load_source("job_after_return", &src).unwrap();
-    let out = exec_tool(&reg, "job_after_return", serde_json::json!({})).unwrap();
+    let out = run_handler(
+        r#"function(input, ctx)
+            maki.fn.jobstart("true", {
+                on_exit = function(_, code)
+                    ctx:finish("exit=" .. tostring(code))
+                end,
+            })
+            return nil
+        end"#,
+    )
+    .unwrap();
     assert_eq!(out, "exit=0");
 }
 
 #[test]
 fn ctx_set_deadline_times_out() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "deadline_test",
-            description = "uses ctx:set_deadline",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                ctx:set_deadline(2)
-                maki.fn.jobstart("sleep 30", {{
-                    on_exit = function(_, _) ctx:finish("should-not-reach") end,
-                }})
-                return nil
-            end
-        }})"#,
-    );
-    host.load_source("deadline_test", &src).unwrap();
-    let err = exec_tool(&reg, "deadline_test", serde_json::json!({})).unwrap_err();
+    let err = run_handler(
+        r#"function(input, ctx)
+            ctx:set_deadline(2)
+            maki.fn.jobstart("sleep 30", {
+                on_exit = function(_, _) ctx:finish("should-not-reach") end,
+            })
+            return nil
+        end"#,
+    )
+    .unwrap_err();
     assert!(err.contains(TIMED_OUT_SUBSTR), "got: {err}");
 }
 
@@ -5690,14 +5752,15 @@ fn a_handler_parked_past_its_deadline_times_out() {
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let src = format!(
-        r#"maki.api.register_tool({{
+        r#"local parked
+        maki.api.register_tool({{
             name = "{PARKED_PAST_DEADLINE_TOOL}",
             description = "parks past its deadline",
             schema = {MINIMAL_SCHEMA},
             audiences = {{ "main" }},
             handler = function(input, ctx)
                 ctx:set_deadline(0)
-                maki.async.await(1, function(_) end)
+                maki.async.await(1, function(resume) parked = resume end)
                 return "should-not-reach"
             end
         }})"#,
@@ -5711,22 +5774,13 @@ fn a_handler_parked_past_its_deadline_times_out() {
 
 #[test]
 fn ctx_set_deadline_twice_errors() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "deadline_twice",
-            description = "calls set_deadline twice",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                ctx:set_deadline(5)
-                ctx:set_deadline(5)
-            end
-        }})"#,
-    );
-    host.load_source("deadline_twice", &src).unwrap();
-    let err = exec_tool(&reg, "deadline_twice", serde_json::json!({})).unwrap_err();
+    let err = run_handler(
+        r#"function(input, ctx)
+            ctx:set_deadline(5)
+            ctx:set_deadline(5)
+        end"#,
+    )
+    .unwrap_err();
     assert!(err.contains(DEADLINE_ALREADY_SET_ERR), "got: {err}");
 }
 
@@ -5819,10 +5873,8 @@ fn cancelled_bash_keeps_streamed_output_as_partial() {
     let (result_tx, result_rx) = sync_channel(1);
     std::thread::spawn(move || {
         let (reg, host) = builtins_host();
-        let mut ctx = maki_agent::tools::test_support::stub_ctx_with(
-            Some(&event_tx),
-            Some(BASH_CANCEL_ID),
-        );
+        let mut ctx =
+            maki_agent::tools::test_support::stub_ctx_with(Some(&event_tx), Some(BASH_CANCEL_ID));
         ctx.cancel = token;
         // The rtk probe costs up to two 2s job waits before the command even
         // starts: pointless here, and a flake risk under load.
@@ -5954,6 +6006,38 @@ fn write_tool_append_reports_appended_bytes_and_file_size() {
     );
 }
 
+/// `read` never shows the trailing newline, so an overwrite whose `content`
+/// omits one must not drop it from a file that ended with it. An append is
+/// the file's tail verbatim, so it adds nothing. Full mode is code making the
+/// call, and code means the bytes it passes.
+#[test_case::test_case("alpha\n", "beta", "beta\n", false, ToolOutputMode::Compact ; "overwrite_keeps_a_trailing_newline")]
+#[test_case::test_case("alpha", "beta", "beta", false, ToolOutputMode::Compact ; "overwrite_adds_no_newline_without_one")]
+#[test_case::test_case("alpha\n", "beta", "alpha\nbeta", true, ToolOutputMode::Compact ; "append_stays_verbatim")]
+#[test_case::test_case("", "beta", "beta", false, ToolOutputMode::Compact ; "a_new_file_stays_verbatim")]
+#[test_case::test_case("alpha\n", "beta", "beta", false, ToolOutputMode::Full ; "a_call_from_code_stays_verbatim")]
+fn write_tool_preserves_a_trailing_newline(
+    existing: &str,
+    content: &str,
+    expected: &str,
+    append: bool,
+    output_mode: ToolOutputMode,
+) {
+    let (reg, _host) = builtins_host();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("notes.txt");
+    if !existing.is_empty() {
+        std::fs::write(&path, existing).unwrap();
+    }
+
+    let input = json!({"path": path, "content": content, "append": append});
+    let inv = reg.get("write").unwrap().tool.parse(&input).unwrap();
+    let mut ctx = stub_ctx();
+    ctx.output_mode = output_mode;
+    runtime().block_on(inv.execute(&ctx)).output.unwrap();
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+}
+
 /// The paths are not `.md`: compiling the markdown syntax costs seconds of
 /// CPU in a debug build, which a loaded CI runner stretches past the 30s
 /// restore barrier, and the assertions only read plain text.
@@ -6069,6 +6153,20 @@ fn perm_tool_src(name: &str, handler_body: &str) -> String {
                 return tostring(err)"#,
     "run"
     ; "run_denied"
+)]
+#[test_case::test_case(
+    "chansend_deny",
+    r#"local ok, err = pcall(function() maki.fn.chansend(1, "x") end)
+                return tostring(err)"#,
+    "run"
+    ; "chansend_denied"
+)]
+#[test_case::test_case(
+    "chanclose_deny",
+    r#"local ok, err = pcall(function() maki.fn.chanclose(1, "stdin") end)
+                return tostring(err)"#,
+    "run"
+    ; "chanclose_denied"
 )]
 #[test_case::test_case(
     "agent_deny",
@@ -6436,10 +6534,8 @@ fn run_start(
 ) -> UnboundedReceiver<maki_agent::Envelope> {
     let (tx, rx) = unbounded_channel::<maki_agent::Envelope>();
     let event_tx = maki_agent::EventSender::new(tx, 0);
-    let ctx = maki_agent::tools::test_support::stub_ctx_with(
-        Some(&event_tx),
-        Some(START_TOOL_USE_ID),
-    );
+    let ctx =
+        maki_agent::tools::test_support::stub_ctx_with(Some(&event_tx), Some(START_TOOL_USE_ID));
     let inv = reg
         .get(name)
         .unwrap_or_else(|| panic!("tool {name} not registered"))
@@ -6524,30 +6620,21 @@ fn registration_with_schema_rejects(fields: &str, schema: &str, expected_err: &s
 
 #[test]
 fn interpreter_on_output_streams_lines() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let src = format!(
-        r#"maki.api.register_tool({{
-            name = "interp_stream",
-            description = "streams interpreter output",
-            schema = {MINIMAL_SCHEMA},
-            audiences = {{ "main" }},
-            handler = function(input, ctx)
-                local lines = {{}}
-                local result, err = maki.interpreter.run("print('a')\nprint('b')", {{
-                    timeout = 10,
-                    max_memory_mb = 50,
-                    on_output = function(line)
-                        table.insert(lines, line)
-                    end,
-                }})
-                if err then return "err: " .. err end
-                return table.concat(lines, "|") .. ";stdout=" .. (result.stdout or "")
-            end
-        }})"#,
-    );
-    host.load_source("interp_stream_plugin", &src).unwrap();
-    let out = exec_tool(&reg, "interp_stream", serde_json::json!({})).unwrap();
+    let out = run_handler(
+        r#"function(input, ctx)
+            local lines = {}
+            local result, err = maki.interpreter.run("print('a')\nprint('b')", {
+                timeout = 10,
+                max_memory_mb = 50,
+                on_output = function(line)
+                    table.insert(lines, line)
+                end,
+            })
+            if err then return "err: " .. err end
+            return table.concat(lines, "|") .. ";stdout=" .. (result.stdout or "")
+        end"#,
+    )
+    .unwrap();
     assert_eq!(out, "a|b;stdout=a\nb");
 }
 
@@ -7080,6 +7167,7 @@ fn async_run_from_parked_command_handler_runs_promptly() {
     host.load_source(
         "p",
         r#"
+        local parked
         maki.api.register_command({
             name = "/park",
             description = "parks forever",
@@ -7087,7 +7175,7 @@ fn async_run_from_parked_command_handler_runs_promptly() {
                 maki.async.run(function()
                     maki.ui.flash("task-ran")
                 end)
-                maki.async.await(1, function(_cb) end)
+                maki.async.await(1, function(resume) parked = resume end)
             end,
         })
         "#,
@@ -7110,6 +7198,7 @@ fn job_callbacks_fire_while_command_handler_parked() {
     host.load_source(
         "p",
         r#"
+        local parked
         maki.api.register_command({
             name = "/stream",
             description = "streams job output while parked",
@@ -7117,7 +7206,7 @@ fn job_callbacks_fire_while_command_handler_parked() {
                 maki.fn.jobstart("echo hi", {
                     on_stdout = function(_, line) maki.ui.flash("job:" .. line) end,
                 })
-                maki.async.await(1, function(_cb) end)
+                maki.async.await(1, function(resume) parked = resume end)
             end,
         })
         "#,
@@ -7132,15 +7221,30 @@ fn job_callbacks_fire_while_command_handler_parked() {
     assert!(matches!(action, maki_lua::UiAction::Flash(msg) if msg == "job:hi"));
 }
 
-/// The read tool requires limit. offset defaults to the first line.
+/// The read tool requires offset and limit, so that the model states where
+/// to start: with offset optional, it read from line 1 again and again.
 mod read_tool_params {
     use super::*;
 
     const MISSING_LIMIT_ERR: &str = "invalid parameter 'limit': required";
+    const OFFSET_HINT: &str = "Use offset=1 for the top of the file";
     const MAX_OUTPUT_LINES: i32 = 2000;
 
+    #[test_case::test_case(serde_json::json!({ "path": "/tmp/foo.txt", "limit": 2 }) ; "left_out")]
+    #[test_case::test_case(serde_json::json!({ "path": "/tmp/foo.txt", "offset": null, "limit": 2 }) ; "null")]
+    fn missing_offset_says_how_to_read_from_the_top(input: Value) {
+        let (reg, _host) = builtins_host();
+        let entry = reg.get("read").expect("read registered");
+        let err = entry
+            .tool
+            .parse(&input)
+            .err()
+            .expect("missing offset should fail");
+        assert!(err.to_string().contains(OFFSET_HINT), "got: {err}");
+    }
+
     #[test]
-    fn missing_offset_reads_from_the_first_line() {
+    fn offset_one_reads_from_the_first_line() {
         let (reg, _host) = builtins_host();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("log.txt");
@@ -7149,7 +7253,7 @@ mod read_tool_params {
         let out = exec_tool(
             &reg,
             "read",
-            serde_json::json!({ "path": path.to_str().unwrap(), "limit": 2 }),
+            serde_json::json!({ "path": path.to_str().unwrap(), "offset": 1, "limit": 2 }),
         );
         assert_eq!(out.as_deref(), Ok("1: line 1\n2: line 2"));
     }
@@ -9417,7 +9521,7 @@ const FILE_TOOL_NOTE_HEAD: &str = "[Use dedicated tools for files, not bash: ";
 const FILE_TOOL_NOTE_TAIL: &str = ". The command still ran.]";
 const FILE_TOOL_NOTE_OPTION: &str = "file_tool_note";
 
-fn bash_reply(command: &str, config: impl FnOnce(&mut maki_config::AgentConfig)) -> String {
+fn bash_reply(command: &str) -> String {
     let mut bash = maki_config::PluginFileConfig::default();
     bash.opts
         .insert(FILE_TOOL_NOTE_OPTION.into(), Value::Bool(true));
@@ -9427,7 +9531,6 @@ fn bash_reply(command: &str, config: impl FnOnce(&mut maki_config::AgentConfig))
     )])));
     let mut ctx = maki_agent::tools::test_support::stub_ctx();
     ctx.config.rtk = false;
-    config(&mut ctx.config);
     ctx.tool_filter = Arc::new(ToolFilter::from_config(&ctx.config, &ctx.model, &[]));
     ctx.registry = Arc::clone(&reg);
     exec_with_ctx(&reg, "bash", json!({ "command": command }), &ctx).unwrap_or_else(|error| error)
@@ -9481,7 +9584,7 @@ fn file_tool_note(reply: &str) -> Option<&str> {
 #[test_case::test_case("ls /dev/null; for d in /dev/null; do rg zzz-no-match \"$d\"; done", None ; "beside_a_loop")]
 #[test_case::test_case("cat /dev/null && cat /dev/null | wc -l", None ; "beside_a_pipe")]
 fn bash_names_the_file_tool_a_command_stands_in_for(command: &str, expected: Option<&str>) {
-    let reply = bash_reply(command, |_| {});
+    let reply = bash_reply(command);
     assert_eq!(file_tool_note(&reply), expected, "got: {reply}");
 }
 
@@ -9497,7 +9600,7 @@ fn bash_cd_hint_steps_aside_for_arguments_that_are_not_plain_paths(template: &st
     // `pwd` prints the real path, and macOS keeps its tempdirs behind the `/var` symlink.
     let real_dir = dir.path().canonicalize().unwrap();
     let path = real_dir.to_str().unwrap();
-    let reply = bash_reply(&template.replace("{}", path), |_| {});
+    let reply = bash_reply(&template.replace("{}", path));
     assert_eq!(
         reply.lines().next().unwrap_or_default(),
         path,
@@ -9517,3 +9620,16 @@ fn bash_adds_no_file_tool_note_unless_the_option_is_on() {
     assert_eq!(file_tool_note(&reply), None, "got: {reply}");
 }
 
+#[test]
+fn a_timer_fires_on_a_headless_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let fired = dir.path().join("fired");
+    let host = PluginHost::start(fresh_registry(), Interaction::None, true).unwrap();
+    host.load_source(
+        "headless_timer",
+        &format!(r#"maki.defer_fn(function() maki.fs.write({fired:?}, "") end, 0)"#),
+    )
+    .unwrap();
+
+    poll_until("the timer never fired", || fired.exists().then_some(()));
+}

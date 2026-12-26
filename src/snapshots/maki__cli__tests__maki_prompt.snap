@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 Show the rendered system prompt or tool definitions
 
-Usage: maki prompt [OPTIONS] [VARIANT]
+Usage: maki-sini prompt [OPTIONS] [VARIANT]
 
 Arguments:
   [VARIANT]

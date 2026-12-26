@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 Rollback to the previous version
 
-Usage: maki rollback
+Usage: maki-sini rollback
 
 Options:
   -h, --help

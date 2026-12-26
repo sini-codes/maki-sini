@@ -1,7 +1,7 @@
 use crate::components::ModalScroll;
 use crate::components::Overlay;
 use crate::components::modal::{BORDER, Modal, inset};
-use crate::components::scrollbar::render_vertical_scrollbar;
+use crate::components::scrollbar::{ScrollOwner, render_vertical_scrollbar};
 use crate::components::streaming_content::StreamingContent;
 use crate::components::thinking;
 use crate::components::tool_display::{assistant_style, thinking_style};
@@ -105,6 +105,10 @@ impl BtwModal {
         self.open
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the event loop polls every source again before it sleeps"
+    )]
     pub fn poll(&mut self) -> Dirty {
         let Some(ref mut rx) = self.rx else {
             return Dirty::NO;
@@ -132,6 +136,10 @@ impl BtwModal {
 
     pub fn scroll(&mut self, delta: i32) {
         self.scroll.scroll(delta);
+    }
+
+    pub fn scroll_to(&mut self, offset: u16) {
+        self.scroll.scroll_to(offset);
     }
 
     pub fn handle_key(&mut self, key_event: KeyEvent) {
@@ -174,7 +182,13 @@ impl BtwModal {
         frame.render_widget(paragraph, padded);
 
         if total > viewport_h {
-            render_vertical_scrollbar(frame, inner, u32::from(total), u32::from(scroll));
+            render_vertical_scrollbar(
+                frame,
+                inner,
+                ScrollOwner::Btw,
+                u32::from(total),
+                u32::from(scroll),
+            );
         }
 
         popup
@@ -225,12 +239,12 @@ impl BtwModal {
 
     #[cfg(test)]
     pub fn answer_eq(&self, expected: &str) -> bool {
-        self.answer == expected
+        self.answer.buffer() == expected
     }
 
     #[cfg(test)]
     pub fn thinking_eq(&self, expected: &str) -> bool {
-        self.thinking == expected
+        self.thinking.buffer() == expected
     }
 }
 

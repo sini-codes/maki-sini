@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 Authenticate with a provider (interactive if no provider specified)
 
-Usage: maki auth login [PROVIDER]
+Usage: maki-sini auth login [PROVIDER]
 
 Arguments:
   [PROVIDER]

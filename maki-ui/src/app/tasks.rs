@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
-use maki_agent::{AgentEvent, PartStatus, SessionMailbox, ToolDoneEvent, ToolPart};
+use maki_agent::{
+    AgentEvent, Cutter, EndReason, PartStatus, SessionMailbox, ToolDoneEvent, ToolPart,
+};
 use maki_lua::MoveOutcome;
 use maki_storage::id::MakiId;
 use serde::Serialize;
@@ -18,6 +20,7 @@ use strum::IntoStaticStr;
 use tokio::sync::oneshot::Receiver;
 use tokio::sync::oneshot::error::TryRecvError;
 
+use crate::app::session::tool_ids;
 use crate::app::{App, MAIN_CHAT};
 use crate::chat::{CANCELLED_TEXT, Chat, DONE_TEXT, ERROR_TEXT, LOST_TEXT};
 use crate::components::tool_display::without_timeout;
@@ -329,9 +332,8 @@ fn tool_owner(tool: &Arc<str>) -> Arc<str> {
 
 impl App {
     /// Asks the running calls of [`Self::background_origin`] to move, {only}
-    /// one of them when set. A call parked on a permission prompt has not
-    /// started its work, so it is not asked. Whether any call was asked, so
-    /// a key handler can try something else when nothing could.
+    /// one of them when set. Returns whether any call was asked, so a key
+    /// handler can try something else when nothing could.
     pub(super) fn move_to_background(&mut self, only: Option<&str>) -> bool {
         let origin = self.background_origin();
         let mut asked = false;
@@ -408,14 +410,7 @@ impl App {
                 .unwrap_or(&*done.tool)
                 .to_owned();
             let buf = self.chats[origin].live_buf(&done.id);
-            let mut chat = Chat::new(
-                self.state.session.id,
-                Some(&done.id),
-                name,
-                self.ui_config.clone(),
-                self.lua_event_handle.clone(),
-            );
-            chat.set_restore_channel(self.restore_event_tx.clone());
+            let mut chat = self.new_chat(Some(&done.id), name);
             chat.plugin = Some(tool_owner(&done.tool));
             chat.backs_moved_call = true;
             chat.clock = Some(TaskClock::started_ago(done.ran_for()));
@@ -723,16 +718,23 @@ impl App {
         if idx == 0 {
             return Err(MAIN_STOP_ERR.to_owned());
         }
-        let chat = &mut self.chats[idx];
+        let chat = &self.chats[idx];
         let live = !chat.is_finished();
         let action = match &chat.plugin {
             Some(plugin) if live => Action::CancelPluginTask {
                 id: id.to_owned(),
                 plugin: Arc::clone(plugin),
             },
-            None if live && self.chat_index.get(id) == Some(&idx) => Action::CancelSubagent {
-                tool_use_id: id.to_owned(),
-            },
+            None if live && self.chat_index.get(id) == Some(&idx) => {
+                // The action only fires a bare cancel, and the parent would be
+                // told how to resume what the user just stopped.
+                if let Some(control) = &chat.control {
+                    control.end(EndReason::Stopped(Cutter::User));
+                }
+                Action::CancelSubagent {
+                    tool_use_id: id.to_owned(),
+                }
+            }
             _ => return Err(format!("{NOT_RUNNING_ERR}{id}")),
         };
         self.end_task(id, BackgroundOutcome::Cancelled);
@@ -787,11 +789,7 @@ impl App {
         }
 
         self.remove_chat_at(pos);
-        self.state.session_mut().remove_subagent(id, |m| {
-            m.tool_uses()
-                .map(|(tool_id, _, _)| tool_id.to_owned())
-                .collect()
-        });
+        self.state.session_mut().remove_subagent(id, tool_ids);
         self.deleted_tasks.insert(id.to_owned());
         self.tool_parts.remove(id);
         Ok(())
@@ -886,18 +884,14 @@ impl TaskWatch {
             if announce {
                 emit(task);
             }
-            let mut seen = seen.unwrap_or_else(|| SeenTask {
+            let mut name = seen.map(|seen| seen.name).unwrap_or_default();
+            task.name.clone_into(&mut name);
+            next.push(SeenTask {
                 id: Arc::clone(task.id),
-                name: String::new(),
+                name,
                 status: task.status,
-                plugin: None,
+                plugin: task.plugin.cloned(),
             });
-            if seen.name != task.name {
-                task.name.clone_into(&mut seen.name);
-            }
-            seen.status = task.status;
-            seen.plugin = task.plugin.cloned();
-            next.push(seen);
         }
         for gone in self.tasks.drain(..).filter(|seen| seen.status.is_live()) {
             emit(TaskState {
@@ -1404,10 +1398,13 @@ mod tests {
     #[test]
     fn stop_tool_task_routes_cancellation_without_changing_focus_or_siblings() {
         let mut app = app_with_two_subagents();
+        let [stopped, sibling] = [1, 2].map(|idx| app.chats[idx].control.clone().unwrap());
         assert!(matches!(
             app.stop_task(TASK_ID),
             Ok(Action::CancelSubagent { tool_use_id }) if tool_use_id == TASK_ID
         ));
+        assert_eq!(stopped.ended(), Some(EndReason::Stopped(Cutter::User)));
+        assert_eq!(sibling.ended(), None);
         assert_eq!(app.active_task_id().as_ref(), MAIN_TASK_ID);
         assert_eq!(app.chats[1].task_status(), TaskStatus::Cancelled);
         assert_eq!(app.chats[1].last_message_text(), CANCELLED_TEXT);

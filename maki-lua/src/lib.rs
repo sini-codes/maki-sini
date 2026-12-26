@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod agent_autocmd;
 mod api;
 mod background;
@@ -35,9 +37,9 @@ pub use api::ui::syntax::{SyntaxDoc, SyntaxEdit, SyntaxIndex, SyntaxInput, Synta
 pub use api::util::command::{
     Anchor, Axis, Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, Edge, FloatConfig,
     FloatConfigPatch, HintEntry, HintReader, HintSnapshot, InputDecorate, InputEdit, InputMarks,
-    InputRequest, InputSubmit, LuaCommandInfo, LuaCommandReader, ModelRequest, NO_UI_ERR,
-    SegmentEntry, SessionRequest, Split, TaskRequest, TextEdit, TitlePos, UiAction, UiReply,
-    WinCommand, WinEvent, WinView,
+    InputRequest, InputSubmit, LuaCommandInfo, LuaCommandReader, LuaCommandSnapshot, ModelRequest,
+    NO_UI_ERR, SegmentEntry, SessionRequest, Split, TaskRequest, TextEdit, TitlePos, UiAction,
+    UiReply, WinCommand, WinEvent, WinView,
 };
 pub use docs::{DocKind, FnDoc, ModuleDoc, ParamDoc, api_docs};
 pub use error::PluginError;
@@ -62,6 +64,7 @@ pub use runtime::{
 };
 pub use session_snapshot::{SessionQueueSnapshot, SessionSnapshot};
 
+#[allow(clippy::disallowed_methods)]
 pub mod test_support {
     use std::sync::Arc;
     use std::sync::Mutex;

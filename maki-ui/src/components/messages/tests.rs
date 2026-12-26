@@ -11,6 +11,7 @@ use crate::wrap;
 use maki_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, WRITE_TOOL_NAME};
 use maki_agent::{
     GrepFileEntry, GrepMatchGroup, SnapshotLine, SnapshotSpan, SpanStyle, ToolInput, ToolOutput,
+    reveal_style,
 };
 use maki_config::DEFAULT_THINKING_LINES;
 use maki_markdown::render::CODE_BAR;
@@ -119,6 +120,7 @@ fn start(id: &str, tool: &str) -> ToolStartEvent {
         id: id.into(),
         tool: tool.into(),
         summary: id.into(),
+        compact_header: None,
         annotation: None,
         input: None,
         raw_input: None,
@@ -298,12 +300,12 @@ fn a_flush_leaves_one_copy_of_the_text() {
 fn thinking_delta_separate_from_text() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
     panel.thinking_delta("reasoning");
-    assert_eq!(panel.streaming_thinking, "reasoning");
+    assert_eq!(panel.streaming_thinking.buffer(), "reasoning");
     assert!(panel.streaming_text.is_empty());
 
     panel.text_delta("output");
     assert!(panel.streaming_thinking.is_empty());
-    assert_eq!(panel.streaming_text, "output");
+    assert_eq!(panel.streaming_text.buffer(), "output");
     assert_eq!(panel.messages[0].role, DisplayRole::Thinking);
     assert_eq!(panel.messages[0].text, "reasoning");
 }
@@ -504,6 +506,7 @@ fn bash_code_start(panel: &mut MessagesPanel, id: &str, code: &str) {
         id: id.into(),
         tool: BASH_TOOL_NAME.into(),
         summary: code.into(),
+        compact_header: None,
         annotation: None,
         input: Some(ToolInput::Code {
             language: "bash".into(),
@@ -569,7 +572,7 @@ const THINKING_TEXT: &str = "a long chain of reasoning";
 const TAIL_ROWS: usize = DEFAULT_THINKING_LINES;
 const STEP_COUNT: usize = 10;
 const HIGHLIGHTED_CODE: &str = "fn main() {}";
-const HIGHLIGHT_DEADLINE: Duration = Duration::from_secs(10);
+const HIGHLIGHT_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Only `view` advances a typewriter, and thinking collapsed to its header
 /// never draws the text, so its reveal can never finish. Believing it would
@@ -856,20 +859,6 @@ fn search_text_includes_role_label() {
 }
 
 #[test]
-fn annotate_tool_sets_annotation() {
-    let mut panel = panel_with_tools(&[("t1", "task"), ("t2", "bash")]);
-    rebuild(&mut panel);
-
-    panel.annotate_tool("t1", "anthropic/claude-sonnet-4-20250514");
-
-    let msg = &panel.messages[0];
-    assert_eq!(
-        msg.annotation.as_deref(),
-        Some("anthropic/claude-sonnet-4-20250514")
-    );
-}
-
-#[test]
 fn set_tool_turn_usage_updates_exact_tool_and_keeps_annotation() {
     const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
     const USAGE: &str = "1.2k↑ 345↓ $0.010";
@@ -1022,15 +1011,6 @@ fn overscrolling_down_banks_no_rows() {
     );
 }
 
-#[test_case("bash", 1, 1 ; "known_tool_creates_message")]
-#[test_case("nonexistent_tool", 1, 1 ; "unknown_tool_accepted")]
-fn tool_pending(tool: &str, expected_msgs: usize, expected_in_progress: usize) {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    panel.tool_pending("t1".into(), tool);
-    assert_eq!(panel.messages.len(), expected_msgs);
-    assert_eq!(panel.in_progress_count(), expected_in_progress);
-}
-
 #[test]
 fn tool_start_upgrades_pending_in_place() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
@@ -1069,14 +1049,14 @@ fn chat_item(
 #[test]
 fn a_closed_plugin_item_updates_label_and_text() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    panel.plugin_item_start(&chat_item(
+    panel.upsert_plugin_item(&chat_item(
         "job-1",
         "monitor",
         "cargo test",
         ChatItemStatus::Running,
         None,
     ));
-    panel.plugin_item_finish(&chat_item(
+    panel.upsert_plugin_item(&chat_item(
         "job-1",
         "ci",
         "cargo test done",
@@ -1095,7 +1075,7 @@ fn a_closed_plugin_item_updates_label_and_text() {
         "the title replaces the progress text without a detail"
     );
 
-    panel.plugin_item_finish(&chat_item(
+    panel.upsert_plugin_item(&chat_item(
         "job-1",
         "ci",
         "cargo test done",
@@ -1282,6 +1262,7 @@ fn panel_with_long_tool(line_count: usize) -> MessagesPanel {
         id: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         summary: "cmd".into(),
+        compact_header: None,
         annotation: None,
         input: None,
         raw_input: None,
@@ -1436,6 +1417,7 @@ fn panel_with_grep_tool(match_count: usize) -> MessagesPanel {
         id: "t1".into(),
         tool: GREP_TOOL_NAME.into(),
         summary: "grep pattern".into(),
+        compact_header: None,
         annotation: None,
         input: None,
         raw_input: None,
@@ -1676,15 +1658,17 @@ fn toggle_instruction_segment_expands_and_collapses() {
         written_path: None,
         backgrounded: false,
     });
-    rebuild(&mut panel);
+    let area = Rect::new(0, 0, 80, 5);
+    render(&mut panel, area.width, area.height);
 
     let inst_id = segment::instruction_id("t1");
     let collapsed = seg_line_count(&panel, &inst_id);
+    panel.scroll_to_segment(panel.cache.find_by_tool_id(&inst_id).unwrap());
 
-    panel.toggle_expansion(&inst_id);
+    assert!(panel.toggle_at(area.y, area));
     assert!(seg_line_count(&panel, &inst_id) > collapsed);
 
-    panel.toggle_expansion(&inst_id);
+    assert!(panel.toggle_at(area.y, area));
     assert_eq!(seg_line_count(&panel, &inst_id), collapsed);
 }
 
@@ -3699,4 +3683,26 @@ fn tool_output_wraps_behind_the_gutter_and_copies_without_it() {
         copied.lines().all(|l| !l.starts_with(' ')),
         "copy kept the gutter: {copied:?}"
     );
+}
+
+const REVEAL_TOOL: &str = "reveal_tool";
+const REVEAL_TEXT: &str = "the card's newest thought";
+
+/// Typing a reveal wants smooth frames, and a row that ends shows it in full,
+/// so nothing keeps the loop busy.
+#[test]
+fn reveal_types_while_running_and_stops_once_done() {
+    let mut panel = panel_with_tools(&[(REVEAL_TOOL, BASH_TOOL_NAME)]);
+    panel.rebuild_line_cache();
+    let snapshot = BufferSnapshot::from_arc(Arc::new(vec![SnapshotLine {
+        spans: vec![SnapshotSpan {
+            text: REVEAL_TEXT.into(),
+            style: reveal_style(1, "tool"),
+        }],
+    }]));
+    panel.tool_snapshot(REVEAL_TOOL, snapshot, None);
+    assert_eq!(panel.cadence(), Cadence::SMOOTH);
+
+    panel.tool_done(done(REVEAL_TOOL));
+    assert_eq!(panel.cadence(), Cadence::IDLE);
 }

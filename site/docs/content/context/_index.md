@@ -201,7 +201,9 @@ Plugins can add their own entries to the popup, such as issues after `#` or peop
 
 ## When the window fills
 
-Long sessions eventually approach the model's context limit. Maki reserves a slice of the window (`agent.compaction_buffer`, default 20%) and before running out it summarizes the older turns and continues from the summary.
+Long sessions eventually approach the model's context limit. Maki reserves a slice of the window (`agent.compaction_buffer`, default 20%) and before running out it summarizes the older turns and continues from the summary. The summary is followed by the most recent messages verbatim. `agent.compaction_keep_recent` is the token budget for that tail, counted from the newest message back. It defaults to 0, which disables the tail.
+
+Keeping the tail gives up the cheap fork summary. A fork has to extend the last request Maki sent, and with a tail the summarized part is shorter than that request. The summary then runs as a new request with no cached discount. See [fork mode](/docs/hooks/#fork-mode) for the full conditions.
 
 - `/compact` compacts now. `/compact keep the repro steps` steers that one summary.
 - `agent.compaction_instructions` steers every summary.
@@ -232,11 +234,13 @@ maki -r <session-id>
 - `/context 50000` caps this session. The cap survives resume and model switches, and a new session starts without it. `/context default` clears it.
 - `/context model 256000` sets the window of the current model in `providers.toml`. `/context model default` removes it.
 
-The same window can be set in config:
+The same window can be set in config, most specific first:
 
 | Where | Effect |
 |-------|--------|
+| `context_window` under [`provider.models`](/docs/configuration/#provider-models) for a `provider/model-id` | That model's window, above a `providers.toml` row |
 | `context_window` on a model row in [`providers.toml`](/docs/providers/#providers-toml) | That model's window, above or below what the provider reports. Ollama and llama.cpp keep the number their server reports |
+| `context_window` under `provider.models` for a provider slug | Only lowers a model without a row, since a number written for one large model must not hand a smaller one a limit it cannot serve. Name the model to raise one |
 | `context_window` on a provider in `providers.toml` | Ceiling for that provider's models without a row |
 | `context_window` in [`maki.setup`](/docs/configuration/) | Ceiling for every provider that sets none |
 | `/context <tokens>` | Ceiling for this session, on top of the above |
@@ -257,8 +261,6 @@ With `background = true` the tool answers right away and the parent keeps workin
 
 The receipt names the task id. The parent can pass it to `task_message` to tell a running task something new, like a fresh lead or "wrap up now". The task reads it after its current step as a message from its parent, not the user, and a task still waiting for a slot reads it with its first prompt. Only the chat that started a task can reach it, and a stopped or finished task refuses.
 
-If a failed task has a checkpoint, its error gives a resume id. Once the problem clears, the parent can call `task` with `{"resume":"<id>", "description":"resume", "prompt":"new instructions"}` to continue from the saved messages and tool results. `description` is required by the schema but ignored on resume. Use `prompt` for new instructions or `background: true` to let the parent keep working. Each attempt gets a new task id. Only the original parent can use the checkpoint, and only once. Unused checkpoints expire when you leave the session or reload Maki.
-
 Tasks started in one `batch` move together. The batch id reaches all of them at once, and each task also has an id of its own. See [Background Tasks](/docs/background-tasks/#let-the-model-start-tasks).
 
 To stop a task, open `/tasks`, select it, and press Ctrl+S. The parent still gets the result on its next turn, but the notice does not wake it.
@@ -266,5 +268,13 @@ To stop a task, open `/tasks`, select it, and press Ctrl+S. The parent still get
 `/tasks` lists the session's jobs that a plugin started with `shared = true`, running ones first and exited ones after them. Ctrl+S kills a running one the same way; Ctrl+R filters the jobs down to the running ones.
 
 Background and blocking tasks share `plugins.task.max_concurrent`. Plan mode still blocks its file writes. [Background Tasks](/docs/background-tasks/) covers permission prompts, what stops a task, and headless runs.
+
+### Resume a subagent
+
+The `task` plugin saves each subagent's conversation after every round, also for tasks in a `batch`. When a subagent fails, or is cut together with its parent's turn, its error gives the model a resume id. For a background subagent that was [lost](/docs/background-tasks/#lost-tasks), the task id in the notice is the resume id. For a lost `batch`, use the ids its receipt lists for each task. Ask the model to continue, and it calls `task` with `{"resume":"<id>", "description":"resume", "prompt":"new instructions"}` to go on from the saved messages and tool results. `description` is required by the schema but ignored on resume. With `background: true` the parent keeps working.
+
+The checkpoint stays on disk until it is used, you delete the session, or `plugins.task.keep_days` pass (7 by default, -1 for no limit), so it survives `/reload` and restarts. Only the original parent can use it, and only once. A task that is still running cannot be resumed. Each attempt gets a new task id. A subagent that finished, or that was [stopped on purpose](/docs/background-tasks/#stop-a-task), leaves nothing to resume.
+
+If you quit or run `/reload` during a blocking task, the checkpoint stays but the error with the id does not reach the chat. Press `Esc` first, so the model can find the id later.
 
 Related: [Token Economy](/docs/token-economy/) for why all this frugality exists, [Configuration](/docs/configuration/) for the knobs.

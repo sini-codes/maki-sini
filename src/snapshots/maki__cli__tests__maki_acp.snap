@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 Run as an ACP (Agent Client Protocol) server over stdio
 
-Usage: maki acp [OPTIONS]
+Usage: maki-sini acp [OPTIONS]
 
 Options:
   -m, --model <MODEL>

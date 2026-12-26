@@ -12,7 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use maki_config::providers::{Protocol, ProvidersConfig, configured_base_url};
 use maki_storage::id::SessionRef;
 
-use super::custom::{self, THINKING_FIELD};
+use super::custom;
 use super::openai::responses;
 use super::openai_compat::{DEFAULT_MAX_TOKENS_FIELD, OpenAiCompatConfig, OpenAiCompatProvider};
 use super::{KeyRotation, ResolvedAuth, Timeouts};
@@ -54,8 +54,8 @@ pub enum WireError {
 /// that travels unchanged from the Lua table through the declaration and
 /// [`CodecOptions`] to [`CompatProvider`]. Nothing copies it field by field,
 /// so an option cannot exist in one of those layers and be missing in the
-/// next. [`Self::apply_body`] and [`Self::request_headers`] take it apart
-/// without `..`, so a field added here fails to compile until it is applied.
+/// next. [`Self::apply_body`] takes it apart without `..`, so a field added
+/// here fails to compile until it is applied.
 #[derive(Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OpenAiWire {
@@ -218,12 +218,6 @@ impl OpenAiWire {
         }
     }
 
-    /// The static headers this declaration sends, over maki's own and under
-    /// the credentials.
-    pub(crate) fn request_headers(&self) -> &HeaderMap {
-        &self.headers
-    }
-
     /// Applied after everything else that shapes the model, so the provider's
     /// word on thinking is the one that stands.
     pub(crate) fn adjust_model(&self, model: &mut Model) {
@@ -338,7 +332,7 @@ fn serialize_dialect<S: Serializer>(
     dialect: &&'static EffortDialect<'static>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    dialect::name_of(dialect).serialize(serializer)
+    dialect.name.serialize(serializer)
 }
 
 fn deserialize_dialect<'de, D: Deserializer<'de>>(
@@ -408,7 +402,6 @@ pub struct CodecOptions {
     /// [`maki_config::providers::configured_base_url`] looks the user's
     /// `<SLUG>_BASE_URL` and `providers.toml` origin up under.
     pub slug: Cow<'static, str>,
-    pub api_key_env: Cow<'static, str>,
     /// The origin the declaration itself names, and the weakest of the three
     /// (see [`OpenAiCompatProvider::base_url`]): the user's env var and
     /// `providers.toml` beat it, and an origin a hook resolved beats those.
@@ -433,7 +426,6 @@ impl CodecOptions {
         let slug = slug.into();
         Self {
             protocol,
-            api_key_env: Cow::Borrowed(""),
             base_url: Cow::Borrowed(""),
             provider_name: slug.clone(),
             slug,
@@ -472,7 +464,6 @@ pub trait BodyHook: Send + Sync {
 fn compat_config(options: &CodecOptions) -> OpenAiCompatConfig {
     OpenAiCompatConfig {
         slug: options.slug.clone(),
-        api_key_env: options.api_key_env.clone(),
         base_url: options.base_url.clone(),
         max_tokens_field: options
             .openai
@@ -548,13 +539,16 @@ impl CompatProvider {
         event_tx: &UnboundedSender<ProviderEvent>,
         auth: &ResolvedAuth,
     ) -> Result<StreamResponse, AgentError> {
-        let thinking_keys: &[&str] = if custom::carries_undeclared_thinking(model, &body) {
-            &[THINKING_FIELD]
-        } else {
-            &[]
-        };
+        let thinking_key = custom::undeclared_thinking_key(model, &body);
         self.compat
-            .stream_with_thinking_retry(model, headers, body, thinking_keys, event_tx, auth)
+            .stream_with_thinking_retry(
+                model,
+                headers,
+                body,
+                thinking_key.as_slice(),
+                event_tx,
+                auth,
+            )
             .await
     }
 }
@@ -615,6 +609,7 @@ impl Provider for CompatProvider {
                     event_tx,
                     &auth,
                     self.compat.stream_timeout(),
+                    self.replay_reasoning,
                 )
                 .await;
             }
@@ -629,7 +624,7 @@ impl Provider for CompatProvider {
             if let Some(hook) = &self.build_body {
                 body = hook.call(body, &ctx).await?;
             }
-            self.stream_chat(model, self.openai.request_headers(), body, event_tx, &auth)
+            self.stream_chat(model, &self.openai.headers, body, event_tx, &auth)
                 .await
         })
     }
@@ -826,7 +821,7 @@ mod tests {
     fn declared_headers_are_sent_under_canonical_names() {
         let wire = wire(json!({ "headers": { TITLE_HEADER: SAFE_VALUE } })).unwrap();
 
-        let sent: Vec<_> = header_pairs(wire.request_headers()).collect();
+        let sent: Vec<_> = header_pairs(&wire.headers).collect();
         assert_eq!(
             sent,
             [(TITLE_HEADER.to_ascii_lowercase().as_str(), SAFE_VALUE)]

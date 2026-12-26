@@ -9,21 +9,22 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent, TaskStatus};
 use crate::components::input::Draft;
 use crate::components::messages::{ClickOutcome, MessagesPanel, PromptProgress, ScrollPos};
-use crate::components::tool_display::append_annotation;
+use crate::components::tool_display::{append_annotation, format_timestamp};
 use crate::components::{
     BackgroundBadge, BackgroundOutcome, DisplayMessage, DisplayRole, NoticeDetail, ToolRole,
     ToolStatus,
 };
-use crate::markdown::truncate_output;
+use crate::markdown::{TRUNCATION_PREFIX, truncate_output};
 
 use crate::selection::{DocPos, RowPos, Selection};
+use jiff::Timestamp;
 use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry};
 use maki_agent::{
     AgentEvent, BufferSnapshot, DisplayItem, SessionControl, SharedBuf, SteerKind, ToolDoneEvent,
     ToolOutput, ToolStartEvent, display_order, observation_detail,
 };
-use maki_config::{ToolOutputLines, UiConfig};
-use maki_lua::{ChatItem, ChatItemStatus, LuaCommandInfo, WinView};
+use maki_config::{ClockFormat, ToolOutputLines, UiConfig};
+use maki_lua::{ChatItem, LuaCommandInfo, WinView};
 use maki_providers::{ContentBlock, ImageSource, Message, RequestOptions, Role, format_tokens};
 use maki_storage::id::MakiId;
 use ratatui::Frame;
@@ -48,6 +49,18 @@ const COMPACT_DEFERRED_PREFIX: &str =
 const COMPACT_CONTINUED_PREFIX: &str = "A plugin told the model after the compaction:";
 pub(crate) const INBOX_DROPPED_SUFFIX: &str =
     " queued message(s) dropped: the subagent finished first";
+
+/// An API error carries the provider's raw response body, sometimes a whole
+/// HTML page from a broken proxy, and the bubble stays for the rest of the
+/// session. Well above any real error message, small enough to not drown chat.
+pub(crate) const ERROR_BUBBLE_MAX_CHARS: usize = 2_000;
+
+pub(crate) fn cap_error_text(message: &str) -> String {
+    match message.char_indices().nth(ERROR_BUBBLE_MAX_CHARS) {
+        Some((end, _)) => format!("{}{TRUNCATION_PREFIX}", &message[..end]),
+        None => message.to_owned(),
+    }
+}
 
 pub enum ChatEventResult {
     Continue,
@@ -91,7 +104,7 @@ pub struct Chat {
     /// chat. Taken when the chat finishes, since nothing would drain it after
     /// that.
     pub(crate) control: Option<Arc<SessionControl>>,
-    /// Where a subagent's permission answers go. It lives until the chat
+    /// Where a subagent's auth replies go. It lives until the chat
     /// finishes, not the turn, so a subagent moved off its turn can still be
     /// answered.
     pub(crate) answer_tx: Option<UnboundedSender<String>>,
@@ -537,8 +550,20 @@ impl Chat {
         }
     }
 
+    /// What the last bubble of a failed task says, so a reload can say it too.
+    pub(crate) fn error_text(&self) -> Option<&str> {
+        match self.finish {
+            Some((TaskOutcome::Error, bubble)) => self.messages_panel.message_text(bubble),
+            _ => None,
+        }
+    }
+
     pub(crate) fn finish_outcome(&self) -> Option<TaskOutcome> {
         self.finish.map(|(outcome, _)| outcome)
+    }
+
+    pub(crate) fn tool_ids(&self) -> impl Iterator<Item = &str> {
+        self.messages_panel.tool_ids()
     }
 
     /// The call this tab is a part of, see [`TaskParent::Part`].
@@ -561,6 +586,10 @@ impl Chat {
     /// Ends the transcript with the bubble [`TaskOutcome::role`] picks. A chat
     /// only ever grows one ending, but a caller who knows more than the one who
     /// got here first rewrites it in place. See [`TaskOutcome::refines`].
+    ///
+    /// The plugin that ran the task knows best why it failed, so its word beats
+    /// any other ending but a stop. A failed prompt may have left that same
+    /// error as the last bubble, which then becomes the ending.
     pub(crate) fn mark_finished(&mut self, outcome: TaskOutcome, text: &str) {
         if let Some((previous, bubble)) = self.finish {
             if outcome.refines(previous) {
@@ -576,17 +605,37 @@ impl Chat {
         if let Some(clock) = &mut self.clock {
             clock.stop();
         }
-        let undelivered = self.control.take().map_or(0, |control| control.len());
+        let control = self.control.take();
+        let undelivered = control.as_ref().map_or(0, |control| control.len());
         if undelivered > 0 {
             self.messages_panel.push(DisplayMessage::new(
                 DisplayRole::Error,
                 format!("{undelivered}{INBOX_DROPPED_SUFFIX}"),
             ));
         }
-        let bubble = self
-            .messages_panel
-            .push(DisplayMessage::new(outcome.role(), text.into()));
-        self.finish = Some((outcome, bubble));
+        let reported = control
+            .filter(|_| outcome != TaskOutcome::Cancelled)
+            .and_then(|control| control.failure());
+        let Some(error) = reported else {
+            let bubble = self
+                .messages_panel
+                .push(DisplayMessage::new(outcome.role(), text.into()));
+            self.finish = Some((outcome, bubble));
+            return;
+        };
+        let ending = DisplayMessage::new(DisplayRole::Error, cap_error_text(&error));
+        let panel = &mut self.messages_panel;
+        let shown = panel.last_message_text();
+        let shown = shown.strip_suffix(TRUNCATION_PREFIX).unwrap_or(shown);
+        let bubble =
+            if panel.last_message_role() == Some(&DisplayRole::Error) && error.contains(shown) {
+                let last = panel.message_count() - 1;
+                panel.replace(last, ending);
+                last
+            } else {
+                panel.push(ending)
+            };
+        self.finish = Some((TaskOutcome::Error, bubble));
     }
 
     /// Takes back an ending the turn wrote for a task that outlived it. Its
@@ -620,12 +669,7 @@ impl Chat {
     /// spinner item, a terminal status closes it, creating the row when its
     /// running call never reached the transcript.
     pub(crate) fn apply_chat_item(&mut self, item: &ChatItem) {
-        match item.status {
-            ChatItemStatus::Running => self.messages_panel.plugin_item_start(item),
-            ChatItemStatus::Done | ChatItemStatus::Failed | ChatItemStatus::Cancelled => {
-                self.messages_panel.plugin_item_finish(item);
-            }
-        }
+        self.messages_panel.upsert_plugin_item(item);
     }
 
     pub fn set_tool_turn_usage(&mut self, tool_id: &str, usage: String) {
@@ -773,6 +817,7 @@ pub fn history_to_display(
     messages: &[Message],
     tool_outputs: &HashMap<String, Arc<ToolOutput>>,
     tool_output_lines: &ToolOutputLines,
+    clock_format: ClockFormat,
 ) -> Vec<DisplayMessage> {
     let results = build_tool_results_map(messages);
     let mut display = Vec::new();
@@ -884,7 +929,7 @@ pub fn history_to_display(
                                 live_output: None,
                                 annotation,
                                 plan_path: None,
-                                timestamp: None,
+                                timestamp: tool_clock(msg, clock_format),
                                 turn_usage: None,
                                 truncated_lines,
                                 render_snapshot: None,
@@ -1008,6 +1053,14 @@ fn user_images(msg: &Message) -> Vec<ImageSource> {
         .collect()
 }
 
+/// Tool rows show the one clock the transcript draws, taken from the assistant
+/// message that made the call. An older message without a stamp draws none.
+fn tool_clock(message: &Message, format: ClockFormat) -> Option<String> {
+    let at = message.created_at?;
+    let at = Timestamp::from_millisecond(i64::try_from(at).ok()?).ok()?;
+    Some(format_timestamp(at, format))
+}
+
 fn build_tool_results_map(messages: &[Message]) -> HashMap<&str, (bool, &str)> {
     let mut map = HashMap::new();
     for msg in messages {
@@ -1038,10 +1091,12 @@ mod tests {
         TurnCompleteEvent,
     };
     use maki_config::UiConfig;
+    use maki_lua::ChatItemStatus;
     use maki_providers::{ImageMediaType, TaskAnswer, TaskEnd, TaskSettled};
     use test_case::test_case;
 
     const IMAGE_DATA: &str = "dGVzdA==";
+    const SAID_AT_MS: u64 = 1_700_003_600_000;
     const COMPACTION_SUMMARY: &str = "summary";
     const COMPACTION_THINKING: &str = "thinking";
     const COMPACTION_ERROR: &str = "compaction failed";
@@ -1087,6 +1142,7 @@ mod tests {
             ],
             &empty_outputs(),
             &ToolOutputLines::default(),
+            ClockFormat::Hour24,
         );
         assert_eq!(display.len(), 2);
         assert_eq!(display[0].role, DisplayRole::User);
@@ -1131,6 +1187,8 @@ mod tests {
             subsidised_list_cost: None,
             context_size: None,
             context_window: 0,
+            duration_ms: 0,
+            ttft_ms: None,
         })));
         let image_index = usize::from(!text.is_empty());
         assert_eq!(chat.message_count(), image_index + 1);
@@ -1150,6 +1208,7 @@ mod tests {
             id: id.into(),
             tool: tool.into(),
             summary: String::new(),
+            compact_header: None,
             annotation: None,
             input: None,
             raw_input: None,
@@ -1250,7 +1309,13 @@ mod tests {
             ..Default::default()
         }];
         assert!(
-            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default()).is_empty()
+            history_to_display(
+                &msgs,
+                &empty_outputs(),
+                &ToolOutputLines::default(),
+                ClockFormat::Hour24
+            )
+            .is_empty()
         );
     }
 
@@ -1258,7 +1323,12 @@ mod tests {
     #[test_case(Message::context_update("<context-update>Date is now tomorrow.</context-update>".into(), Default::default()) ; "context_update")]
     fn history_hides_host_messages_but_keeps_the_prompt(host: Message) {
         let msgs = vec![host, Message::user(USER_TEXT.into())];
-        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default());
+        let display = history_to_display(
+            &msgs,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
         let shown: Vec<(DisplayRole, &str)> = display
             .iter()
             .map(|d| (d.role.clone(), d.text.as_str()))
@@ -1281,7 +1351,12 @@ mod tests {
         let saved = serde_json::to_string(&[observation, next]).unwrap();
         let restored: Vec<Message> = serde_json::from_str(&saved).unwrap();
 
-        let display = history_to_display(&restored, &empty_outputs(), &ToolOutputLines::default());
+        let display = history_to_display(
+            &restored,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
 
         let shown: Vec<(DisplayRole, &str)> = display
             .iter()
@@ -1314,6 +1389,7 @@ mod tests {
             &[observation],
             &empty_outputs(),
             &ToolOutputLines::default(),
+            ClockFormat::Hour24,
         );
 
         assert_eq!(
@@ -1346,6 +1422,72 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn a_restored_tool_row_keeps_its_callers_stamp() {
+        let mut msgs = tool_use_pair(
+            "bash",
+            serde_json::json!({"command": "ls"}),
+            "output",
+            false,
+        );
+        msgs[0].created_at = Some(SAID_AT_MS);
+        let older = tool_use_pair(
+            "bash",
+            serde_json::json!({"command": "pwd"}),
+            "older",
+            false,
+        );
+
+        let display = history_to_display(
+            &[
+                msgs[0].clone(),
+                msgs[1].clone(),
+                older[0].clone(),
+                older[1].clone(),
+            ],
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
+
+        let said = tool_clock(&msgs[0], ClockFormat::Hour24);
+        assert_eq!(display[0].timestamp, said);
+        assert_eq!(display[1].timestamp, None, "an unstamped call has no clock");
+    }
+
+    #[test]
+    fn a_restored_tool_header_shows_its_callers_stamp() {
+        let mut msgs = tool_use_pair(
+            "bash",
+            serde_json::json!({"command": "ls"}),
+            "output",
+            false,
+        );
+        msgs[0].created_at = Some(SAID_AT_MS);
+        let display = history_to_display(
+            &msgs,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
+        let mut chat = chat();
+        chat.load_messages(display);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| chat.view(frame, frame.area(), false, true, &[]))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        let said = tool_clock(&msgs[0], ClockFormat::Hour24).unwrap();
+        assert!(screen.contains(&said), "{screen:?}");
+    }
+
     #[test_case(false, ToolStatus::Success ; "success")]
     #[test_case(true,  ToolStatus::Error   ; "error")]
     fn history_tool_result_status(is_error: bool, expected: ToolStatus) {
@@ -1355,7 +1497,12 @@ mod tests {
             "output",
             is_error,
         );
-        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default());
+        let display = history_to_display(
+            &msgs,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
         assert_eq!(display.len(), 1);
         assert!(matches!(&display[0].role, DisplayRole::Tool(t) if t.status == expected));
     }
@@ -1387,7 +1534,12 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default());
+        let display = history_to_display(
+            &msgs,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
         assert_eq!(display.len(), 4);
         assert_eq!(display[0].role, DisplayRole::User);
         assert_eq!(display[1].role, DisplayRole::Assistant);
@@ -1435,7 +1587,12 @@ mod tests {
             let discriminant = std::mem::discriminant(&output);
             let msgs = tool_use_pair(tool_name, input_json, "ok", false);
             let outputs = HashMap::from([("t1".into(), Arc::new(output))]);
-            let display = history_to_display(&msgs, &outputs, &ToolOutputLines::default());
+            let display = history_to_display(
+                &msgs,
+                &outputs,
+                &ToolOutputLines::default(),
+                ClockFormat::Hour24,
+            );
             assert_eq!(
                 std::mem::discriminant(display[0].tool_output.as_deref().unwrap()),
                 discriminant,
@@ -1458,7 +1615,12 @@ mod tests {
             false,
         );
         let outputs = HashMap::from([("t1".into(), Arc::new(write_output))]);
-        let display = history_to_display(&msgs, &outputs, &ToolOutputLines::default());
+        let display = history_to_display(
+            &msgs,
+            &outputs,
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
         assert!(display[0].annotation.is_some());
     }
 
@@ -1472,7 +1634,12 @@ mod tests {
             &joined,
             false,
         );
-        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default());
+        let display = history_to_display(
+            &msgs,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
         let line_count = display[0].text.lines().count();
         assert!(
             line_count < long_output.len(),
@@ -1488,7 +1655,12 @@ mod tests {
             "1: fn main() {}",
             false,
         );
-        let display = history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default());
+        let display = history_to_display(
+            &msgs,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
         assert!(matches!(
             display[0].tool_output.as_deref(),
             Some(ToolOutput::Plain(_))
@@ -1515,7 +1687,12 @@ mod tests {
             ],
             ..Default::default()
         }];
-        let display = history_to_display(&msgs, &HashMap::new(), &ToolOutputLines::default());
+        let display = history_to_display(
+            &msgs,
+            &HashMap::new(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
         assert_eq!(display.len(), 2);
         assert_eq!(display[0].role, role);
         assert_eq!(display[0].text, "reasoning");
@@ -1569,7 +1746,7 @@ mod tests {
         let outputs = HashMap::from([("t1".to_owned(), Arc::new(edit_output("a")))]);
         let tol = ToolOutputLines::default();
         let restorable = |outputs| {
-            history_to_display(&msgs, outputs, &tol)
+            history_to_display(&msgs, outputs, &tol, ClockFormat::Hour24)
                 .iter()
                 .filter_map(|msg| restore_item_for(msg, tol, RESTORE_THEME_GEN))
                 .count()

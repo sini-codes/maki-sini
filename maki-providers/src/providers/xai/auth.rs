@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use maki_storage::StateDir;
 use maki_storage::auth::{OAuthTokens, delete_tokens, load_tokens, now_millis, save_tokens};
-use reqwest::Client;
 use serde::Deserialize;
 use tokio::time::sleep;
 use tracing::{debug, error, warn};
@@ -14,13 +13,10 @@ use tracing::{debug, error, warn};
 use crate::AgentError;
 use crate::providers::managed_auth::OAuthFlow;
 use crate::providers::oauth_loopback::{self, LoginMethod, Loopback};
-use crate::providers::{
-    KeyPool, ResolvedAuth, UNAUTHORIZED_STATUS, client_builder, status_and_text, urlenc,
-};
+use crate::providers::{KeyPool, ResolvedAuth, UNAUTHORIZED_STATUS, status_and_text, urlenc};
 
 use super::catalog;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TOKEN_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_TIMEOUT: Duration = Duration::from_secs(300);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
@@ -90,16 +86,6 @@ struct DeviceTokenError {
     interval: Option<u64>,
 }
 
-pub(super) fn http_client(timeout: Duration) -> Result<Client, AgentError> {
-    client_builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(timeout)
-        .build()
-        .map_err(|e| AgentError::Config {
-            message: format!("http client: {e}"),
-        })
-}
-
 fn oauth_form_headers() -> Vec<(&'static str, String)> {
     vec![
         ("content-type", "application/x-www-form-urlencoded".into()),
@@ -115,7 +101,7 @@ async fn post_form(url: &str, body: &str, timeout: Duration) -> Result<(u16, Str
             message: "refusing to send xAI credentials to an untrusted endpoint".into(),
         });
     }
-    let client = http_client(timeout)?;
+    let client = oauth_loopback::side_client(timeout)?;
     let mut builder = client.post(url);
     for (key, value) in oauth_form_headers() {
         builder = builder.header(key, value);
@@ -216,7 +202,7 @@ pub fn resolve(dir: &StateDir) -> Result<(ResolvedAuth, Option<OAuthTokens>), Ag
         return Ok((ResolvedAuth::bearer(PROVIDER, pool.current())?, None));
     }
 
-    Err(AgentError::Config {
+    Err(AgentError::NotConfigured {
         message: NOT_AUTHENTICATED.into(),
     })
 }
@@ -262,7 +248,7 @@ pub fn logout(dir: &StateDir) -> Result<(), AgentError> {
 async fn finish_login(dir: &StateDir, tokens: OAuthTokens) -> Result<(), AgentError> {
     save_tokens(dir, PROVIDER, &tokens)?;
     println!("Authenticated successfully.");
-    match catalog::refresh(&tokens.access).await {
+    match catalog::list_models(&tokens.access, true).await {
         Ok(models) => {
             println!("Loaded {} models from your xAI catalog.", models.len());
         }
@@ -468,13 +454,11 @@ async fn browser_login() -> Result<OAuthTokens, AgentError> {
     );
 
     println!("Open this URL in your browser:\n\n  {authorize_url}\n");
-    if let Err(e) = crate::open_url(&authorize_url) {
-        warn!(error = %e, "failed to open browser");
-    }
+    oauth_loopback::open_login_page(&redirect_uri, &state, &authorize_url);
     println!("Waiting for xAI OAuth callback on {redirect_uri}...");
     println!("If the redirect cannot reach this process, paste the complete redirect URL below.");
 
-    let callback = server.wait(&state).await?;
+    let callback = server.wait(&state, &authorize_url).await?;
     if let Some(error) = callback.error {
         return Err(AgentError::Config {
             message: format!("xAI authorization failed: {error}"),

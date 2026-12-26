@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 Remove stored OAuth credentials for an MCP server
 
-Usage: maki mcp logout <SERVER>
+Usage: maki-sini mcp logout <SERVER>
 
 Arguments:
   <SERVER>

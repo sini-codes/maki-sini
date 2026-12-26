@@ -2,6 +2,7 @@ local FIELD_TRUNCATE_THRESHOLD = 8
 local LINE_WRAP_THRESHOLD = 120
 local MAX_INT = math.maxinteger or (2 ^ 53)
 local PARSE_ERROR_NOTE = "[no entries: file has syntax errors - use the read tool instead]"
+local NO_ENTRIES_NOTE = "[no entries: nothing to index in this file - use the read tool instead]"
 local LANGUAGES_SLOT = "index.languages"
 local UNSUPPORTED_FMT =
   "Unsupported file type: %s. Use the read tool instead. More types: https://maki.sh/docs/language-packs/"
@@ -64,6 +65,20 @@ local EXT_TO_LANG = {
   json = "json",
 }
 
+local FILENAME_TO_LANG = {
+  [".bash_aliases"] = "bash",
+  [".bash_login"] = "bash",
+  [".bash_logout"] = "bash",
+  [".bash_profile"] = "bash",
+  [".bashrc"] = "bash",
+  [".profile"] = "bash",
+  [".zlogin"] = "bash",
+  [".zlogout"] = "bash",
+  [".zprofile"] = "bash",
+  [".zshenv"] = "bash",
+  [".zshrc"] = "bash",
+}
+
 -- JavaScript goes through the TSX grammar because that grammar is a superset
 -- of JavaScript and handles JSX. The one thing it gives up is the `<T>expr`
 -- type assertion, and that is TypeScript only, so a .js file never has one.
@@ -85,9 +100,19 @@ local function line_start(node)
   return row + 1
 end
 
+-- Some nodes, such as a C `#define`, take their newline and so end at
+-- column 0 of the next line. That line is not part of them.
+local function last_line(first_row, last_row, last_col)
+  if last_col == 0 and last_row > first_row then
+    return last_row
+  end
+  return last_row + 1
+end
+
 local function line_end(node)
-  local row = node:end_()
-  return row + 1
+  local first_row = node:start()
+  local last_row, last_col = node:end_()
+  return last_line(first_row, last_row, last_col)
 end
 
 local function format_range(s, e)
@@ -693,9 +718,10 @@ local KIND_SECTION = {
   constant = SECTION.Constant,
   module = SECTION.Module,
   macro = SECTION.Macro,
+  variable = SECTION.Constant,
 }
 local MEMBER = { method = true, field = true, variant = true }
-local CONTAINER = { type = true, trait = true, impl = true, class = true, routine = true }
+local CONTAINER = { type = true, trait = true, impl = true, class = true, routine = true, variable = true }
 local DEFINITION_PREFIX = "definition."
 local IMPORT = "import"
 local IMPORT_PATH = "path"
@@ -728,9 +754,9 @@ local TOP_LEVEL = { max_start_depth = 1 }
 -- Every method call on a node finds it in the tree again, so one call fetches
 -- all that the engine needs to know about where {node} is, onto {item}.
 local function locate(item, node)
-  local first_row, _, first, last_row, _, last = node:range(true)
+  local first_row, _, first, last_row, last_col, last = node:range(true)
   item.first, item.last = first, last
-  item.line_start, item.line_end = first_row + 1, last_row + 1
+  item.line_start, item.line_end = first_row + 1, last_line(first_row, last_row, last_col)
 end
 
 local function by_first(a, b)
@@ -1067,6 +1093,7 @@ local function default_extract(lang, source, root)
     else
       if is_test and is_test(child, source, attrs) then
         test_lines[#test_lines + 1] = line_start(child)
+        test_lines[#test_lines + 1] = line_end(child)
       else
         for i, entry in ipairs(extracted) do
           if entry.shows_attrs then
@@ -1157,7 +1184,7 @@ local function file_of(path)
 end
 
 local function default_languages(file)
-  return { spec_for(EXT_TO_LANG[file.ext]) }
+  return { spec_for(FILENAME_TO_LANG[file.name] or EXT_TO_LANG[file.ext]) }
 end
 
 -- Asks the {languages} chain what can index {path}. Every layer returns a
@@ -1260,7 +1287,8 @@ end
 -- Picks the first item that indexes a tree with no syntax error, or else the
 -- first that indexes at all. That way an extension two languages share goes
 -- to the one that understands the file. A broken item only loses its turn,
--- and its error shows only when no item works.
+-- and its error shows only when no item works. An empty skeleton reads as an
+-- empty file, so a note takes its place.
 local function index_specs(source, items)
   local trees, errors = {}, {}
   local dirty
@@ -1269,7 +1297,7 @@ local function index_specs(source, items)
     if not ok then
       errors[#errors + 1] = tostring(skeleton)
     elseif not has_error then
-      return skeleton, meta
+      return skeleton == "" and NO_ENTRIES_NOTE .. "\n" or skeleton, meta
     elseif not dirty then
       dirty = { skeleton = skeleton, meta = meta }
     end
@@ -1277,8 +1305,6 @@ local function index_specs(source, items)
   if not dirty then
     return nil, table.concat(errors, "\n")
   end
-  -- An empty skeleton reads as "this file declares nothing", and that is the
-  -- wrong story to tell when the parser choked on the file instead.
   if dirty.skeleton == "" then
     return PARSE_ERROR_NOTE .. "\n", dirty.meta
   end
@@ -1294,9 +1320,12 @@ local function index_source(source, lang_name)
 end
 
 -- A Makefile or Dockerfile has no extension, so the highlighter goes by the
--- whole filename.
+-- whole filename. It also knows `.bashrc` by its whole name, not as `bashrc`.
 local function highlight_ext(path)
   local file = file_of(path)
+  if FILENAME_TO_LANG[file.name] then
+    return file.name
+  end
   return file.ext or file.name
 end
 
@@ -1311,6 +1340,7 @@ return {
   EXT_TO_LANG = EXT_TO_LANG,
   TRUNCATED_SUFFIX = TRUNCATED_SUFFIX,
   PARSE_ERROR_NOTE = PARSE_ERROR_NOTE,
+  NO_ENTRIES_NOTE = NO_ENTRIES_NOTE,
   LANGUAGES_SLOT = LANGUAGES_SLOT,
   SPEC_VERSION = SPEC_VERSION,
   NO_EXTENSION = NO_EXTENSION,

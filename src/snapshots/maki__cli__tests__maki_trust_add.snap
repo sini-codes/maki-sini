@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 Trust a project to load automatic shared .maki configuration
 
-Usage: maki trust add [OPTIONS] [PATH]
+Usage: maki-sini trust add [OPTIONS] [PATH]
 
 Arguments:
   [PATH]

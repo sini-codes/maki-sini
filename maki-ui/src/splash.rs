@@ -1,23 +1,21 @@
 use crate::components::keybindings::key;
 use crate::repaint::{Cadence, Dirty};
+use crate::terminal::ctrl_h_is_backspace;
 use crate::theme::{self, lerp_u8};
 use crate::update;
 use maki_lua::LuaCommandInfo;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::time::Instant;
 
 const LOGO: &str = "maki";
 const TAGLINE: &str = "the efficient coder";
 const UPDATE_HINT: &str = " run maki update to get v";
-const HELP_SEGMENTS: &[(&str, bool)] = &[
-    (key::HELP.label, true),
-    (" help", false),
-    (" · ", false),
-    ("/help", true),
-    (" in chat", false),
-];
+const HELP_KEY_SEGMENTS: &[(&str, bool)] =
+    &[(key::HELP.label, true), (" help", false), (" · ", false)];
+const HELP_COMMAND_SEGMENTS: &[(&str, bool)] = &[("/help", true), (" in chat", false)];
 
 /// Label, description, and the plugin command the tip relies on. When that
 /// plugin is turned off, the tip would point at nothing, so we skip it.
@@ -44,7 +42,6 @@ const TIPS: &[Tip] = &[
         "to write your prompt in $EDITOR",
         None,
     ),
-    ("Tab", "to toggle plan mode", None),
     ("Esc Esc", "to rewind to an earlier prompt", None),
     ("!cmd", "to run a shell command and share its output", None),
     (
@@ -111,16 +108,14 @@ const ACCENT_ALPHA: f32 = 0.75;
 /// The same, for secondary text that should recede.
 const MUTED_ALPHA: f32 = 0.5;
 const VERSION_ALPHA: f32 = 0.4;
+const TAGLINE_ALPHA: f32 = 0.75;
 /// Peak brightness of the logo, which never reaches the full accent color.
 const LOGO_ALPHA: f32 = 0.85;
 /// The logo's blue channel is nudged up so it reads slightly cooler than the
 /// raw accent.
 const LOGO_BLUE_LIFT: u8 = 15;
 
-const INV_TAU: f32 = 1.0 / std::f32::consts::TAU;
-const TAU: f32 = std::f32::consts::TAU;
-const PI: f32 = std::f32::consts::PI;
-const FRAC_PI_2: f32 = std::f32::consts::FRAC_PI_2;
+const INV_TAU: f32 = 1.0 / TAU;
 const BHASKARA_B: f32 = 4.0 / (PI * PI);
 
 #[inline(always)]
@@ -263,7 +258,7 @@ impl Splash {
             self.render_field(area, buf, t + self.field_offset, fade, accent);
         }
         self.render_logo(area, buf, t, fade, top_y, accent);
-        render_centered_faded(area, buf, fade, 0.75, tag_y, TAGLINE);
+        render_tagline(area, buf, fade, tag_y);
         self.render_help(area, buf, fade, help_y, accent);
         self.render_tip(area, buf, fade, tip_y, accent, lua_commands);
         render_version(area, buf, fade, area.y, self.latest_version);
@@ -272,9 +267,6 @@ impl Splash {
     fn render_field(&self, area: Rect, buf: &mut Buffer, t: f32, fade: f32, accent: Color) {
         let w = area.width as usize;
         let h = area.height as usize;
-        if w == 0 || h == 0 {
-            return;
-        }
         let inv_w = 1.0 / w as f32;
         let inv_h = 1.0 / h as f32;
 
@@ -420,9 +412,6 @@ impl Splash {
 
         for (col, ch) in LOGO.chars().enumerate() {
             let x = logo_x + col as u16;
-            if x >= area.x + area.width || top_y >= area.y + area.height {
-                continue;
-            }
             if let Some(cell) = buf.cell_mut((x, top_y)) {
                 cell.set_char(ch).set_style(style);
             }
@@ -430,18 +419,19 @@ impl Splash {
     }
 
     fn render_help(&self, area: Rect, buf: &mut Buffer, fade: f32, help_y: u16, accent: Color) {
-        if help_y >= area.y + area.height {
-            return;
-        }
-
         let theme = theme::current();
         let bg = theme.background;
 
-        let total_width: u16 = HELP_SEGMENTS.iter().map(|(s, _)| s.len() as u16).sum();
+        let key_segments: &[(&str, bool)] = if ctrl_h_is_backspace() {
+            &[]
+        } else {
+            HELP_KEY_SEGMENTS
+        };
+        let help = key_segments.iter().chain(HELP_COMMAND_SEGMENTS);
+        let total_width: u16 = help.clone().map(|(s, _)| s.len() as u16).sum();
         let x_start = centred_x(area, total_width);
 
-        let segments: Vec<_> = HELP_SEGMENTS
-            .iter()
+        let segments: Vec<_> = help
             .map(|&(text, highlighted)| {
                 let (target, alpha) = if highlighted {
                     (accent, ACCENT_ALPHA)
@@ -505,9 +495,6 @@ fn pick_tip(seed: usize, lua_commands: &[LuaCommandInfo]) -> Option<&'static Tip
 }
 
 fn render_version(area: Rect, buf: &mut Buffer, fade: f32, y: u16, new_version: Option<&str>) {
-    if y >= area.y + area.height {
-        return;
-    }
     let theme = theme::current();
     let bg = theme.background;
     let text = match new_version {
@@ -519,22 +506,11 @@ fn render_version(area: Rect, buf: &mut Buffer, fade: f32, y: u16, new_version: 
     render_segments(area, buf, y, x_start, &[(&text, style)]);
 }
 
-fn render_centered_faded(
-    area: Rect,
-    buf: &mut Buffer,
-    fade: f32,
-    intensity: f32,
-    y: u16,
-    text: &str,
-) {
-    if y >= area.y + area.height {
-        return;
-    }
+fn render_tagline(area: Rect, buf: &mut Buffer, fade: f32, y: u16) {
     let theme = theme::current();
-    let bg = theme.background;
-    let style = faded_style(theme.foreground, bg, intensity * fade);
-    let x_start = centred_x(area, text.chars().count() as u16);
-    render_segments(area, buf, y, x_start, &[(text, style)]);
+    let style = faded_style(theme.foreground, theme.background, TAGLINE_ALPHA * fade);
+    let x_start = centred_x(area, TAGLINE.len() as u16);
+    render_segments(area, buf, y, x_start, &[(TAGLINE, style)]);
 }
 
 /// A palette color cannot blend, so use the muted color and no DIM.

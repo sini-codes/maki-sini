@@ -3,10 +3,12 @@ mod issuer_fallback;
 pub mod manual;
 mod store;
 
+use std::collections::BTreeMap;
 use std::future::pending;
 use std::path::Path;
 use std::time::Duration;
 
+use maki_providers::browser::{LOGIN_PAGE_HINT, login_start_url};
 use maki_storage::auth::{McpAuthData, load_mcp_auth_async, save_mcp_auth};
 use maki_storage::{StateDir, blocking};
 use reqwest::Client;
@@ -254,6 +256,7 @@ async fn login(
         callback_path,
         callback_hostname,
         callback_scheme,
+        auth_params,
     } = static_client;
     let callback = CallbackServer::bind(
         callback_port,
@@ -297,7 +300,7 @@ async fn login(
     };
     manager.configure_client(client_config(&record))?;
 
-    let auth_url = manager.get_authorization_url(&scopes).await?;
+    let auth_url = with_auth_params(manager.get_authorization_url(&scopes).await?, &auth_params);
     let state = query_param(&auth_url, STATE_PARAM)
         .ok_or_else(|| OAuthError::Other("authorization URL carries no state".into()))?;
     // rmcp keeps the resource it discovered to itself, so it's read off the URL.
@@ -332,12 +335,14 @@ async fn wait_for_code(
     callback_scheme: CallbackScheme,
 ) -> Result<CallbackResult, String> {
     let redirect_uri = callback.redirect_uri();
-    let wait_callback = callback.wait_for_callback(state);
-    let launch_failure = browser_launch_failure(auth_url);
+    let start_url = login_start_url(&redirect_uri, state, auth_url);
+    let wait_callback = callback.wait_for_callback(state, auth_url);
+    let launch_failure = browser_launch_failure(&start_url);
     let code = async {
         match interaction {
             Interaction::Cli => {
                 eprintln!("\nOpen this URL in your browser:\n\n  {auth_url}\n");
+                eprintln!("{LOGIN_PAGE_HINT}");
                 eprintln!("Waiting for callback on {redirect_uri}...");
                 if callback_scheme == CallbackScheme::Https {
                     eprintln!(
@@ -372,12 +377,12 @@ async fn wait_for_code(
 /// Resolves with the reason once the browser could not be opened, and never
 /// when it could. The browser helper waits for the launcher, and xdg-open can wait
 /// for the browser, so it runs on the blocking pool next to the callback wait.
-async fn browser_launch_failure(auth_url: &str) -> String {
+async fn browser_launch_failure(url: &str) -> String {
     if is_headless() || maki_providers::browser::browser_env_uses_tty() {
         return "no display to open a browser".into();
     }
-    let auth_url = auth_url.to_owned();
-    match blocking(move || maki_providers::open_url(&auth_url)).await {
+    let url = url.to_owned();
+    match blocking(move || maki_providers::open_url(&url)).await {
         Ok(()) => pending().await,
         Err(e) => format!("failed to open browser: {e}"),
     }
@@ -409,6 +414,17 @@ fn can_reuse_client(record: &McpAuthData, redirect_uri: &str) -> bool {
         && (record.client_secret.is_none() || record.client_secret_expires_at.is_some())
 }
 
+fn with_auth_params(auth_url: String, params: &BTreeMap<String, String>) -> String {
+    if params.is_empty() {
+        return auth_url;
+    }
+    let Ok(mut url) = Url::parse(&auth_url) else {
+        return auth_url;
+    };
+    url.query_pairs_mut().extend_pairs(params);
+    url.into()
+}
+
 fn query_param(url: &str, key: &str) -> Option<String> {
     Url::parse(url)
         .ok()?
@@ -421,6 +437,23 @@ fn query_param(url: &str, key: &str) -> Option<String> {
 mod tests {
     use super::*;
     use test_case::test_case;
+
+    #[test_case(&[("access_type", "offline"), ("prompt", "consent")], Some("offline"), Some("consent") ; "appended")]
+    #[test_case(&[],                                                  None,            None            ; "none_configured")]
+    fn auth_params_reach_the_authorization_url(
+        params: &[(&str, &str)],
+        access_type: Option<&str>,
+        prompt: Option<&str>,
+    ) {
+        let params = params
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let url = with_auth_params("https://auth.example.com/authorize?state=s".into(), &params);
+        assert_eq!(query_param(&url, "access_type").as_deref(), access_type);
+        assert_eq!(query_param(&url, "prompt").as_deref(), prompt);
+        assert_eq!(query_param(&url, STATE_PARAM).as_deref(), Some("s"));
+    }
 
     const PINNED: &str = "https://auth.example.com/token";
     const MOVED: &str = "https://evil.example.com/token";

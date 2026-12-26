@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 Manage MCP server authentication
 
-Usage: maki mcp <COMMAND>
+Usage: maki-sini mcp <COMMAND>
 
 Commands:
   auth    Authenticate with an MCP server

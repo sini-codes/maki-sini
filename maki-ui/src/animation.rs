@@ -118,9 +118,8 @@ impl Typewriter {
         &self.buffer
     }
 
-    pub fn clear(&mut self) {
-        self.buffer.clear();
-        self.reset_anim();
+    pub fn ms_per_char(&self) -> u64 {
+        self.ms_per_char
     }
 
     pub fn take_all(&mut self) -> String {
@@ -128,8 +127,7 @@ impl Typewriter {
         mem::take(&mut self.buffer)
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_buffer(&mut self, text: &str) {
+    pub fn set_buffer(&mut self, text: &str) {
         self.buffer = text.into();
         let len = self.buffer.chars().count();
         self.visible_len = len;
@@ -152,22 +150,6 @@ impl Typewriter {
                 .map_or(self.buffer.len(), |(i, _)| self.visible_byte_offset + i);
         }
         self.visible_len = new_len;
-    }
-}
-
-impl PartialEq<&str> for Typewriter {
-    fn eq(&self, other: &&str) -> bool {
-        self.buffer == *other
-    }
-}
-
-impl std::fmt::Debug for Typewriter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Typewriter")
-            .field("buffer", &self.buffer)
-            .field("visible_len", &self.visible_len)
-            .field("anim_target", &self.anim_target)
-            .finish()
     }
 }
 
@@ -271,14 +253,8 @@ mod tests {
     }
 
     #[test]
-    fn clear_and_take_all_reset_byte_offset() {
+    fn take_all_resets_byte_offset() {
         let mut tw = Typewriter::with_speed(0);
-
-        tw.push("🔥🔥🔥");
-        assert_eq!(tw.visible(), "🔥🔥🔥");
-        tw.clear();
-        assert!(tw.is_empty());
-        assert_eq!(tw.visible(), "");
 
         tw.push("日本語");
         assert_eq!(tw.visible(), "日本語");
@@ -300,21 +276,13 @@ mod tests {
     }
 
     #[test]
-    fn repeated_clear_push_cycles() {
+    fn repeated_take_all_push_cycles() {
         let mut tw = Typewriter::with_speed(0);
         for _ in 0..3 {
             tw.push("🎵test🎵");
             assert_eq!(tw.visible(), "🎵test🎵");
-            tw.clear();
+            tw.take_all();
             assert_eq!(tw.visible(), "");
         }
-    }
-
-    #[test]
-    fn partial_eq_compares_full_buffer() {
-        let mut tw = Typewriter::new();
-        tw.push("hello world, this is enough text");
-        assert_eq!(tw, "hello world, this is enough text");
-        assert_eq!(tw.visible(), "");
     }
 }

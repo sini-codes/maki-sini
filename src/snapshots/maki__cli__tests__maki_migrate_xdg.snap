@@ -4,7 +4,7 @@ expression: command.render_long_help()
 ---
 Move ~/.maki/ to the XDG directories (maki also does this on startup)
 
-Usage: maki migrate xdg
+Usage: maki-sini migrate xdg
 
 Options:
   -h, --help

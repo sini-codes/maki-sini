@@ -324,6 +324,8 @@ mod tests {
             subsidised_list_cost: None,
             context_size: None,
             context_window: 0,
+            duration_ms: 0,
+            ttft_ms: None,
         }))
     }
 
@@ -401,7 +403,7 @@ mod tests {
         assert!(answered.before.is_empty(), "{ONCE}");
         assert!(answered.after.is_empty());
 
-        control.report(Ok(ANSWER.into()));
+        control.report(Ok(ANSWER.into()), None);
         let [(NOTIFICATION, ended)] = &wire(tasks.observe(&closed(TASK_ID)).after)[..] else {
             panic!("a closed transcript ends the task");
         };
@@ -470,7 +472,7 @@ mod tests {
             control.end(reason);
         }
         if let Some(result) = result {
-            control.report(result);
+            control.report(result, None);
         }
         assert_eq!(verdict(&control).0, status);
     }

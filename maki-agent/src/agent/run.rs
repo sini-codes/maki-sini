@@ -40,7 +40,13 @@ use maki_storage::id::SessionRef;
 const MAX_REAUTH_ATTEMPTS: u32 = 2;
 const MAX_OVERFLOW_RECOVERIES: u32 = 1;
 const NUDGE_PROMPT: &str = "You just executed tool calls but returned an empty response. Please process the tool results above and continue with the task.";
+const CONTINUE_PROMPT: &str =
+    "Your previous response was cut off at the output limit. Continue from where you left off.";
+/// A model that stalls once often stalls again on the retry, so it gets
+/// plenty of chances before the turn ends empty handed.
 const MAX_NUDGES: u32 = 20;
+const REFUSAL_NOTICE: &str = "The model declined to answer. It will likely decline again while that message is in the conversation: rewind to before it (Esc Esc) or switch models.";
+/// Counted over non-padding messages.
 const RECENT_TOOL_WINDOW: usize = 5;
 const USER_INTERRUPT_TAG: &str = "user-interrupt";
 const USER_INTERRUPT_NOTE: &str =
@@ -142,6 +148,8 @@ pub struct Agent<'h> {
     cancel: CancelToken,
     ledger: Arc<RunLedger>,
     num_turns: u32,
+    /// Turns in a row that ended at the output cap.
+    cut_turns: u32,
     recent_calls: RecentCalls,
     auto_compact: bool,
     loaded_instructions: LoadedInstructions,
@@ -191,6 +199,7 @@ impl<'h> Agent<'h> {
             cancel: CancelToken::none(),
             ledger: params.ledger,
             num_turns: 0,
+            cut_turns: 0,
             recent_calls: RecentCalls::new(),
             auto_compact: compaction::auto_compact_enabled(),
             loaded_instructions: LoadedInstructions::new(),
@@ -654,7 +663,7 @@ impl<'h> Agent<'h> {
             .history
             .as_slice()
             .last()
-            .is_some_and(|m| matches!(m.role, Role::Assistant));
+            .is_some_and(|m| matches!(m.role, Role::Assistant) || is_continue_prompt(m));
         if !continues_answer {
             self.tell_changes();
         }
@@ -669,7 +678,7 @@ impl<'h> Agent<'h> {
         let Some((system, tools)) = self.history.request_prefix() else {
             return Err(no_frame());
         };
-        let response = match stream_with_retry(
+        let (mut response, duration_ms, ttft_ms) = match stream_with_retry(
             StreamRequest {
                 provider: &*self.provider,
                 model: &self.model,
@@ -691,9 +700,12 @@ impl<'h> Agent<'h> {
                 self.reauth_attempts = 0;
                 self.overflow_recoveries = 0;
                 accept_sent_images(&self.model, self.history.as_slice());
-                self.history
-                    .note_sent(self.opts, answered.output_budget, answered.sent_at);
-                answered.response
+                self.history.note_sent(
+                    self.opts,
+                    answered.output_budget,
+                    answered.sent_at.into_std(),
+                );
+                (answered.response, answered.duration_ms, answered.ttft_ms)
             }
             Err(StreamError::Cancelled { streamed }) => {
                 let streamed = streamed.trim_end();
@@ -729,8 +741,16 @@ impl<'h> Agent<'h> {
         self.num_turns += 1;
         self.note_input_transformations(&response.input_transformations);
 
-        let has_tools = response.message.has_tool_calls();
         let stop_reason = response.stop_reason;
+        let cut = stop_reason == Some(StopReason::MaxTokens);
+        self.cut_turns = if cut { self.cut_turns + 1 } else { 0 };
+        let refused = stop_reason == Some(StopReason::Refusal);
+        if refused {
+            // What came before the refusal is void, and a tool call in it
+            // must not run.
+            response.message.content.clear();
+        }
+        let has_tools = response.message.has_tool_calls();
         info!(
             input_tokens = response.usage.input,
             output_tokens = response.usage.output,
@@ -744,7 +764,7 @@ impl<'h> Agent<'h> {
         );
 
         // The gauge already took the provider's own count inside the stream.
-        self.emit_turn_complete(&response)?;
+        self.emit_turn_complete(&response, duration_ms, ttft_ms)?;
 
         if has_tools {
             let history_len_before = self.history.len();
@@ -752,19 +772,27 @@ impl<'h> Agent<'h> {
             self.gauge
                 .append(&self.history.as_slice()[history_len_before..]);
         } else {
-            if response.message.first_text_content().is_some() {
+            if refused {
+                warn!(model = %self.model.id, self.num_turns, "model refused to answer");
+                self.history.push(Message::empty_marker());
+                self.event_tx.send(AgentEvent::Notice {
+                    text: REFUSAL_NOTICE.into(),
+                })?;
+            } else if response.message.first_text_content().is_some() {
                 self.history.push(response.message);
             } else if self.recover_stalled_turn()? {
                 return Ok(TurnOutcome::Continue);
             }
 
-            if stop_reason == Some(StopReason::MaxTokens)
-                && self.num_turns <= self.config.max_continuation_turns
-            {
+            if cut && self.cut_turns <= self.config.max_continuation_turns {
                 warn!(
                     self.num_turns,
-                    "response truncated (max_tokens), re-prompting"
+                    self.cut_turns, "response truncated (max_tokens), re-prompting"
                 );
+                if !self.turns_exhausted() && !self.ledger.exhausted() {
+                    self.history
+                        .push(Message::synthetic(CONTINUE_PROMPT.into()));
+                }
                 return Ok(TurnOutcome::Continue);
             }
         }
@@ -820,6 +848,7 @@ impl<'h> Agent<'h> {
         self.overflow_recoveries += 1;
         warn!(
             context_size = self.gauge.size(),
+            error = %err,
             "prompt overflowed below the compaction threshold"
         );
         self.compact_now(CompactTrigger::Overflow).await?;
@@ -892,8 +921,16 @@ impl<'h> Agent<'h> {
         }
     }
 
-    fn emit_turn_complete(&self, response: &StreamResponse) -> Result<(), AgentError> {
+    fn emit_turn_complete(
+        &self,
+        response: &StreamResponse,
+        duration_ms: u64,
+        ttft_ms: Option<u64>,
+    ) -> Result<(), AgentError> {
         let cost = self.model.billed_cost(&response.usage, self.opts.fast);
+        let subsidised_list_cost = self
+            .model
+            .subsidised_list_cost(&response.usage, self.opts.fast);
         // The ledger banks the un-subsidised list price for every model, not
         // just subsidised ones, so `Done.list_cost` is a real total on a
         // metered run instead of the auto-compaction turns alone. The two
@@ -904,6 +941,12 @@ impl<'h> Agent<'h> {
             cost,
             self.model.list_cost(&response.usage, self.opts.fast),
         );
+        self.ledger.record(
+            &self.model.spec(),
+            response.usage,
+            cost,
+            subsidised_list_cost,
+        );
         self.event_tx
             .send(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
                 message: response.message.clone(),
@@ -911,11 +954,11 @@ impl<'h> Agent<'h> {
                 model: self.model.id.clone(),
                 provider: Arc::clone(&self.model.provider),
                 cost,
-                subsidised_list_cost: self
-                    .model
-                    .subsidised_list_cost(&response.usage, self.opts.fast),
+                subsidised_list_cost,
                 context_size: Some(self.gauge.size()),
                 context_window: self.model.context_window,
+                duration_ms,
+                ttft_ms,
             })))
     }
 
@@ -1081,7 +1124,9 @@ impl<'h> Agent<'h> {
             &self.model,
         );
         self.rollback_len = landed.lead;
-        self.carry_from = landed.lead;
+        // The kept tail is in front of the model by the next request, so it
+        // is no longer carried. Only the input no turn has answered is.
+        self.carry_from = landed.carry_from;
         // The old prefix has nothing worth keeping now, so the new prompt picks
         // up every fact told since.
         self.prompt_facts = facts;
@@ -1122,6 +1167,13 @@ impl<'h> Agent<'h> {
             }
         }
     }
+}
+
+/// True for the message that asks the model to go on with a cut answer, so
+/// the replies on both sides of it are one answer.
+pub fn is_continue_prompt(message: &Message) -> bool {
+    message.display_text.as_deref() == Some("")
+        && message.first_text_content() == Some(CONTINUE_PROMPT)
 }
 
 fn no_frame() -> AgentError {
@@ -1252,10 +1304,11 @@ mod tests {
     use tokio::sync::Mutex as AsyncMutex;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
+    use tokio::time::sleep;
 
     use super::testing::{
-        agent_params, assert_ends_with_cancel_marker, default_model, fixed_context, sync_builder,
-        text_response,
+        RESPONSE_TEXT, agent_params, assert_ends_with_cancel_marker, default_model, fixed_context,
+        sync_builder, text_response,
     };
     use super::*;
     use crate::CompactRequest;
@@ -1289,6 +1342,8 @@ mod tests {
         "TurnComplete, Done, and the compaction trigger must read one context gauge";
     const NOTICE_BODY: &str = "Background task find auth finished:\n\nok";
     const NOTICE_LINE: &str = "Background agent finished: find auth";
+    const PREFILL_MS: u64 = 200;
+    const GENERATION_MS: u64 = 20;
 
     struct MockInterruptSource {
         commands: Mutex<VecDeque<ExtractedCommand>>,
@@ -2341,6 +2396,41 @@ mod tests {
         assert_eq!(reason, expected_reason);
     }
 
+    /// The continuation limit counts cut turns in a row, so a long run is not
+    /// out of continuations by its fourth turn, and a full turn resets it.
+    /// Each retry ends with a synthetic user message so providers that reject
+    /// assistant prefill accept the request.
+    #[tokio::test]
+    async fn a_full_turn_resets_the_continuation_limit() {
+        let cut = || text_response(StopReason::MaxTokens);
+        let provider = MockProvider::new(vec![
+            cut(),
+            cut(),
+            cut(),
+            tool_call_response("glob", "t1"),
+            cut(),
+            cut(),
+            cut(),
+            text_response(StopReason::EndTurn),
+        ]);
+        let requests = Arc::clone(&provider.requests);
+        assert_eq!(run_agent(provider, None).await, (8, DoneReason::EndTurn));
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 8);
+        for retry in [1, 2, 3, 5, 6, 7] {
+            let last = requests[retry]
+                .messages
+                .last()
+                .expect("retry request should have messages");
+            assert_eq!(
+                last["role"], "user",
+                "retry turn {retry} must end with a user message"
+            );
+            assert_eq!(last["content"][0]["text"], CONTINUE_PROMPT);
+        }
+    }
+
     #[tokio::test]
     async fn requests_carry_the_configured_thinking_display() {
         let provider = Arc::new(MockProvider::new(vec![text_response(StopReason::EndTurn)]));
@@ -3238,8 +3328,51 @@ mod tests {
         assert_eq!(requests.last().unwrap().model, SWITCHED_MODEL);
     }
 
-    /// A cut-off answer is continued by sending it back last. An update after
-    /// it would get a reply instead, so the change waits for a user turn.
+    /// The switch lands between a cut answer and the rest of it. An update
+    /// after the continue prompt would get the reply instead, so the model
+    /// hears of the switch once its tool call is answered.
+    #[tokio::test]
+    async fn model_switch_is_told_after_a_cut_answer_is_continued() {
+        let mock = MockProvider::new(vec![
+            text_response(StopReason::MaxTokens),
+            tool_call_response("glob", "t1"),
+            text_response(StopReason::EndTurn),
+        ]);
+        let requests = Arc::clone(&mock.requests);
+        let provider: Arc<dyn Provider> = Arc::new(mock);
+        let mut h = Harness::new(vec![Message::user(PENDING_PROMPT.into())]);
+        let switched = ModelSlot {
+            model: Model {
+                id: SWITCHED_MODEL.into(),
+                ..h.model.clone()
+            },
+            provider: Arc::clone(&provider),
+        };
+        let (mut agent, _event_rx) = make_agent_with(provider, h.model.clone(), &mut h.history);
+        agent.context = h.world.builder();
+
+        agent.turn().await.unwrap();
+        agent.model_sync = Some(Arc::new(ArcSwap::from_pointee(switched)));
+        agent.sync_model().await;
+        agent.turn().await.unwrap();
+        agent.turn().await.unwrap();
+
+        let requests = requests.lock().unwrap();
+        let last = |request: &CapturedRequest| -> Message {
+            serde_json::from_value(request.messages.last().unwrap().clone()).unwrap()
+        };
+        assert_eq!(requests[1].model, SWITCHED_MODEL);
+        assert_eq!(
+            last(&requests[1]).first_text_content(),
+            Some(CONTINUE_PROMPT)
+        );
+        let told = last(&requests[2]);
+        assert!(told.is_context_update());
+        assert!(told.first_text_content().unwrap().contains(SWITCHED_MODEL));
+    }
+
+    /// A request that ends on an answer continues it. An update after it
+    /// would get a reply instead, so the change waits for a user turn.
     #[tokio::test]
     async fn change_waits_while_an_answer_is_continued() {
         let mut h = Harness::new(Vec::new());
@@ -3425,6 +3558,53 @@ mod tests {
         drop(agent);
 
         assert!(history.sent_prefix(&model).unwrap().opts.fast);
+    }
+
+    /// Waits, streams its reply, and waits again before it answers.
+    struct StreamingTurn;
+
+    impl Provider for StreamingTurn {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            ptx: &'a UnboundedSender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                sleep(Duration::from_millis(PREFILL_MS)).await;
+                let _ = ptx.send(ProviderEvent::TextDelta {
+                    text: RESPONSE_TEXT.into(),
+                });
+                sleep(Duration::from_millis(GENERATION_MS)).await;
+                Ok(text_response(StopReason::EndTurn))
+            })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<maki_providers::ModelInfo>, AgentError>> {
+            Box::pin(async { unimplemented!() })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn turn_complete_carries_the_response_timing() {
+        let mut history = History::new(vec![Message::user("go".into())]);
+        let (mut agent, mut event_rx) = make_agent(StreamingTurn, &mut history);
+        agent.run(default_input()).await.unwrap();
+        drop(agent);
+
+        let events = drain_events(&mut event_rx);
+        let timing = events
+            .iter()
+            .find_map(|e| match &e.event {
+                AgentEvent::TurnComplete(tc) => Some((tc.duration_ms, tc.ttft_ms)),
+                _ => None,
+            })
+            .expect("TurnComplete fires");
+        assert_eq!(timing, (PREFILL_MS + GENERATION_MS, Some(PREFILL_MS)));
     }
 
     /// `TurnComplete`, `Done` and the auto-compaction trigger all report the
@@ -3999,6 +4179,101 @@ mod tests {
         );
     }
 
+    const OVERFLOW_TAIL: &str = "the tail question";
+    const OVERFLOW_TAIL_CARRIED_MSG: &str = "the kept tail must leave the carry once it lands";
+    const OVERFLOW_TAIL_SUMMARIZED_MSG: &str = "an overflow after a kept tail must read the tail";
+    const MIXED_CARRIED_PROMPT: &str = "next";
+
+    /// An overflow right after a compaction that kept a tail must still dig
+    /// the session out: the tail is in front of the model by the next
+    /// request, so the overflow reads it and summarizes it instead of
+    /// carrying it again.
+    #[tokio::test]
+    async fn overflow_after_a_kept_tail_summarizes_the_tail() {
+        let mut history = History::new(vec![
+            Message::user("o".repeat(40)),
+            Message::user(OVERFLOW_TAIL.into()),
+        ]);
+        let provider = MockProvider::new(vec![
+            text_response(StopReason::EndTurn),
+            text_response(StopReason::EndTurn),
+        ]);
+        let requests = Arc::clone(&provider.requests);
+        let (mut agent, _event_rx) = make_agent(provider, &mut history);
+        agent.config.compaction_keep_recent = 4;
+        agent.carry_from = agent.history.len();
+
+        agent
+            .compact_now(CompactTrigger::Manual(None))
+            .await
+            .unwrap();
+
+        // The budget covers the tail question, so it is kept and not carried.
+        // Nothing is carried, so the resume lands after the tail and the
+        // carry starts there.
+        assert_eq!(
+            agent.carry_from,
+            agent.history.len() - 1,
+            "{OVERFLOW_TAIL_CARRIED_MSG}"
+        );
+
+        agent.compact_now(CompactTrigger::Overflow).await.unwrap();
+
+        let sent = serde_json::to_string(&requests.lock().unwrap()[1].messages).unwrap();
+        assert!(
+            sent.contains(OVERFLOW_TAIL),
+            "{OVERFLOW_TAIL_SUMMARIZED_MSG}"
+        );
+        assert!(
+            !agent
+                .history
+                .as_slice()
+                .iter()
+                .any(|m| m.first_text_content() == Some(OVERFLOW_TAIL)),
+            "{OVERFLOW_TAIL_SUMMARIZED_MSG}"
+        );
+    }
+
+    /// The budget keeps the tail, but the run's own prompt is still unanswered,
+    /// so the carry resumes at the prompt, past the kept tail.
+    #[tokio::test]
+    async fn a_kept_tail_does_not_eat_the_unanswered_prompt() {
+        let mut history = History::new(vec![
+            Message::user("o".repeat(40)),
+            Message::user(OVERFLOW_TAIL.into()),
+            Message::user(MIXED_CARRIED_PROMPT.into()),
+        ]);
+        let (mut agent, _event_rx) = make_agent(
+            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+            &mut history,
+        );
+        agent.config.compaction_keep_recent = 5;
+        agent.carry_from = 2;
+
+        agent
+            .compact_now(CompactTrigger::Manual(None))
+            .await
+            .unwrap();
+
+        let messages = agent.history.as_slice();
+        assert_eq!(
+            messages.len(),
+            4,
+            "the head, the kept tail and the carried prompt"
+        );
+        assert_eq!(
+            agent.carry_from, 3,
+            "the carry resumes at the unanswered prompt"
+        );
+        assert_eq!(messages[2].first_text_content(), Some(OVERFLOW_TAIL));
+        assert_eq!(
+            messages[agent.carry_from..]
+                .first()
+                .and_then(|m| m.first_text_content()),
+            Some(MIXED_CARRIED_PROMPT)
+        );
+    }
+
     #[tokio::test]
     async fn cancel_token_aborts_during_api_call() {
         let (trigger, cancel) = CancelToken::new();
@@ -4211,6 +4486,47 @@ mod tests {
         );
     }
 
+    #[test_case(empty_response()                   ; "empty")]
+    #[test_case(text_response(StopReason::EndTurn) ; "partial_text")]
+    #[test_case(tool_call_response("glob", "t2")   ; "tool_call")]
+    #[tokio::test]
+    async fn refusal_after_tools_ends_the_run_and_drops_the_reply(partial: StreamResponse) {
+        let refusal = StreamResponse {
+            stop_reason: Some(StopReason::Refusal),
+            ..partial
+        };
+        let mut history = History::new(Vec::new());
+        let (mut agent, mut event_rx) = make_agent(
+            MockProvider::new(vec![tool_call_response("glob", "t1"), refusal]),
+            &mut history,
+        );
+        let _ = agent.run(default_input()).await;
+        drop(agent);
+        let events = drain_events(&mut event_rx);
+
+        assert!(!has_event(&events, |e| matches!(e, AgentEvent::Nudge)));
+        assert!(!has_event(
+            &events,
+            |e| matches!(e, AgentEvent::ToolDone(done) if done.id == "t2")
+        ));
+        assert!(has_event(
+            &events,
+            |e| matches!(e, AgentEvent::Notice { text } if text == REFUSAL_NOTICE)
+        ));
+        assert!(has_event(&events, |e| matches!(
+            e,
+            AgentEvent::Done {
+                num_turns: 2,
+                reason: DoneReason::EndTurn,
+                ..
+            }
+        )));
+        assert_eq!(
+            history.as_slice().last().unwrap().content,
+            Message::empty_marker().content
+        );
+    }
+
     /// Pins the regression where a stale nudge counter made a follow-up
     /// "continue" end instantly: the budget lives in the history tail, and
     /// the new user message breaks the streak.
@@ -4327,7 +4643,40 @@ mod tests {
         const USED: u32 = 12_345;
         let mut history = History::new(Vec::new());
         let (agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
-        agent.gauge.record(USED);
+        // No prompt bytes, so the record sizes the gauge without teaching a ratio.
+        agent.gauge.record(USED, 0, 0);
         assert_eq!(agent.tool_context(Arc::default()).context_size, USED);
+    }
+
+    const RESUMED_TAIL: &str = "the tail question";
+
+    /// A kept tail is no longer carried input, so a mid-run compaction that
+    /// keeps one still continues with the resume message.
+    #[tokio::test]
+    async fn resume_follows_a_kept_tail() {
+        let mut history = History::new(vec![
+            Message::user("o".repeat(40)),
+            Message::user(RESUMED_TAIL.into()),
+        ]);
+        let (mut agent, _event_rx) = make_agent(
+            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+            &mut history,
+        );
+        agent.config.compaction_keep_recent = 4;
+        agent.carry_from = agent.history.len();
+
+        agent
+            .compact_now(CompactTrigger::Manual(None))
+            .await
+            .unwrap();
+
+        let messages = agent.history.as_slice();
+        // The head, the kept tail and the resume, last so the model answers it.
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[2].first_text_content(), Some(RESUMED_TAIL));
+        assert_eq!(
+            messages.last().unwrap().first_text_content(),
+            Some(compaction::CONTINUE_AFTER_COMPACT)
+        );
     }
 }
