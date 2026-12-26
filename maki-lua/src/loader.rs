@@ -18,7 +18,7 @@ use tokio::runtime::{Builder, EnterGuard, Handle, Runtime, RuntimeFlavor};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
-use tokio::time::timeout_at;
+use tokio::time::{timeout, timeout_at};
 
 use crate::agent_autocmd::HostEvent;
 use crate::api::keymap::{KeybindTicket, KeymapReader};
@@ -39,7 +39,9 @@ use crate::runtime::{
 use maki_agent::prompt::ResolvedPrompts;
 use maki_storage::id::MakiId;
 
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long teardown waits on Lua handlers and the Lua thread, so a hung
+/// handler cannot keep maki from exiting.
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// The runtime a host built outside `main`'s gets, which is every test.
 /// `main` enters its own multi-thread runtime first, so this one is never
 /// built in production.
@@ -60,6 +62,7 @@ fn enter_test_runtime() -> Option<EnterGuard<'static>> {
 
 const PACK_STATE_UNAVAILABLE: &str = "could not read package state: plugin host stopped";
 const USER_PLUGIN: &str = "user";
+const LIB_PLUGIN: &str = "lib";
 pub const SKIPPED_PLUGIN_WARNING: &str = "skipping plugin lua";
 pub const TRUST_SCOPE_WARNING: &str =
     "trust is only read from the global init.lua; ignoring the trust table in";
@@ -91,9 +94,9 @@ impl InitFiles {
     }
 }
 
-struct BundledPlugin {
-    name: &'static str,
-    dir: Dir<'static>,
+pub(crate) struct BundledPlugin {
+    pub(crate) name: &'static str,
+    pub(crate) dir: Dir<'static>,
 }
 
 /// `lib` is not a default builtin; it exists so plugins can
@@ -110,6 +113,10 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
     BundledPlugin {
         name: "index",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/index"),
+    },
+    BundledPlugin {
+        name: "languages",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/languages"),
     },
     BundledPlugin {
         name: "webfetch",
@@ -188,7 +195,7 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/view_image"),
     },
     BundledPlugin {
-        name: "lib",
+        name: LIB_PLUGIN,
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/lib"),
     },
     BundledPlugin {
@@ -254,18 +261,22 @@ fn bundled_permissions(plugin: &BundledPlugin) -> Result<PluginPermissions, Plug
         .map_err(|e| fail(e.to_string()))
 }
 
-pub(crate) fn lib_dir() -> &'static Dir<'static> {
-    &BUNDLED_PLUGINS
-        .iter()
-        .find(|p| p.name == "lib")
-        .expect("lib plugin bundled")
-        .dir
+pub(crate) fn lib_plugin() -> &'static BundledPlugin {
+    bundled_plugin(LIB_PLUGIN).expect("lib plugin bundled")
 }
 
-pub(crate) fn bundled_source(rel_path: &str) -> Option<&'static str> {
-    BUNDLED_PLUGINS
-        .iter()
-        .find_map(|p| p.dir.get_file(rel_path).and_then(File::contents_utf8))
+pub(crate) fn lib_dir() -> &'static Dir<'static> {
+    &lib_plugin().dir
+}
+
+pub(crate) fn bundled_plugin(name: &str) -> Option<&'static BundledPlugin> {
+    BUNDLED_PLUGINS.iter().find(|p| p.name == name)
+}
+
+impl BundledPlugin {
+    pub(crate) fn source(&self, rel_path: &str) -> Option<&'static str> {
+        self.dir.get_file(rel_path).and_then(File::contents_utf8)
+    }
 }
 
 /// A package's entrypoints: every `plugin/*.lua`, sorted by filename so load
@@ -332,7 +343,7 @@ impl Drop for PluginHost {
         std::thread::spawn(move || {
             let _ = done_tx.send(handle.join().is_err());
         });
-        match done_rx.recv_timeout(SHUTDOWN_TIMEOUT) {
+        match done_rx.recv_timeout(TEARDOWN_TIMEOUT) {
             Ok(true) => tracing::warn!("lua thread panicked on shutdown"),
             Err(_) => tracing::warn!("lua thread did not stop within timeout, detaching"),
             Ok(false) => {}
@@ -514,10 +525,7 @@ impl PluginHost {
                 plugin: unknown.clone(),
             });
         }
-        // `BUNDLED_PLUGINS` order, not `config.names` order, because a rule can
-        // only name a registered tool, so whoever owns a tool loads before
-        // whoever pre-approves it. `DEFAULT_BUILTINS` stays alphabetical for
-        // the config surface.
+        // Load in bundle order, independent of the alphabetical config list.
         for bundled in BUNDLED_PLUGINS {
             let Some(builtin) = config.names.iter().find(|n| n.as_str() == bundled.name) else {
                 continue;
@@ -553,7 +561,7 @@ impl PluginHost {
         Ok(())
     }
 
-    fn send_load(
+    pub(crate) fn send_load(
         &self,
         name: Arc<str>,
         chunks: Vec<LoadChunk>,
@@ -727,6 +735,7 @@ impl PluginHost {
                 revision_guard: package.revision_guard.clone(),
                 package: true,
                 authority: DeclAuthority::ThirdParty,
+                also_requires: Vec::new(),
             },
             reply,
         })?
@@ -804,6 +813,7 @@ impl PluginHost {
                 revision_guard,
                 package: true,
                 authority: DeclAuthority::ThirdParty,
+                also_requires: Vec::new(),
             },
         )
     }
@@ -1199,13 +1209,13 @@ impl EventHandle {
     /// that follows on the priority lane cannot skip ahead of them.
     ///
     /// Every session is queued first and the deadline is shared, so quitting
-    /// with many tabs open costs one `SHUTDOWN_TIMEOUT`, not one per tab.
+    /// with many tabs open costs one `TEARDOWN_TIMEOUT`, not one per tab.
     pub async fn end_sessions(
         &self,
         sessions: impl IntoIterator<Item = MakiId>,
         reason: SessionEndReason,
     ) {
-        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        let deadline = Instant::now() + TEARDOWN_TIMEOUT;
         let waits: Vec<_> = sessions
             .into_iter()
             .filter_map(|session| {
@@ -1237,6 +1247,17 @@ impl EventHandle {
             }))
             .ok()?;
         Some(reply_rx)
+    }
+
+    /// Returns once the handlers of every event fired so far have run, or
+    /// after `TEARDOWN_TIMEOUT`. A headless host awaits it before it ends its
+    /// input, so a `request_compact` from the last `TurnEnd` is queued while
+    /// the session still takes it.
+    pub async fn dispatched(&self) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self.tx.send(Request::FlushHostHooks(reply_tx)).is_ok() {
+            let _ = timeout(TEARDOWN_TIMEOUT, reply_rx).await;
+        }
     }
 
     /// Whether the keystroke reached the Lua thread's queue. `false` says the
@@ -3072,6 +3093,10 @@ mod bundled_manifests {
     const DISABLED_WAKE: &str = "false";
     const CREATE_AUTOCMD: &str = "maki.api.create_autocmd";
     const CTX_BACKGROUND: &str = "ctx:background";
+    const SET_SLOT_CALL: &str = "maki.api.set_slot(";
+    /// Slots a bundled plugin declares with a capability, mirroring their
+    /// `maki.api.declare_slot` call.
+    const PRICED_PLUGIN_SLOTS: &[(&str, Permission)] = &[("index.languages", Permission::FsRead)];
     const LUA_QUOTES: [char; 2] = ['"', '\''];
 
     /// Every guarded `maki.*` function under the dotted name lua calls it by.
@@ -3236,6 +3261,22 @@ mod bundled_manifests {
             })
     }
 
+    fn layered_slots(source: &str) -> impl Iterator<Item = &str> {
+        source.match_indices(SET_SLOT_CALL).filter_map(|(at, _)| {
+            let name = source[at + SET_SLOT_CALL.len()..]
+                .trim_start()
+                .strip_prefix(LUA_QUOTES)?;
+            name.find(LUA_QUOTES).map(|end| &name[..end])
+        })
+    }
+
+    #[test_case(r#"maki.api.set_slot("index.languages", f)"#, Some("index.languages") ; "double_quotes")]
+    #[test_case("maki.api.set_slot( 'index.languages', f)", Some("index.languages") ; "single_quotes")]
+    #[test_case("maki.api.get_slot(\"index.languages\")", None ; "not_a_layer")]
+    fn a_slot_layer_is_spotted(source: &str, slot: Option<&str>) {
+        assert_eq!(layered_slots(source).next(), slot);
+    }
+
     #[test_case("true", true ; "unconditional_wake")]
     #[test_case("false", false ; "queue_only")]
     #[test_case("not stopped", true ; "conditional_wake")]
@@ -3329,6 +3370,14 @@ mod bundled_manifests {
                     needed
                         .entry(Permission::Agent)
                         .or_insert_with(|| CTX_BACKGROUND.to_owned());
+                }
+                // A plugin slot is priced by whoever declares it, at runtime.
+                for (slot, permission) in PRICED_PLUGIN_SLOTS {
+                    if layered_slots(source).any(|name| name == *slot) {
+                        needed
+                            .entry(*permission)
+                            .or_insert_with(|| format!("a layer on {slot}"));
+                    }
                 }
                 // Events are never refused, they arrive without their content
                 // fields, so no guard records the need. A bundled plugin

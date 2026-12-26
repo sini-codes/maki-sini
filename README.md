@@ -114,6 +114,8 @@ nix run github:sini-codes/maki-sini
 cargo install --locked --git https://github.com/sini-codes/maki-sini.git maki
 ```
 
+Building from source needs a C/C++ toolchain and cmake, because wasmtime installs its C headers for tree-sitter.
+
 Don't blindly trust shell scripts, download it first (`curl -fsSL https://raw.githubusercontent.com/sini-codes/maki-sini/main/install.sh -o install.sh`, or `irm https://raw.githubusercontent.com/sini-codes/maki-sini/main/install.ps1 -OutFile install.ps1`), read it, then run it.
 
 The scripts install `maki-sini` to `~/.local/bin`, or `%LOCALAPPDATA%\maki-sini` on Windows (added to your user PATH). Override with `MAKI_INSTALL_DIR` / `$env:MAKI_INSTALL_DIR`.

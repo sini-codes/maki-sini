@@ -87,6 +87,14 @@ pub trait Provider: Send + Sync {
     }
 
     fn adjust_model(&self, _model: &mut Model) {}
+
+    /// How long a prompt this provider served stays cached for the next
+    /// request on the same prefix. A compaction forks the session's last
+    /// request only within it, so `None`, a cache maki knows nothing about,
+    /// never forks.
+    fn prompt_cache_ttl(&self) -> Option<Duration> {
+        None
+    }
 }
 
 pub fn provider_for_slug(slug: &str, timeouts: Timeouts) -> Result<Box<dyn Provider>, AgentError> {
@@ -129,6 +137,7 @@ fn provider_available_offline(slug: &str) -> bool {
 pub fn from_model(model: &mut Model, timeouts: Timeouts) -> Result<Box<dyn Provider>, AgentError> {
     let provider = provider_for_slug(&model.provider, timeouts)?;
     provider.adjust_model(model);
+    model.apply_configured_context();
     debug!(provider = %model.provider, model = %model.id, "provider created");
     Ok(provider)
 }
@@ -138,6 +147,7 @@ pub fn from_model(model: &mut Model, timeouts: Timeouts) -> Result<Box<dyn Provi
 /// fresh (e.g. inherited thinking support for a routed Aperture model).
 pub fn adjust_model(model: &mut Model, timeouts: Timeouts) -> Result<(), AgentError> {
     provider_for_slug(&model.provider, timeouts)?.adjust_model(model);
+    model.apply_configured_context();
     Ok(())
 }
 
@@ -190,6 +200,7 @@ pub async fn from_model_async(
     let id = model.id.clone();
     let provider = blocking(move || provider_for_slug(&slug, timeouts)).await?;
     provider.adjust_model(model);
+    model.apply_configured_context();
     debug!(provider = %model.provider, model = %id, "provider created");
     Ok(provider)
 }
@@ -414,6 +425,7 @@ pub fn refresh_model(model: &mut Model, provider: &dyn Provider) {
         return;
     };
     provider.adjust_model(&mut resolved);
+    resolved.apply_configured_context();
     if resolved != *model {
         debug!(
             spec = %spec,
@@ -685,6 +697,7 @@ mod tests {
                 status,
                 message: LISTING_FAILED.into(),
                 retry_after: None,
+                retry_refused: false,
             }),
         };
         let models = listing_batch(spec, &listed).models;

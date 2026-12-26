@@ -2,6 +2,32 @@ local FIELD_TRUNCATE_THRESHOLD = 8
 local LINE_WRAP_THRESHOLD = 120
 local MAX_INT = math.maxinteger or (2 ^ 53)
 local PARSE_ERROR_NOTE = "[no entries: file has syntax errors - use the read tool instead]"
+local LANGUAGES_SLOT = "index.languages"
+local UNSUPPORTED_FMT =
+  "Unsupported file type: %s. Use the read tool instead. More types: https://maki.sh/docs/language-packs/"
+local NO_EXTENSION = "(no extension)"
+local SPEC_VERSION = 1
+local BAD_VERSION_FMT = LANGUAGES_SLOT .. ": unsupported spec version %s (supported: %d)"
+local BAD_ANSWER_ERR = LANGUAGES_SLOT .. ": a layer answers with a list of specs, spec factories and error strings"
+local BAD_FACTORY_ERR = LANGUAGES_SLOT .. ": a spec factory must return a spec table"
+local BAD_FIELD_FMT = LANGUAGES_SLOT .. ": %s: %s must be a %s"
+local BAD_SKELETON_ERR = "extract must return a string, or nil and an error"
+-- Spec v1 and the type of each field. Every spec needs a `parser`. It also
+-- needs `query` and `import_separator`, unless it brings its own `extract`.
+local SPEC_FIELDS = {
+  parser = "string",
+  extract = "function",
+  query = "string",
+  import_separator = "string",
+  import_paths = "function",
+  is_test_node = "function",
+  validate_root = "function",
+  summaries = "table",
+  scopes = "table",
+  shown_attrs = "table",
+}
+local REQUIRED_FIELDS = { parser = true }
+local QUERY_FIELDS = { query = true, import_separator = true }
 
 local EXT_TO_LANG = {
   rs = "rust",
@@ -13,10 +39,7 @@ local EXT_TO_LANG = {
   jsx = "tsx",
   mjs = "javascript",
   cjs = "javascript",
-  gleam = "gleam",
   go = "go",
-  htm = "html",
-  html = "html",
   java = "java",
   c = "c",
   h = "c",
@@ -28,53 +51,17 @@ local EXT_TO_LANG = {
   hh = "cpp",
   ixx = "cpp",
   cs = "c_sharp",
-  rb = "ruby",
-  rake = "ruby",
-  gemspec = "ruby",
   php = "php",
-  swift = "swift",
-  kt = "kotlin",
-  kts = "kotlin",
-  scala = "scala",
-  sc = "scala",
   sh = "bash",
   bash = "bash",
   zsh = "bash",
   lua = "lua_lang",
-  ex = "elixir",
-  exs = "elixir",
   md = "markdown",
   markdown = "markdown",
-  clj = "clojure",
-  cljs = "clojure",
-  cljc = "clojure",
-  bb = "clojure",
-  bzl = "bazel_bzl",
-  v = "v",
-  zig = "zig",
-  nix = "nix",
-  dart = "dart",
   toml = "toml",
   yaml = "yaml",
   yml = "yaml",
-  sql = "sql",
-  css = "css",
   json = "json",
-  hcl = "hcl",
-  tf = "hcl",
-  tfvars = "hcl",
-  dockerfile = "containerfile",
-  mk = "make",
-}
-
-local FILENAME_TO_LANG = {
-  ["MODULE.bazel"] = "bazel_module",
-  ["BUILD"] = "bazel_build",
-  ["BUILD.bazel"] = "bazel_build",
-  ["Containerfile"] = "containerfile",
-  ["Dockerfile"] = "containerfile",
-  ["GNUmakefile"] = "make",
-  ["Makefile"] = "make",
 }
 
 -- JavaScript goes through the TSX grammar because that grammar is a superset
@@ -83,9 +70,6 @@ local FILENAME_TO_LANG = {
 local LANG_TO_PARSER = {
   lua_lang = "lua",
   javascript = "tsx",
-  bazel_build = "starlark",
-  bazel_module = "starlark",
-  bazel_bzl = "starlark",
 }
 
 local function parser_name(lang)
@@ -897,6 +881,19 @@ local function top_level_matches(query, scope_kinds, root, source)
   end
 end
 
+-- Keyed by parser and query text rather than by spec table, so a layer that
+-- builds a fresh spec on every call still compiles its query once. A parser
+-- name stays bound to one grammar for the life of the host, so this is safe.
+local QUERIES = {}
+
+local function compiled_query(spec)
+  local by_text = QUERIES[spec.parser] or {}
+  QUERIES[spec.parser] = by_text
+  local query = by_text[spec.query] or maki.treesitter.query.parse(spec.parser, spec.query)
+  by_text[spec.query] = query
+  return query
+end
+
 -- Runs the language's query over the top-level declarations and returns the
 -- entries in source order, each with the byte it starts at, and the ids of
 -- the nodes it marked. The query uses the capture names of tree-sitter's tag
@@ -921,10 +918,8 @@ end
 -- `short` is the length its `@context.short` is cut at. Fields past the
 -- threshold are left out unless `kept`, a field shows its lines when `ranged`,
 -- and `attributes` lists the language's `shown_attrs` above the entry.
-local function query_entries(lang, parser, source, root)
-  lang.compiled = lang.compiled or {}
-  local query = lang.compiled[parser] or maki.treesitter.query.parse(parser, lang.query)
-  lang.compiled[parser] = query
+local function query_entries(lang, source, root)
+  local query = compiled_query(lang)
   local names = query.captures
 
   local definitions, imports = {}, {}
@@ -1038,17 +1033,11 @@ local function matching_attrs(attrs, source, words)
   return texts
 end
 
-local function default_extract(lang, parser, source, root)
-  if lang.validate_root then
-    local err = lang.validate_root(root)
-    if err then
-      return nil, err
-    end
-  end
+local function default_extract(lang, source, root)
   local entries = {}
   local test_lines = {}
 
-  local queried, marked = query_entries(lang, parser, source, root)
+  local queried, marked = query_entries(lang, source, root)
   local function marks(kind)
     return function(node)
       return marked[kind][node:id()]
@@ -1097,18 +1086,39 @@ local function default_extract(lang, parser, source, root)
   return format_skeleton(entries, test_lines, module_doc, lang.import_separator)
 end
 
-local function validate_lang(name, lang)
-  if lang.extract then
-    assert(type(lang.extract) == "function", name .. ": extract must be a function")
-    return
+-- Returns what is wrong with a spec instead of throwing, so a broken pack
+-- spec only loses its own turn and the tool and other specs carry on.
+local function check_spec(spec)
+  if type(spec) ~= "table" then
+    return BAD_ANSWER_ERR
   end
-  assert(type(lang.query) == "string", name .. ": missing query or extract")
-  assert(type(lang.import_separator) == "string", name .. ": missing import_separator")
-  for _, opt in ipairs({ "is_test_node", "validate_root" }) do
-    local v = lang[opt]
-    assert(v == nil or type(v) == "function", name .. ": " .. opt .. " must be nil or function")
+  if spec.version ~= SPEC_VERSION then
+    return BAD_VERSION_FMT:format(tostring(spec.version), SPEC_VERSION)
   end
+  for field, kind in pairs(SPEC_FIELDS) do
+    local value = spec[field]
+    local required = REQUIRED_FIELDS[field] or (spec.extract == nil and QUERY_FIELDS[field])
+    if (required or value ~= nil) and type(value) ~= kind then
+      return BAD_FIELD_FMT:format(tostring(spec.parser), field, kind)
+    end
+  end
+  return nil
 end
+
+-- Every factory gets the same U and every layer the same built-in specs.
+-- Freezing them all the way down keeps one pack from quietly changing what
+-- the others see.
+local function freeze_deep(t)
+  table.freeze(t)
+  for _, value in pairs(t) do
+    if type(value) == "table" and not table.isfrozen(value) then
+      freeze_deep(value)
+    end
+  end
+  return t
+end
+
+freeze_deep(U)
 
 local LANG_ALIASES = {
   javascript = "typescript",
@@ -1116,69 +1126,197 @@ local LANG_ALIASES = {
 }
 
 local KNOWN_LANGS = {}
-for _, map in ipairs({ EXT_TO_LANG, FILENAME_TO_LANG }) do
-  for _, lang in pairs(map) do
-    KNOWN_LANGS[LANG_ALIASES[lang] or lang] = true
-  end
+for _, lang in pairs(EXT_TO_LANG) do
+  KNOWN_LANGS[LANG_ALIASES[lang] or lang] = true
 end
 
--- One index call needs one language, and requiring all ~34 extractors up front
+-- One index call needs one language, and requiring every spec up front
 -- costs most of the plugin's load time, so they load on first use.
-local EXTRACTORS = {}
+local SPECS = {}
 
-local function extractor_for(name)
-  if EXTRACTORS[name] then
-    return EXTRACTORS[name]
+local function spec_for(name)
+  if SPECS[name] then
+    return SPECS[name]
   end
-  -- Guards the require below: only a name we map an extension or filename to
-  -- may turn into a module path.
-  if not KNOWN_LANGS[name] then
+  local module = LANG_ALIASES[name] or name
+  -- Guards the require below: only a name we map an extension to may turn
+  -- into a module path.
+  if not KNOWN_LANGS[module] then
     return nil
   end
 
-  -- Bazel file-kind extractors live in lang/bazel/ because BUILD.bazel and
-  -- MODULE.bazel are detected by filename (not by extension), and all three
-  -- share the "starlark" tree-sitter parser.
-  local bazel_kind = name:match("^bazel_(.+)$")
-  local lang = require(bazel_kind and ("lang.bazel." .. bazel_kind) or ("lang." .. name))(U)
-  validate_lang(name, lang)
+  local spec = require("lang." .. module)(U)
+  spec.version, spec.parser = SPEC_VERSION, parser_name(name)
+  SPECS[name] = freeze_deep(spec)
+  return spec
+end
 
-  local extract = lang.extract
-    or function(source, root, parser)
-      return default_extract(lang, parser, source, root)
+local function file_of(path)
+  local name = maki.fs.basename(path) or ""
+  return { path = path, name = name, ext = name:match("%.([^%.]+)$") }
+end
+
+local function default_languages(file)
+  return { spec_for(EXT_TO_LANG[file.ext]) }
+end
+
+-- Asks the {languages} chain what can index {path}. Every layer returns a
+-- fresh list, so the one above may append to it in place. A `nil, err` answer
+-- becomes a list holding just the error, so it still tells the user why when
+-- nothing indexes the file.
+local function resolve(languages, path)
+  local file = file_of(path)
+  local specs, err = languages(file)
+  if specs == nil then
+    specs = { err and tostring(err) }
+  end
+  if type(specs) ~= "table" or (specs[1] == nil and next(specs) ~= nil) then
+    return nil, BAD_ANSWER_ERR
+  end
+  if #specs == 0 then
+    return nil, UNSUPPORTED_FMT:format(file.ext and "." .. file.ext or NO_EXTENSION)
+  end
+  return specs
+end
+
+-- The spec each factory built, so it runs once. Weak keys stop a layer that
+-- makes a new factory on every call from piling up specs.
+local BUILT = setmetatable({}, { __mode = "k" })
+
+local function materialize(item)
+  if type(item) == "string" then
+    error(LANGUAGES_SLOT .. ": " .. item, 0)
+  end
+  if type(item) ~= "function" then
+    return item
+  end
+  if BUILT[item] == nil then
+    local built = item(U)
+    if type(built) ~= "table" then
+      error(BAD_FACTORY_ERR, 0)
     end
-  EXTRACTORS[name] = extract
-  return extract
+    BUILT[item] = freeze_deep(built)
+  end
+  return BUILT[item]
+end
+
+-- Specs that share a parser share one parse per index call, a failed one
+-- too, so a grammar that hits its deadline costs that wait only once.
+local function parsed_root(name, source, trees)
+  local parsed = trees[name]
+  if not parsed then
+    local parser, err = maki.treesitter.get_parser(source, name)
+    local roots
+    if parser then
+      roots, err = parser:parse()
+    end
+    parsed = { root = roots and roots[1]:root(), err = err }
+    trees[name] = parsed
+  end
+  if not parsed.root then
+    error(parsed.err, 0)
+  end
+  return parsed.root
+end
+
+local function extract_with(spec, source, trees)
+  local root = parsed_root(spec.parser, source, trees)
+  if spec.validate_root then
+    local err = spec.validate_root(root)
+    if err then
+      error(err, 0)
+    end
+  end
+  local skeleton, meta
+  if spec.extract then
+    skeleton, meta = spec.extract(source, root, spec.parser)
+  else
+    skeleton, meta = default_extract(spec, source, root)
+  end
+  if skeleton == nil and meta ~= nil then
+    error(meta, 0)
+  end
+  if type(skeleton) ~= "string" then
+    error(BAD_SKELETON_ERR, 0)
+  end
+  return skeleton, meta, root:has_error()
+end
+
+-- Takes one list item all the way to a skeleton. Whatever stops it is thrown
+-- with the parser's name in front, so the user can tell which spec broke.
+local function run_candidate(item, source, trees)
+  local spec = materialize(item)
+  local bad = check_spec(spec)
+  if bad then
+    error(bad, 0)
+  end
+  local ok, skeleton, meta, dirty = pcall(extract_with, spec, source, trees)
+  if not ok then
+    error(spec.parser .. ": " .. tostring(skeleton), 0)
+  end
+  return skeleton, meta, dirty
+end
+
+-- Picks the first item that indexes a tree with no syntax error, or else the
+-- first that indexes at all. That way an extension two languages share goes
+-- to the one that understands the file. A broken item only loses its turn,
+-- and its error shows only when no item works.
+local function index_specs(source, items)
+  local trees, errors = {}, {}
+  local dirty
+  for _, item in ipairs(items) do
+    local ok, skeleton, meta, has_error = pcall(run_candidate, item, source, trees)
+    if not ok then
+      errors[#errors + 1] = tostring(skeleton)
+    elseif not has_error then
+      return skeleton, meta
+    elseif not dirty then
+      dirty = { skeleton = skeleton, meta = meta }
+    end
+  end
+  if not dirty then
+    return nil, table.concat(errors, "\n")
+  end
+  -- An empty skeleton reads as "this file declares nothing", and that is the
+  -- wrong story to tell when the parser choked on the file instead.
+  if dirty.skeleton == "" then
+    return PARSE_ERROR_NOTE .. "\n", dirty.meta
+  end
+  return dirty.skeleton, dirty.meta
 end
 
 local function index_source(source, lang_name)
-  local extractor = extractor_for(LANG_ALIASES[lang_name] or lang_name)
-  if not extractor then
+  local spec = spec_for(lang_name)
+  if not spec then
     return nil, "unsupported language: " .. tostring(lang_name)
   end
-  local parser = parser_name(lang_name)
-  local root = maki.treesitter.get_parser(source, parser):parse()[1]:root()
-  local skeleton, meta = extractor(source, root, parser)
-  -- An empty skeleton reads as "this file declares nothing", and that is the
-  -- wrong story to tell when the parser choked on the file instead.
-  if skeleton == "" and root:has_error() then
-    skeleton = PARSE_ERROR_NOTE .. "\n"
-  end
-  return skeleton, meta
+  return index_specs(source, { spec })
 end
 
-local LANG_TO_EXT = {}
-for ext, lang in pairs(EXT_TO_LANG) do
-  if not LANG_TO_EXT[lang] then
-    LANG_TO_EXT[lang] = ext
-  end
+-- A Makefile or Dockerfile has no extension, so the highlighter goes by the
+-- whole filename.
+local function highlight_ext(path)
+  local file = file_of(path)
+  return file.ext or file.name
 end
 
 return {
   index_source = index_source,
+  index_specs = index_specs,
+  resolve = resolve,
+  default_languages = default_languages,
+  highlight_ext = highlight_ext,
+  file_of = file_of,
+  U = U,
   EXT_TO_LANG = EXT_TO_LANG,
-  LANG_TO_EXT = LANG_TO_EXT,
-  FILENAME_TO_LANG = FILENAME_TO_LANG,
   TRUNCATED_SUFFIX = TRUNCATED_SUFFIX,
   PARSE_ERROR_NOTE = PARSE_ERROR_NOTE,
+  LANGUAGES_SLOT = LANGUAGES_SLOT,
+  SPEC_VERSION = SPEC_VERSION,
+  NO_EXTENSION = NO_EXTENSION,
+  UNSUPPORTED_FMT = UNSUPPORTED_FMT,
+  BAD_VERSION_FMT = BAD_VERSION_FMT,
+  BAD_ANSWER_ERR = BAD_ANSWER_ERR,
+  BAD_FACTORY_ERR = BAD_FACTORY_ERR,
+  BAD_FIELD_FMT = BAD_FIELD_FMT,
 }

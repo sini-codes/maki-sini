@@ -14,6 +14,7 @@ use tokio::sync::mpsc::error::SendError;
 use crate::{
     headers::HeaderError,
     http::{error_chain, is_connect_failure},
+    providers::anthropic::DISPLAY_UPDATES_BETA,
     providers::opencode::{self, NonLoginError},
     retry::RetryKind,
 };
@@ -32,6 +33,10 @@ const NETWORK_ERROR_MESSAGE: &str = "connection error, check your network";
 const THINKING_UNBOUND: &str = "bound to a different conversation";
 const UNREADABLE_BODY_MESSAGE: &str = "unable to read error body";
 const RETRY_AFTER_HEADER: &str = "retry-after";
+/// Sent by Anthropic, OpenAI and the gateways that copy them. `false` means
+/// the same request fails the same way however long we wait.
+const SHOULD_RETRY_HEADER: &str = "x-should-retry";
+const SHOULD_RETRY_NO: &str = "false";
 /// The request field a server names when it refuses reasoning summaries. Every
 /// Responses implementation spells the rejection with a different `code`, so
 /// the field is the only stable part of the answer.
@@ -119,6 +124,8 @@ pub enum AgentError {
         message: String,
         /// What the server's `Retry-After` header asked for, when it sent one.
         retry_after: Option<Duration>,
+        /// The server said `x-should-retry: false`.
+        retry_refused: bool,
     },
     #[error("{message}")]
     Config { message: String },
@@ -138,6 +145,8 @@ pub enum AgentError {
     Timeout { secs: u64 },
     #[error("compaction returned no summary")]
     EmptySummary,
+    #[error("compaction summary was cut off at its output limit")]
+    TruncatedSummary,
 }
 
 /// Everything the retry loop and the compaction path can tell about an error,
@@ -156,6 +165,7 @@ pub enum ErrorProjection {
         quota_exhausted: bool,
         auth_error: bool,
         thinking_unbound: bool,
+        retry_refused: bool,
     },
     Config,
     Tool,
@@ -170,6 +180,7 @@ pub enum ErrorProjection {
     Cancelled,
     Timeout,
     EmptySummary,
+    TruncatedSummary,
 }
 
 impl AgentError {
@@ -178,6 +189,7 @@ impl AgentError {
             Self::Api {
                 status,
                 retry_after,
+                retry_refused,
                 ..
             } => ErrorProjection::Api {
                 status: *status,
@@ -186,6 +198,7 @@ impl AgentError {
                 quota_exhausted: self.is_quota_exhausted(),
                 auth_error: self.is_auth_error(),
                 thinking_unbound: self.is_thinking_unbound(),
+                retry_refused: *retry_refused,
             },
             Self::Config { .. } => ErrorProjection::Config,
             Self::Tool { .. } => ErrorProjection::Tool,
@@ -198,6 +211,7 @@ impl AgentError {
             Self::Cancelled => ErrorProjection::Cancelled,
             Self::Timeout { .. } => ErrorProjection::Timeout,
             Self::EmptySummary => ErrorProjection::EmptySummary,
+            Self::TruncatedSummary => ErrorProjection::TruncatedSummary,
         }
     }
 
@@ -208,7 +222,21 @@ impl AgentError {
             status,
             message: message.into(),
             retry_after: None,
+            retry_refused: false,
         }
+    }
+
+    /// The server said the same request would fail the same way, so waiting
+    /// for it is pointless. Another key makes it another request, so the pool
+    /// is still walked.
+    pub fn is_retry_refused(&self) -> bool {
+        matches!(
+            self,
+            Self::Api {
+                retry_refused: true,
+                ..
+            }
+        )
     }
 
     /// Which budget trying again would draw from, or `None` when trying again
@@ -231,12 +259,19 @@ impl AgentError {
             | Self::Channel
             | Self::Json(_)
             | Self::Cancelled
-            | Self::EmptySummary => None,
+            | Self::EmptySummary
+            | Self::TruncatedSummary => None,
         }
     }
 
     pub fn is_retryable(&self) -> bool {
         self.retry_kind().is_some()
+    }
+
+    /// The budget waiting and sending the same request again draws from:
+    /// `retry_kind()`, unless the server said that request fails the same way.
+    pub fn backoff_kind(&self) -> Option<RetryKind> {
+        self.retry_kind().filter(|_| !self.is_retry_refused())
     }
 
     /// Refused for size, either cause.
@@ -312,9 +347,11 @@ impl AgentError {
     }
 
     /// The endpoint does not take `thinking.display: "updates"`, like a
-    /// gateway that drops the beta header that enables it.
+    /// gateway that drops the beta header that turns it on, or one that
+    /// rejects that beta by name.
     pub fn is_display_updates_refused(&self) -> bool {
-        matches!(self, Self::Api { status, message, .. } if BODY_REFUSED_STATUSES.contains(status) && message.contains(THINKING_DISPLAY_PARAM))
+        matches!(self, Self::Api { status, message, .. } if BODY_REFUSED_STATUSES.contains(status)
+            && (message.contains(THINKING_DISPLAY_PARAM) || message.contains(DISPLAY_UPDATES_BETA)))
     }
 
     /// The server will not take the body as it is, and none of the narrower
@@ -397,9 +434,21 @@ impl AgentError {
         }
         match self {
             Self::Config { message } => message.clone(),
-            Self::Api { status: 429, .. } => "rate limited, try again in a moment".into(),
-            Self::Api { status: 529, .. } => "provider is overloaded, try again later".into(),
-            Self::Api { status, .. } if *status >= 500 => format!("server error ({status})"),
+            Self::Api {
+                status: 429,
+                retry_refused: false,
+                ..
+            } => "rate limited, try again in a moment".into(),
+            Self::Api {
+                status: 529,
+                retry_refused: false,
+                ..
+            } => "provider is overloaded, try again later".into(),
+            Self::Api {
+                status,
+                retry_refused: false,
+                ..
+            } if *status >= 500 => format!("server error ({status})"),
             Self::Api { status: 401, .. } => {
                 "authentication failed, run `maki auth login` or check your API key".into()
             }
@@ -418,6 +467,7 @@ impl AgentError {
             Self::Channel => "internal error, try again".into(),
             Self::Cancelled => "cancelled".into(),
             Self::EmptySummary => "compaction returned no summary, history kept as is".into(),
+            Self::TruncatedSummary => "compaction summary was cut off, history kept as is".into(),
         }
     }
 
@@ -449,6 +499,8 @@ impl AgentError {
             status,
             message: body,
             retry_after: header(RETRY_AFTER_HEADER).and_then(parse_retry_after),
+            retry_refused: header(SHOULD_RETRY_HEADER)
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case(SHOULD_RETRY_NO)),
         }
     }
 
@@ -559,6 +611,7 @@ mod tests {
 
     const QUOTA_MESSAGE: &str = "Weekly usage limit reached. Resets in 3 hours.";
     const MODEL_MESSAGE: &str = "Your trial has ended.";
+    const SPEND_CAP: &str = "monthly spend cap reached";
     const RATE_LIMITED_RETRY_MESSAGE: &str = "Rate limited";
     /// More rounds than any bounded budget allows, so a budget that survives
     /// all of them is the unbounded one.
@@ -771,6 +824,23 @@ mod tests {
         assert_eq!(err.user_message(), expected);
     }
 
+    /// Waiting will not help, so the server's own words are all the user can
+    /// act on.
+    #[test_case(429 ; "rate_limited")]
+    #[test_case(529 ; "overloaded")]
+    #[test_case(500 ; "server_error")]
+    fn a_refused_retry_shows_the_servers_message(status: u16) {
+        let err = AgentError::from_parts(
+            status,
+            |name| (name == SHOULD_RETRY_HEADER).then_some(SHOULD_RETRY_NO),
+            SPEND_CAP.into(),
+        );
+        assert_eq!(
+            err.user_message(),
+            format!("API error ({status}): {SPEND_CAP}")
+        );
+    }
+
     #[test_case(429, RetryKind::RateLimit ; "rate_limit")]
     #[test_case(500, RetryKind::Transient  ; "server_error")]
     #[test_case(529, RetryKind::Transient  ; "overloaded")]
@@ -883,6 +953,26 @@ mod tests {
         assert_eq!(error.retry_after(), expected);
     }
 
+    #[test_case(429, "false", false ; "rate_limit_refused")]
+    #[test_case(500, "False", false ; "server_error_refused")]
+    #[test_case(429, "true", true   ; "rate_limit_allowed")]
+    #[test_case(500, "true", true   ; "server_error_allowed")]
+    fn x_should_retry_false_stops_the_backoff_but_not_the_key_rotation(
+        status: u16,
+        should_retry: &str,
+        waited_out: bool,
+    ) {
+        let error = AgentError::from_parts(
+            status,
+            |name| (name == SHOULD_RETRY_HEADER).then_some(should_retry),
+            String::new(),
+        );
+        let plain = AgentError::api(status, String::new());
+        assert_eq!(error.backoff_kind().is_some(), waited_out);
+        assert_eq!(error.retry_kind(), plain.retry_kind());
+        assert_eq!(error.should_rotate_key(), plain.should_rotate_key());
+    }
+
     // llama.cpp: https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-context.cpp
     #[test_case(400, "request (268914 tokens) exceeds the available context size (262144 tokens)", true   ; "llama_cpp_overshoot")]
     // OpenAI: https://platform.openai.com/docs/guides/error-codes
@@ -937,6 +1027,7 @@ mod tests {
 
     #[test_case(400, "thinking.display: Input should be 'summarized' or 'omitted'", true ; "invalid_value")]
     #[test_case(422, "thinking.display: Extra inputs are not permitted", true ; "unprocessable")]
+    #[test_case(400, "Unexpected value(s) `thinking-display-updates-2026-08-18` for the `anthropic-beta` header", true ; "beta_rejected")]
     #[test_case(400, "messages.3.content.0.thinking.signature: invalid", false ; "other_thinking_field")]
     #[test_case(500, "thinking.display: overloaded", false ; "server_error")]
     fn is_display_updates_refused(status: u16, message: &str, expected: bool) {
@@ -989,7 +1080,7 @@ mod tests {
 
     /// One sample per `AgentError` variant. A new variant means a new sample
     /// in [`corpus`] and a bump here, or the corpus quietly stops covering it.
-    const VARIANT_COUNT: usize = 10;
+    const VARIANT_COUNT: usize = 11;
     /// One status per branch the answers below split on: refused for size
     /// (400, 413), stale token (401), dead key but live account (403), rate
     /// limit (429), server trouble (500). The rest behave like one of these.
@@ -1006,7 +1097,8 @@ mod tests {
     const INVALID_JSON: &str = "{";
 
     /// Every variant, and for `Api` every wording and status the answers are
-    /// known to turn on, crossed with both `Retry-After` shapes.
+    /// known to turn on, crossed with both `Retry-After` shapes and both
+    /// `x-should-retry` answers.
     async fn corpus() -> Vec<AgentError> {
         let quota = opencode_body("GoUsageLimitError", QUOTA_MESSAGE);
         let model = opencode_body("ModelError", MODEL_MESSAGE);
@@ -1024,11 +1116,14 @@ mod tests {
         for status in CORPUS_STATUSES {
             for message in messages {
                 for retry_after in [None, CORPUS_RETRY_AFTER] {
-                    corpus.push(AgentError::Api {
-                        status,
-                        message: message.into(),
-                        retry_after,
-                    });
+                    for retry_refused in [false, true] {
+                        corpus.push(AgentError::Api {
+                            status,
+                            message: message.into(),
+                            retry_after,
+                            retry_refused,
+                        });
+                    }
                 }
             }
         }
@@ -1059,6 +1154,7 @@ mod tests {
             AgentError::Cancelled,
             AgentError::Timeout { secs: TIMEOUT_SECS },
             AgentError::EmptySummary,
+            AgentError::TruncatedSummary,
         ]);
         corpus
     }
@@ -1068,6 +1164,7 @@ mod tests {
     #[derive(Debug, PartialEq)]
     struct Observables {
         retry_kind: Option<RetryKind>,
+        backoff_kind: Option<RetryKind>,
         retry_after: Option<Duration>,
         overflow: Option<Overflow>,
         quota_exhausted: bool,
@@ -1081,6 +1178,7 @@ mod tests {
         fn of(error: &AgentError) -> Self {
             Self {
                 retry_kind: error.retry_kind(),
+                backoff_kind: error.backoff_kind(),
                 retry_after: error.retry_after(),
                 overflow: error.overflow(),
                 quota_exhausted: error.is_quota_exhausted(),

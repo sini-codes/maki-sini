@@ -66,7 +66,7 @@ jobs:
             -e CARGO_TERM_COLOR=always \
             -e CARGO_INCREMENTAL=0 \
             "alpine:${ALPINE_VERSION}" sh -c '
-              apk add --no-cache gcc g++ musl-dev make linux-headers curl git ca-certificates pkgconf python3-dev
+              apk add --no-cache cmake gcc g++ musl-dev make linux-headers curl git ca-certificates pkgconf python3-dev
               git config --global --add safe.directory /workspace
               curl --proto "=https" --tlsv1.2 --retry 5 --retry-delay 2 --retry-all-errors -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --target ${{ matrix.target }}
               source "$HOME/.cargo/env"
@@ -101,7 +101,10 @@ jobs:
             zig_target: x86_64-netbsd.10.1
             toolchain: stable
             std: precompiled
-            best_effort: false
+            # tree-sitter 0.27's `wasm` feature pins wasmtime 48, which does not
+            # build on NetBSD (bytecodealliance/wasmtime#14991). Back to false
+            # once tree-sitter moves to wasmtime 51+, which has the fix.
+            best_effort: true
           - target: aarch64-unknown-netbsd
             zig_target: aarch64-netbsd.10.1
             toolchain: nightly
@@ -252,7 +255,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 

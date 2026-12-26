@@ -18,7 +18,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::components::ModalScroll;
 use crate::components::keybindings::key;
-use crate::components::modal::Modal;
+use crate::components::modal::{BORDER, Modal};
 use crate::components::scrollbar::render_vertical_scrollbar;
 use crate::repaint::{Dirty, Watch};
 use crate::theme;
@@ -37,7 +37,12 @@ const QUOTA_CONT: &str = "          ";
 const MODEL_COL_MIN: usize = 16;
 const NUM_COL: usize = 7;
 const COL_GAP: usize = 2;
+/// Space between a quota line's columns: label, share, detail, reset.
+const QUOTA_GAP: usize = 4;
 const NO_USAGE_ENDPOINT: &str = "no usage endpoint";
+const HIT_LABEL: &str = "hit";
+const NO_RATE: &str = "-";
+const PERCENT: f64 = 100.0;
 const HOUR: i64 = 3600;
 const DAY: i64 = 24 * HOUR;
 const WEEK: i64 = 7 * DAY;
@@ -135,10 +140,11 @@ impl UsageModal {
         let lines = build_lines(ctx, self.quota.get(), &theme);
 
         let total = lines.len() as u16;
+        let content_cols = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
         let modal = Modal {
             title: TITLE,
             width_percent: 60,
-            min_width: 0,
+            min_width: content_cols + BORDER,
             max_height_percent: 70,
         };
         let (popup, inner) = modal.render(frame, area, total);
@@ -285,10 +291,9 @@ fn quota_block(
     if let Some(first) = block.first_mut() {
         let spans = std::mem::take(&mut first.spans);
         if let Some(head) = spans.first() {
-            let rest = head.content.strip_prefix(PREFIX).unwrap_or(&head.content);
             let mut labelled = vec![
                 Span::styled(format!("{PREFIX}{QUOTA_LABEL}"), theme.status_dim),
-                Span::styled(format!("{SUB_LABEL_GAP}{rest}"), head.style),
+                Span::styled(format!("{SUB_LABEL_GAP}{}", head.content), head.style),
             ];
             labelled.extend(spans.into_iter().skip(1));
             *first = Line::from(labelled);
@@ -325,6 +330,17 @@ fn totals_row(
             Style::new().fg(theme.foreground),
         ),
     ];
+    spans.push(Span::raw(" "));
+    match hit_text(total.input, total.cache_creation, total.cache_read) {
+        Some(hit) => spans.push(Span::styled(
+            format!("{HIT_LABEL} {hit}"),
+            Style::new().fg(theme.foreground),
+        )),
+        None => spans.push(Span::styled(
+            format!("{HIT_LABEL} {NO_RATE}"),
+            theme.status_dim,
+        )),
+    }
     match (cost, list_cost, subsidy_source) {
         (Some(c), Some(list), Some(source)) if list > 0.0 => {
             spans.push(Span::styled(
@@ -347,6 +363,18 @@ fn model_col_width(names: impl IntoIterator<Item = impl AsRef<str>>) -> usize {
         .max(MODEL_COL_MIN)
 }
 
+/// Share of input tokens served from cache. Cache writes count as misses:
+/// they cost more than uncached input, so counting them as hits would flatter
+/// the rate. `None` when nothing was spent on input yet.
+fn cache_hit_rate(input: u64, cache_creation: u64, cache_read: u64) -> Option<f64> {
+    let total_input = input + cache_creation + cache_read;
+    (total_input > 0).then_some(cache_read as f64 * PERCENT / total_input as f64)
+}
+
+fn hit_text(input: u64, cache_creation: u64, cache_read: u64) -> Option<String> {
+    cache_hit_rate(input, cache_creation, cache_read).map(|rate| format!("{rate:.1}%"))
+}
+
 fn header_row(model_w: usize, theme: &crate::theme::Theme) -> Vec<Span<'static>> {
     let h = |label: &str| Span::styled(format!("{label:>NUM_COL$}"), theme.status_dim);
     let gap = || Span::raw(" ".repeat(COL_GAP));
@@ -362,6 +390,8 @@ fn header_row(model_w: usize, theme: &crate::theme::Theme) -> Vec<Span<'static>>
         h("out"),
         gap(),
         h("cache"),
+        gap(),
+        h(HIT_LABEL),
         gap(),
         h("total"),
         gap(),
@@ -437,6 +467,11 @@ fn model_row(
         gap(),
         num(usage.cache_read),
         gap(),
+        match hit_text(usage.input, usage.cache_creation, usage.cache_read) {
+            Some(text) => Span::styled(format!("{text:>NUM_COL$}"), fg),
+            None => Span::styled(format!("{NO_RATE:>NUM_COL$}"), dim),
+        },
+        gap(),
         num(usage.total()),
         gap(),
         match cost {
@@ -469,22 +504,16 @@ fn quota_lines(
     let dim = theme.status_dim;
     match state {
         UsageFetchState::Loading => {
-            vec![Line::from(Span::styled(format!("{PREFIX}loading…"), dim))]
+            vec![Line::from(Span::styled("loading…", dim))]
         }
-        UsageFetchState::Unsupported => vec![Line::from(Span::styled(
-            format!("{PREFIX}{NO_USAGE_ENDPOINT}"),
-            dim,
-        ))],
+        UsageFetchState::Unsupported => vec![Line::from(Span::styled(NO_USAGE_ENDPOINT, dim))],
         UsageFetchState::Error(msg) => {
-            vec![Line::from(Span::styled(format!("{PREFIX}{msg}"), dim))]
+            vec![Line::from(Span::styled(msg.clone(), dim))]
         }
         UsageFetchState::Ready(usage) => {
             let mut out = Vec::with_capacity(usage.limits.len() + 1);
             if let Some(plan) = &usage.plan {
-                out.push(Line::from(Span::styled(
-                    format!("{PREFIX}plan: {plan}"),
-                    fg,
-                )));
+                out.push(Line::from(Span::styled(format!("plan: {plan}"), fg)));
             }
             let tz = TimeZone::system();
             let label_w = usage
@@ -493,21 +522,55 @@ fn quota_lines(
                 .map(|l| l.label.chars().count())
                 .max()
                 .unwrap_or(0);
+            // The share column is as wide as the widest share any row of the
+            // list renders, and rows without one pad across it: a quota line
+            // that only carries a detail (credits with no percentage, say)
+            // still reads its detail under the rows that share a percentage.
+            // The share number keeps its {pct:>3} padding so "used" stays a
+            // column of its own down the list, whatever the digit count.
+            let share_w = usage
+                .limits
+                .iter()
+                .filter_map(|l| {
+                    l.percentage
+                        .map(|p| format!("{p:>3}% used").chars().count())
+                })
+                .max()
+                .unwrap_or(0);
+            let pad = |n: usize| Span::raw(" ".repeat(n));
             for limit in &usage.limits {
-                let mut spans = vec![Span::styled(
-                    format!("{PREFIX}{:<label_w$}", limit.label),
-                    fg,
-                )];
+                let mut spans = vec![Span::styled(format!("{:<label_w$}", limit.label), fg)];
                 if let Some(pct) = limit.percentage {
+                    spans.push(pad(QUOTA_GAP));
                     spans.push(Span::styled(format!("{pct:>3}%"), theme.accent));
                     spans.push(Span::styled(" used", dim));
                 }
+                let share_pad = limit
+                    .percentage
+                    .map(|p| QUOTA_GAP + share_w - format!("{p:>3}% used").chars().count())
+                    .unwrap_or(if share_w > 0 {
+                        QUOTA_GAP + share_w + QUOTA_GAP
+                    } else {
+                        QUOTA_GAP
+                    });
+                // Only rows that continue past the share column carry the
+                // pad, so a share-only line ends at "used" without trailing
+                // spaces widening the modal.
+                if limit.detail.is_some() || limit.reset_at.is_some() {
+                    spans.push(pad(share_pad));
+                }
                 if let Some(detail) = &limit.detail {
-                    spans.push(Span::styled(format!("  {detail}"), dim));
+                    spans.push(Span::styled(detail.clone(), dim));
                 }
                 if let Some(ms) = limit.reset_at {
+                    // A row without a detail is already parked in the detail
+                    // column by the share pad; the reset rides there rather
+                    // than taking a second gap past it.
+                    if limit.detail.is_some() {
+                        spans.push(pad(QUOTA_GAP));
+                    }
                     spans.push(Span::styled(
-                        format!("  Resets {}", format_reset(ms, &tz, clock)),
+                        format!("Resets {}", format_reset(ms, &tz, clock)),
                         dim,
                     ));
                 }
@@ -566,6 +629,10 @@ mod tests {
     const ONE_MILLION_TEXT: &str = "1.0m";
     const UNKNOWN_MODEL: &str = "a-model-no-table-has-ever-heard-of";
     const NO_COST_TEXT: &str = "-";
+    const CACHED_INPUT: u64 = 100;
+    const CACHED_READ: u64 = 300;
+    /// [`CACHED_READ`] of [`CACHED_INPUT`] + [`CACHED_READ`].
+    const CACHE_HIT_TEXT: &str = "75.0%";
 
     fn line_texts(lines: &[Line<'static>]) -> Vec<String> {
         lines
@@ -655,6 +722,170 @@ mod tests {
                 .spans
                 .iter()
                 .any(|s| s.content.contains("$2.33 spent"))
+        );
+    }
+
+    /// The detail column is shared by every row of one provider's quota: a
+    /// row without a percentage pads across the share column, so its detail
+    /// lands under the rows that carry one, right of the widest label. A row
+    /// that ends at its share leaves no trailing pad behind, which would
+    /// widen the modal for nothing.
+    #[test]
+    fn quota_rows_share_their_detail_column_with_or_without_a_percentage() {
+        let theme = crate::theme::current();
+        let usage = ProviderUsage {
+            plan: None,
+            limits: vec![
+                UsageLimit {
+                    label: "Monthly allowance".into(),
+                    percentage: Some(63),
+                    reset_at: None,
+                    detail: Some("$9.50 spent of $15.00".into()),
+                },
+                UsageLimit {
+                    label: "Credit packs".into(),
+                    percentage: None,
+                    reset_at: None,
+                    detail: Some("$0.00 spent this cycle, $10.50 left".into()),
+                },
+                UsageLimit {
+                    label: "Window".into(),
+                    percentage: Some(100),
+                    reset_at: None,
+                    detail: None,
+                },
+            ],
+            by_model_today: vec![],
+        };
+        let lines = quota_lines(&UsageFetchState::Ready(usage), &theme, ClockFormat::Hour24);
+        let rows = line_texts(&lines);
+
+        assert!(rows[1].starts_with("Credit packs"), "{rows:?}");
+        let detail_a = rows[0].find("$9.50 spent of $15.00").unwrap();
+        let detail_b = rows[1].find("$0.00 spent this cycle").unwrap();
+        assert_eq!(detail_a, detail_b, "{rows:?}");
+        // The share keeps its {pct:>3} padding, so the number reads one cell
+        // into the column: a visible gap plus one before the digits.
+        assert_eq!(
+            rows[0].find("Monthly allowance     63%"),
+            Some(0),
+            "{rows:?}"
+        );
+        assert!(rows[1].ends_with("$10.50 left"), "{rows:?}");
+        assert!(rows[2].ends_with("100% used"), "{rows:?}");
+    }
+
+    /// The quota block aligns its rows under the `quota` sub-label: the rows
+    /// of [`quota_lines`] carry no indent, and `quota_block` labels the
+    /// first as `quota` while indenting the rest by [`QUOTA_CONT`], whose
+    /// width already counts the label cell - or a later label and its detail
+    /// along with it lands right of the first row's columns.
+    #[test]
+    fn quota_block_indents_continuation_rows_under_the_first_row() {
+        let theme = crate::theme::current();
+        let usage = ProviderUsage {
+            plan: None,
+            limits: vec![
+                UsageLimit {
+                    label: "Monthly allowance".into(),
+                    percentage: Some(64),
+                    reset_at: Some(0),
+                    detail: Some("$9.62 spent of $15.00".into()),
+                },
+                UsageLimit {
+                    label: "Credit packs".into(),
+                    percentage: None,
+                    reset_at: None,
+                    detail: Some("$0.00 spent this cycle, $10.50 left".into()),
+                },
+            ],
+            by_model_today: vec![],
+        };
+        let rows = line_texts(&quota_block(
+            &UsageFetchState::Ready(usage),
+            &theme,
+            ClockFormat::Hour24,
+        ));
+
+        assert!(rows[0].starts_with("  quota   "), "{rows:?}");
+        assert_eq!(
+            rows[0].find("Monthly allowance"),
+            rows[1].find("Credit packs"),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows[0].find("$9.62 spent of $15.00"),
+            rows[1].find("$0.00 spent this cycle"),
+            "{rows:?}"
+        );
+    }
+
+    /// A reset with nothing after the share sits in the detail column: the
+    /// share pad already parked it there, so session-and-week style rows line
+    /// their Resets up with the credits row's detail instead of overshooting
+    /// the whole column by a gap.
+    #[test]
+    fn quota_resets_of_detail_less_rows_own_the_detail_column() {
+        let theme = crate::theme::current();
+        let usage = ProviderUsage {
+            plan: None,
+            limits: vec![
+                UsageLimit {
+                    label: "Current session".into(),
+                    percentage: Some(14),
+                    reset_at: Some(0),
+                    detail: None,
+                },
+                UsageLimit {
+                    label: "Usage credits".into(),
+                    percentage: Some(2),
+                    reset_at: None,
+                    detail: Some("$2.33 spent".into()),
+                },
+            ],
+            by_model_today: vec![],
+        };
+        let rows = line_texts(&quota_block(
+            &UsageFetchState::Ready(usage),
+            &theme,
+            ClockFormat::Hour24,
+        ));
+
+        assert_eq!(
+            rows[0].find("Resets"),
+            rows[1].find("$2.33 spent"),
+            "{rows:?}"
+        );
+    }
+
+    /// The plan line is a row like any other: `quota_block` indents whatever
+    /// quota_lines hands it, so `plan: …` starts where the limit rows' labels
+    /// start - with a prefix left in the rows, the drift this PR set out to
+    /// fix would simply move up a line to the one above them.
+    #[test]
+    fn quota_block_indents_the_plan_line_with_the_limit_rows() {
+        let theme = crate::theme::current();
+        let usage = ProviderUsage {
+            plan: Some("member".into()),
+            limits: vec![UsageLimit {
+                label: "Monthly allowance".into(),
+                percentage: Some(64),
+                reset_at: None,
+                detail: None,
+            }],
+            by_model_today: vec![],
+        };
+        let rows = line_texts(&quota_block(
+            &UsageFetchState::Ready(usage),
+            &theme,
+            ClockFormat::Hour24,
+        ));
+
+        assert!(rows[0].starts_with("  quota   "), "{rows:?}");
+        assert_eq!(
+            rows[0].find("plan: member"),
+            rows[1].find("Monthly allowance"),
+            "{rows:?}"
         );
     }
 
@@ -763,6 +994,51 @@ mod tests {
             .map(|(_, cost)| cost.trim().to_string())
     }
 
+    #[test_case(100, 300, 0, Some(75.0) ; "reads_are_hits")]
+    #[test_case(100, 300, 100, Some(60.0) ; "writes_are_misses")]
+    #[test_case(100, 0, 0, Some(0.0) ; "no_hits")]
+    #[test_case(0, 0, 0, None ; "nothing_reported")]
+    fn cache_hit_rate_counts_writes_as_misses(
+        input: u64,
+        cache_read: u64,
+        cache_creation: u64,
+        expected: Option<f64>,
+    ) {
+        assert_eq!(cache_hit_rate(input, cache_creation, cache_read), expected);
+    }
+
+    #[test]
+    fn hit_rate_shows_per_model_and_in_the_session_total() {
+        let model = test_model();
+        let cached = TokenUsage {
+            input: CACHED_INPUT,
+            cache_read: CACHED_READ,
+            ..Default::default()
+        };
+        let usage = StoredTokenUsage {
+            input: CACHED_INPUT,
+            cache_read: CACHED_READ,
+            ..Default::default()
+        };
+        let by_model = HashMap::from([(model.id.clone(), usage)]);
+        let rows = modal_rows(&cached, None, &by_model, &model);
+
+        let totals = rows
+            .iter()
+            .find(|line| line.contains("cache write"))
+            .unwrap_or_else(|| panic!("no totals row: {rows:?}"));
+        assert!(
+            totals.contains(&format!("hit {CACHE_HIT_TEXT}")),
+            "{totals}"
+        );
+
+        let model_row = rows
+            .iter()
+            .find(|line| line.contains(&model.id))
+            .unwrap_or_else(|| panic!("no model row: {rows:?}"));
+        assert!(model_row.contains(CACHE_HIT_TEXT), "{model_row}");
+    }
+
     /// Rows are keyed by `provider/id`, so the same model served by two
     /// providers stays in two sections, and a slash-less row (written by a
     /// provider-less `add_model_usage`, never a real turn) falls back to the
@@ -797,7 +1073,7 @@ mod tests {
             format!(
                 "{PREFIX}{}{}",
                 provider_display(p),
-                if p == "anthropic" { ACTIVE_MARK } else { "" }
+                if p == "anthropic" { ACTIVE_MARK } else { "" },
             )
         };
         let headers: Vec<String> = ["anthropic", "provider-a", "provider-b"]
@@ -808,7 +1084,7 @@ mod tests {
         assert_eq!(sections.len(), 3, "one section per provider: {rows:?}");
         assert_eq!(
             rows.iter()
-                .filter(|l| l.ends_with(ACTIVE_MARK.trim_start()))
+                .filter(|l| l.contains(ACTIVE_MARK.trim_start()))
                 .count(),
             1,
             "only the current provider is marked active: {rows:?}"
@@ -857,6 +1133,10 @@ mod tests {
     }
 
     fn render(modal: &mut UsageModal) -> String {
+        render_rows(modal, &HashMap::new())
+    }
+
+    fn render_rows(modal: &mut UsageModal, by_model: &HashMap<String, StoredTokenUsage>) -> String {
         let backend = ratatui::backend::TestBackend::new(120, 30);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         let model = test_model();
@@ -864,7 +1144,7 @@ mod tests {
             total: &TokenUsage::default(),
             total_cost: None,
             total_list_cost: None,
-            by_model: &HashMap::new(),
+            by_model,
             model: &model,
             fast: false,
             clock_format: ClockFormat::Hour24,
@@ -875,6 +1155,20 @@ mod tests {
             })
             .unwrap();
         buffer_text(terminal.backend().buffer())
+    }
+
+    /// The hit column made rows wider than the 70 inner columns a 60% popup
+    /// leaves on a 120-column terminal, so the last column was cut off. The
+    /// popup has to grow to the widest line instead of clipping it.
+    #[test]
+    fn a_wide_row_still_reaches_the_last_column() {
+        let mut modal = UsageModal::new();
+        modal.toggle();
+        let model = test_model();
+        let by_model = HashMap::from([(model.id.clone(), stored(Some(RECORDED_COST)))]);
+
+        let text = render_rows(&mut modal, &by_model);
+        assert!(text.contains(RECORDED_TEXT), "cost column clipped: {text}");
     }
 
     /// Nothing wakes the loop when the fetch stores its answer, so the modal

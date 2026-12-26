@@ -12,7 +12,7 @@ use color_eyre::eyre::Context;
 
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, TrustMode};
-use maki_config::{Config, load_env_files};
+use maki_config::{Config, install_context_ceiling, load_env_files};
 use maki_lua::{DiscoveredPackage, InitFiles, Interaction, PluginHost};
 use maki_storage::StateDir;
 
@@ -192,6 +192,7 @@ async fn cli_stack(
                 .into_config(&names(host)?)
                 .context("invalid config")?;
             config.validate()?;
+            install_context_ceiling(config.context_window);
             Ok(config)
         },
     )

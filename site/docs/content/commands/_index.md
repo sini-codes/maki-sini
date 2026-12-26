@@ -27,10 +27,12 @@ Type `/` in the input box to open the command palette.
 | `/btw` | Ask a quick question (no tools, no history pollution) |
 | `/yolo` | Toggle YOLO mode (skip all permission prompts) |
 | `/fast` | Toggle fast mode (Anthropic Opus or Codex subscription models) |
+| `/context` | Show or cap the context window (N: this session, model N: this model, default: clear) |
 | `/workflow` | Toggle workflow mode (task callable inside code_execution) |
 | `/exit` | Exit the application |
 | `/reload` | Reload plugins and config (! stops background tasks) |
 | `/trust` | Trust this folder: load its project config and save project answers |
+| `/permissions` | View and remove permission rules |
 | `/packupdate` | Update packages (++lockfile, ! skips review) |
 | `/packdel` | Remove undeclared packages (++all, or a name) |
 | `/memory` | View, edit, and delete memory files |
@@ -125,9 +127,9 @@ Aliasing adds a name, so both stay in the palette. Any command works as a target
 - Needs `agent`, `session_write`: `/compact`, custom commands, MCP prompts.
 - Needs `session_write`: `/new`, `/fork`.
 - Needs `session_write`, `session_settings`: `/rename`, `/sessions`.
-- Needs `session_settings`: `/model`, `/cd`, `/fast`, `/workflow`, `/thinking`.
+- Needs `session_settings`: `/model`, `/cd`, `/fast`, `/context`, `/workflow`, `/thinking`.
 - Needs what its owner holds: every other plugin command, as described below.
-- Only when you type it: `/yolo`, `/trust`, `/packupdate`, `/packdel`. These change permissions, folder trust, or installed packages.
+- Only when you type it: `/yolo`, `/trust`, `/permissions`, `/packupdate`, `/packdel`. These change permissions, folder trust, or installed packages.
 
 A plugin command's handler runs with the grants of the plugin that registered it. The caller picks the arguments, so it must hold at least the same reach:
 

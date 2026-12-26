@@ -4,6 +4,7 @@ use std::future::Future;
 use std::iter;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::time::Duration;
 use tokio::sync::mpsc::unbounded_channel;
 
 use arc_swap::ArcSwap;
@@ -1227,8 +1228,9 @@ struct PluginProvider {
 impl PluginProvider {
     /// The single place `map_error` is applied, so it cannot cover streaming
     /// and miss the rest. The hook may restate the status and the message and
-    /// nothing else: `retry_after` is what the server actually asked for, and
-    /// retryability is derived from the status by `retry_kind`.
+    /// nothing else: `retry_after` and `retry_refused` are what the server
+    /// actually said, and retryability is derived from the status by
+    /// `retry_kind`.
     fn mapped<'a, T: Send + 'a>(
         &'a self,
         result: Result<T, AgentError>,
@@ -1241,6 +1243,7 @@ impl PluginProvider {
                 status,
                 message,
                 retry_after,
+                retry_refused,
             }) = result
             else {
                 return result;
@@ -1258,6 +1261,7 @@ impl PluginProvider {
                 status,
                 message,
                 retry_after,
+                retry_refused,
             })
         })
     }
@@ -1414,6 +1418,10 @@ impl Provider for PluginProvider {
 
     fn served_context_window<'a>(&'a self, model: &'a Model) -> BoxFuture<'a, Option<u32>> {
         self.inner.served_context_window(model)
+    }
+
+    fn prompt_cache_ttl(&self) -> Option<Duration> {
+        self.inner.prompt_cache_ttl()
     }
 }
 
@@ -3498,6 +3506,7 @@ mod tests {
             status,
             message: UPSTREAM_SAID_NO.to_string(),
             retry_after,
+            retry_refused: false,
         }
     }
 
@@ -3518,10 +3527,12 @@ mod tests {
         assert_eq!(error.retry_kind(), None);
     }
 
-    /// The hook restates status and message. Retryability and `Retry-After`
-    /// stay maki's to decide.
+    /// The hook restates status and message. Retryability, `Retry-After` and
+    /// `x-should-retry` stay maki's to decide.
+    #[test_case(false ; "a_retry_the_server_allows")]
+    #[test_case(true  ; "a_retry_the_server_refused")]
     #[tokio::test]
-    async fn map_error_remaps_the_status_only() {
+    async fn map_error_remaps_the_status_only(retry_refused: bool) {
         const RETRY_AFTER: Duration = Duration::from_secs(7);
         const REMAPPED: &str = "slow down";
         let provider = provider_with(ProviderHooks {
@@ -3533,7 +3544,12 @@ mod tests {
         });
 
         let error = provider
-            .mapped::<()>(Err(api_error(NOT_RETRYABLE, Some(RETRY_AFTER))))
+            .mapped::<()>(Err(AgentError::Api {
+                status: NOT_RETRYABLE,
+                message: UPSTREAM_SAID_NO.to_string(),
+                retry_after: Some(RETRY_AFTER),
+                retry_refused,
+            }))
             .await
             .unwrap_err();
 
@@ -3542,6 +3558,7 @@ mod tests {
         );
         assert_eq!(error.retry_kind(), Some(RetryKind::RateLimit));
         assert_eq!(error.retry_after(), Some(RETRY_AFTER));
+        assert_eq!(error.is_retry_refused(), retry_refused);
     }
 
     #[test]

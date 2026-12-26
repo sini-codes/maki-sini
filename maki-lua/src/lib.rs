@@ -5,6 +5,7 @@ pub mod chunks;
 pub mod docs;
 pub mod docs_render;
 mod error;
+pub(crate) mod grammar;
 mod jobs;
 pub mod key;
 mod key_lint;
@@ -40,6 +41,7 @@ pub use api::util::command::{
 };
 pub use docs::{DocKind, FnDoc, ModuleDoc, ParamDoc, api_docs};
 pub use error::PluginError;
+pub use grammar::GRAMMAR_THREAD_NAME;
 pub use jobs::set_shell_preference;
 pub use key::{Key, PASTE, RESERVED_KEYS, is_reserved};
 pub use key_lint::KEY_WARNING;
@@ -68,7 +70,7 @@ pub mod test_support {
     use tokio::sync::mpsc::unbounded_channel;
 
     pub use crate::api::autocmd::content_omitted_message;
-    pub use crate::api::card::{FAILED, ONE_TOOL, RUNNING, TOOL_MARK};
+    pub use crate::api::card::FINISHED_MARK;
     use crate::api::keymap::{InputMode, KeymapStore, KeymapWriter, SetOpts};
     use crate::api::util::command::{
         HintEntries, HintReader, HintWriter, LuaCommandInfo, LuaCommandReader, LuaCommandWriter,
@@ -76,15 +78,78 @@ pub mod test_support {
     };
     pub use crate::api::util::dispatch::MAX_HOOK_DEPTH;
     use crate::key::Key;
-    use crate::runtime::Request;
+    pub use crate::language::{
+        BUILT_IN_ERR, BUILTIN_SHIPS_ERR, GRAMMAR_NEEDS_RUN_ERR, GRAMMAR_NOT_FOUND_ERR,
+        LANG_NOT_FOUND_ERR, NAME_BOUND_ERR,
+    };
+    use crate::loader::bundled_plugin;
+    pub use crate::plugin_permissions::PERMISSION_DENIED;
     pub use crate::runtime::layer_skipped_message;
-    use crate::{EventHandle, KeybindTicket, KeymapReader, PluginPermissions, SessionEndReason};
+    use crate::runtime::{LoadChunk, LoadContext, Request};
+    use crate::{
+        EventHandle, KeybindTicket, KeymapReader, PluginError, PluginHost, PluginPermissions,
+        SessionEndReason,
+    };
     use maki_agent::SharedBuf;
+    use maki_providers::plugin::DeclAuthority;
     use maki_storage::id::MakiId;
+    use serde_json::{Map, Value};
     use tokio::runtime::Runtime;
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::oneshot;
     use tokio::time::timeout;
+
+    /// How [`load_source_as_bundled`] runs its source. The default is a
+    /// trusted plugin with no options.
+    pub struct BundledLoad<'a> {
+        pub permissions: PluginPermissions,
+        pub opts: Map<String, Value>,
+        /// Bundled plugins whose modules the source may `require` besides
+        /// its own and `lib`, for specs sharing another plugin's helpers.
+        pub also_requires: &'a [&'a str],
+    }
+
+    impl Default for BundledLoad<'_> {
+        fn default() -> Self {
+            Self {
+                permissions: PluginPermissions::trusted(),
+                opts: Map::new(),
+                also_requires: &[],
+            }
+        }
+    }
+
+    /// Runs `source` as bundled plugin `name`, so it can `require` that
+    /// plugin's own modules. The one way a test runs a bundled plugin's code,
+    /// its spec or its `init.lua` behind stubs. Only tests get to skip the
+    /// manifest and still hold built-in authority, so this stays out of
+    /// [`PluginHost`]'s own API.
+    pub fn load_source_as_bundled(
+        host: &PluginHost,
+        name: &str,
+        source: &str,
+        load: BundledLoad,
+    ) -> Result<(), PluginError> {
+        let also_requires = load
+            .also_requires
+            .iter()
+            .map(|plugin| {
+                bundled_plugin(plugin).ok_or_else(|| PluginError::UnknownPlugin {
+                    plugin: (*plugin).to_owned(),
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        host.send_load(
+            Arc::from(name),
+            vec![LoadChunk::new(name, source)],
+            LoadContext {
+                authority: DeclAuthority::Bundled,
+                opts: Arc::new(load.opts),
+                also_requires,
+                ..LoadContext::plain(None, load.permissions)
+            },
+        )
+    }
 
     /// The runtime [`crate::PluginHost::start`] puts a host on, for the sync
     /// side of a test to drive futures with.
@@ -202,7 +267,7 @@ pub mod test_support {
         }
 
         /// Next fired autocmd as `(event, data)`, skipping other requests.
-        pub fn try_recv_autocmd(&self) -> Option<(String, serde_json::Value)> {
+        pub fn try_recv_autocmd(&self) -> Option<(String, Value)> {
             while let Ok(req) = self.0.lock().unwrap().try_recv() {
                 if let Request::FireAutocmd { event, data, .. } = req {
                     return Some((event, data));
@@ -226,7 +291,7 @@ pub mod test_support {
     /// [`crate::agent_autocmd::HostEvent`] carries. Kept off [`EventHandle`]
     /// on purpose: host code would have to import it from `test_support`,
     /// which makes an unclassified event easy to catch in review.
-    pub fn fire_autocmd(handle: &EventHandle, event: &str, data: serde_json::Value) {
+    pub fn fire_autocmd(handle: &EventHandle, event: &str, data: Value) {
         let _ = handle.tx.send(Request::FireAutocmd {
             event: event.to_owned(),
             data,

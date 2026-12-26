@@ -14,8 +14,12 @@
 local ToolView = require("maki.tool_view")
 
 local MAX_BATCH_SIZE = 25
-local SEPARATOR = "──────────────────"
 local BODY_INDENT = "  "
+-- Matches card.rs LINE_COLS: with the row gutter and BODY_INDENT, a board row
+-- still fits one line of an 80-column terminal.
+local BOARD_ROW_COLS = 72
+local ELLIPSIS = "…"
+local RULE_CHAR = "─"
 local ANNOTATION_SEP = " · "
 local MARKDOWN_FORMAT = "markdown"
 -- Same floor as the host's plain text path. Errors and tools without a view
@@ -66,6 +70,10 @@ local INDICATOR = {
   [STATUS.SUCCESS] = { "● ", "tool_success" },
   [STATUS.ERROR] = { "● ", "tool_error" },
 }
+local CANCELLED_INDICATOR = { "● ", "tool_cancelled" }
+-- Matches maki-ui's header_prefix: an empty header drops the trailing space.
+local TOOL_PREFIX_FMT = "%s> "
+local TOOL_PREFIX_BARE_FMT = "%s>"
 
 local description = string.format(
   [[Executes multiple independent tool calls concurrently to reduce round-trips.
@@ -248,15 +256,83 @@ local function indented(line)
   return out
 end
 
-local function append_separator(lines)
-  lines[#lines + 1] = {}
-  lines[#lines + 1] = { { SEPARATOR, "dim" } }
-  lines[#lines + 1] = {}
+-- The divider a ToolView draws under its header is no news either: a
+-- command with no output yet is still best told by the command.
+local function is_blank(line)
+  for _, s in ipairs(line) do
+    if (s[1] or ""):gsub(RULE_CHAR, ""):find("%S") then
+      return false
+    end
+  end
+  return true
+end
+
+-- A child's newest non-blank row says what it does now: a task card's latest
+-- step, a command's latest output line. Once it failed, that row is also why:
+-- a command's error comes last, and so does a task's reason.
+local function now_row(body)
+  for row = #body, 1, -1 do
+    if not is_blank(body[row]) then
+      return row
+    end
+  end
+  return nil
+end
+
+local function first_row(body)
+  for row = 1, #body do
+    if not is_blank(body[row]) then
+      return row
+    end
+  end
+  return nil
+end
+
+-- Cuts inside the span that crosses {cols} and drops the ones after it, so
+-- every span left keeps its style, the way card.rs clips its rows.
+local function clipped(line, cols)
+  local width = 0
+  for _, s in ipairs(line) do
+    width = width + maki.ui.display_width(s[1] or "")
+  end
+  if width <= cols then
+    return line
+  end
+  local out, room = {}, cols - maki.ui.display_width(ELLIPSIS)
+  for _, s in ipairs(line) do
+    local text = s[1] or ""
+    local w = maki.ui.display_width(text)
+    if w > room then
+      out[#out + 1] = { maki.ui.truncate_text(text, room).head .. ELLIPSIS, s[2] }
+      return out
+    end
+    out[#out + 1] = s
+    room = room - w
+  end
+  return out
+end
+
+local function any_running(children)
+  for _, c in ipairs(children) do
+    if not TERMINAL[c.status] then
+      return true
+    end
+  end
+  return false
+end
+
+local function header_text(c)
+  local parts = {}
+  for _, s in ipairs(c.header or {}) do
+    parts[#parts + 1] = s[1] or ""
+  end
+  return table.concat(parts)
 end
 
 local function child_header_line(c)
-  local ind = INDICATOR[c.status]
-  local spans = { { ind[1], ind[2] }, { c.tool .. "> ", "tool_prefix" } }
+  local ind = c.stopped and CANCELLED_INDICATOR or INDICATOR[c.status]
+  local prefix = header_text(c) == "" and TOOL_PREFIX_BARE_FMT or TOOL_PREFIX_FMT
+  local spans = { { ind[1], ind[2] }, { prefix:format(c.tool), "tool_prefix" } }
   for _, s in ipairs(c.header or {}) do
     spans[#spans + 1] = s
   end
@@ -282,24 +358,63 @@ local function child_body_lines(c)
   return c.body_lines
 end
 
+-- A subagent's answer is for the model, which sums it up for the user, so
+-- its preview would only push the batch down. The task id dies with the run,
+-- so a restored child knows it from the state instead.
+local function is_subagent(c)
+  return c.task_id ~= nil or c.subagent == true
+end
+
+-- A folded child shows few rows, each cut to one screen line, so six busy
+-- children still fit a screen. A running subagent shows its whole card,
+-- which keeps only as many rows as `plugins.task.live_lines` asks. Any
+-- other running child shows what it does now, and a child that failed on
+-- its own shows why. The rest show just their header until a click opens
+-- them. Returns the rows, the first row's place in the child buf while it
+-- runs, and whether the whole body is drawn.
+local function child_rows(c, folds)
+  local body = c.buf and child_body_lines(c) or {}
+  if not folds or c.open then
+    return body, nil, true
+  end
+  local running = c.status == STATUS.RUNNING
+  local last = (running or (c.status == STATUS.ERROR and not c.stopped)) and now_row(body)
+  if not last then
+    return {}, nil, false
+  end
+  local first = running and is_subagent(c) and first_row(body) or last
+  local rows = {}
+  for row = first, last do
+    rows[#rows + 1] = clipped(body[row], #BODY_INDENT + BOARD_ROW_COLS)
+  end
+  return rows, running and first or nil, false
+end
+
 -- Lines and click ranges come out of the same pass, so the row -> child
 -- map can never drift from what is on screen. Bodies come from each
--- child's cache; headers are one line each, cheaper to rebuild than to
+-- child's cache, and headers are one line each, cheaper to rebuild than to
 -- track.
-local function render_children(children)
+-- While a child runs, the batch is a board of folded children. A moved batch
+-- stays one for good: each result already came back as a notice, so
+-- unfolding would only repeat them and make the row jump. A batch that
+-- settled in place reads as a report, where only subagent children fold.
+-- A blank line parts every two children, the way the chat parts its own
+-- tool rows, so the spacing never shifts under the reader's eye.
+local function render_children(children, moved)
+  local board = moved or any_running(children)
   local lines, ranges = {}, {}
   for i, c in ipairs(children) do
     if i > 1 then
-      append_separator(lines)
+      lines[#lines + 1] = {}
     end
+    local folds = board or is_subagent(c)
+    local rows, now, full = child_rows(c, folds)
     local first = #lines + 1
-    lines[#lines + 1] = child_header_line(c)
-    if c.buf then
-      for _, l in ipairs(child_body_lines(c)) do
-        lines[#lines + 1] = l
-      end
+    lines[first] = child_header_line(c)
+    for _, l in ipairs(rows) do
+      lines[#lines + 1] = l
     end
-    ranges[i] = { first = first, last = #lines }
+    ranges[i] = { first = first, last = #lines, now = now, full = full, folds = folds }
   end
   return lines, ranges
 end
@@ -342,7 +457,7 @@ local function render_llm(children, named)
   return sections .. string.format(SUMMARY_ALL_OK_FMT, total)
 end
 
-local function to_state(children)
+local function to_state(children, moved)
   local out = {}
   for i, c in ipairs(children) do
     out[i] = {
@@ -351,9 +466,12 @@ local function to_state(children)
       output = c.output,
       annotation = c.annotation,
       usage = c.usage,
+      stopped = c.stopped or nil,
+      subagent = is_subagent(c) or nil,
+      open = c.open or nil,
     }
   end
-  return { children = out }
+  return { children = out, moved = moved or nil }
 end
 
 -- Try to recover per-child results from `## tool` sections in the LLM
@@ -410,8 +528,8 @@ end
 local Batch = {}
 Batch.__index = Batch
 
-function Batch.new(children, cctx)
-  local self = setmetatable({ children = children, cctx = cctx }, Batch)
+function Batch.new(children, cctx, moved)
+  local self = setmetatable({ children = children, cctx = cctx, moved = moved }, Batch)
   self.buf = maki.ui.buf()
   -- A click fans out to child bufs, and every child change event would
   -- recompose the whole batch; mute them and recompose once at the end.
@@ -436,7 +554,8 @@ function Batch.new(children, cctx)
 end
 
 function Batch:rerender()
-  local lines, ranges = render_children(self.children)
+  self.moved = self.moved or (self.ctx ~= nil and self.ctx:backgrounded())
+  local lines, ranges = render_children(self.children, self.moved)
   self.ranges = ranges
   -- All head: a moved batch keeps drawing its children in its row.
   self.buf:set_lines(lines, { head = #lines })
@@ -460,23 +579,30 @@ function Batch:attach_body(c)
 end
 
 -- Forward the click to the child's own buf so its real toggle logic
--- runs. A row inside a child's range becomes that child's buffer row;
--- row 0 (the header, or the expand replay on restore) and unmapped rows
--- go to every child.
+-- runs. A row inside a child's range becomes that child's buffer row, and
+-- a folded running child shows only its newest rows, so a click counts from
+-- the first of them.
+-- Row 0 (the header, or the expand replay on restore) and unmapped rows
+-- go to every child drawn in full, since a cut one would toggle out of
+-- sight. A finished child that folds opens on any click and folds again on
+-- a click on its header. Clicks made while the batch runs are never
+-- replayed, so the state keeps which children are open. Replayed clicks
+-- then land on the layout they were measured against.
 function Batch:route_click(row)
-  if row >= 1 then
-    for i, r in ipairs(self.ranges) do
-      if row >= r.first and row <= r.last then
-        local c = self.children[i]
-        if c.buf then
-          c.buf:click({ row = row - r.first })
-        end
-        return
+  for i, r in ipairs(self.ranges) do
+    if row >= r.first and row <= r.last then
+      local c = self.children[i]
+      local child_row = row - r.first
+      if r.folds and TERMINAL[c.status] and (not r.full or child_row == 0) then
+        c.open = not c.open
+      elseif c.buf then
+        c.buf:click({ row = child_row > 0 and r.now and r.now + child_row - 1 or child_row })
       end
+      return
     end
   end
-  for _, c in ipairs(self.children) do
-    if c.buf then
+  for i, c in ipairs(self.children) do
+    if c.buf and self.ranges[i].full then
       c.buf:click({ row = 0 })
     end
   end
@@ -506,7 +632,7 @@ function Batch:settle(c, status, output)
   c.swept = nil
   c.status = status
   c.output = output
-  c.stopped = status == STATUS.ERROR and self.ctx:cancelled()
+  c.stopped = status == STATUS.ERROR and (self.ctx:cancelled() or ToolView.is_stopped(output))
   self:attach_body(c)
   self:report_finished()
   self:rerender()
@@ -524,8 +650,6 @@ function Batch:run_child(c, ctx)
   self:rerender()
   local text, err, format = maki.agent.call_tool(ctx, c.tool, c.params, {
     output_mode = ctx:output_mode(),
-    -- Clicks on a still-streaming child are a no-op: its click handler
-    -- lives on the child's own handle, not on this wrapper buf.
     on_live_buf = function(b)
       self:watch(c, b)
       self:rerender()
@@ -580,12 +704,7 @@ function Batch:unreported()
 end
 
 function Batch:any_running()
-  for _, c in ipairs(self.children) do
-    if not TERMINAL[c.status] then
-      return true
-    end
-  end
-  return false
+  return any_running(self.children)
 end
 
 -- What the hook would answer now, so the row's hint shows only when a
@@ -661,16 +780,8 @@ function Batch:reply()
     format = all_markdown(children) and MARKDOWN_FORMAT or nil,
     is_error = self.cancelled,
     body = self.buf,
-    state = to_state(self.children),
+    state = to_state(self.children, self.moved),
   }
-end
-
-local function header_text(c)
-  local parts = {}
-  for _, s in ipairs(c.header or {}) do
-    parts[#parts + 1] = s[1] or ""
-  end
-  return table.concat(parts)
 end
 
 -- Once the batch moves, each child gets its own row under it in `/tasks`,
@@ -864,8 +975,11 @@ local function restore(input, output, _is_error, rctx)
       c.status = TERMINAL[sc.status] and sc.status or STATUS.ERROR
       c.output, c.annotation = sc.output, sc.annotation
       c.usage = sc.usage
+      c.stopped = c.status == STATUS.ERROR and sc.stopped == true
+      c.subagent = sc.subagent == true
+      c.open = sc.open == true
     end
-    return Batch.new(children, cctx).buf
+    return Batch.new(children, cctx, st and st.moved == true).buf
   end
   return fallback_restore(children, output, tol)
 end

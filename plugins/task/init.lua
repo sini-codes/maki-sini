@@ -20,16 +20,35 @@ end
 local DEFAULT_OUTPUT_LINES = 3
 -- A task waiting for a slot has no subagent yet, so this is the one frame the
 -- plugin draws on the card itself.
-local WAIT_FRAME = { { { "waiting for a free subagent slot", "dim" } } }
+local WAIT_MARK = "○ "
+local WAIT_TEXT = "waiting for a free subagent slot"
+local WAIT_FRAME = { { { WAIT_MARK, "dim" }, { WAIT_TEXT, "dim" } } }
 local MOVED_RECEIPT = "Subagent %s"
-local FOREGROUND_NOTE = "[Could not start in the background (%s). Ran in the foreground.]"
+-- The runtime tail names task_stop beside the id tag; the plugin's own line
+-- anchors task_message there, where the model first learns the id.
+local STEER_NOTE = ". Message it with task_message while it runs"
+local FOREGROUND_NOTE = ToolView.FOREGROUND_LEAD .. "%s). Ran in the foreground.]"
+
+local failed = {}
+local CONTINUE = "Continue the original task from where you stopped."
+local RESUME_HINT = ToolView.RESUME_LEAD
+  .. '{"resume":%q,"description":"resume","prompt":"'
+  .. CONTINUE
+  .. '"}. `prompt` can carry new instructions instead.'
+local NO_CHECKPOINT = "No failed task to resume with id %s in this chat."
+
+maki.api.create_autocmd("SessionEnd", {
+  callback = function(ev)
+    failed[ev.data.session_id] = nil
+  end,
+})
 
 local description = [[Launch an autonomous general-purpose subagent with full tool and skill access to perform tasks independently. Best combined with batch.
 
 Notes:
 1. Launch multiple tasks concurrently when possible.
 2. Specify `model` and `thinking` (default "medium", uncapped by parent) as needed for the task.
-3. Pass `resume` with a finished task's id to continue that subagent with its full prior conversation intact.
+3. New tasks start fresh. Include needed context, or pass `resume` with a finished or failed task's id to continue its conversation and tool results.
 4. For background tasks, use `task_inspect` to check progress, `task_message` to steer or answer an `ask_parent` question, and `task_stop` to cancel.
 5. The agent's result is not visible to the user. Summarize it in your response.
 6. Tell it to return concise summaries with file:line refs, not full file contents.
@@ -43,19 +62,71 @@ local examples = {
   },
 }
 
+local function output_lines(ctx)
+  local tol = ctx:tool_output_lines()
+  return (tol and tol.task) or DEFAULT_OUTPUT_LINES
+end
+
 -- Standalone runs render markdown on the Rust side (format = "markdown").
 -- This mirrors it for restore, batch children and a row that drew a card.
-local function result_body(output, is_error, ctx)
-  local tol = ctx:tool_output_lines()
-  return ToolView.restore_markdown(output, is_error, {
-    max_lines = (tol and tol.task) or DEFAULT_OUTPUT_LINES,
+local function result_body(output, ctx)
+  return ToolView.restore_markdown(output, false, {
+    max_lines = output_lines(ctx),
     keep = "head",
     max_line_bytes = output_limits.DEFAULT_MAX_LINE_BYTES,
   })
 end
 
+-- What the user sees of a failed or stopped run: the card's last {frame}, if
+-- it drew one, then the reply without the notes that talk to the model. The
+-- user already watched the card run where it ran. The reason goes last, where
+-- a batch board looks for a child's newest row. The host writes the whole
+-- reply once more under a body that lacks the reply's last line, so the view
+-- keeps the tail and never cuts a line short.
+local function failure_body(output, ctx, frame)
+  local reason, lines = ToolView.task_reply(output)
+  while #lines > 0 and not lines[#lines]:find("%S") do
+    lines[#lines] = nil
+  end
+  local buf = maki.ui.buf()
+  local view = ToolView.new(buf, {
+    max_lines = output_lines(ctx),
+    keep = "tail",
+  })
+  if frame and #frame > 0 then
+    view:set_header(frame)
+  end
+  for _, line in ipairs(lines) do
+    view:append(line)
+  end
+  view:append(reason)
+  view:finish()
+  buf:on("click", function()
+    view:toggle()
+  end)
+  return buf
+end
+
 local function handler(input, ctx)
-  local prepared, prepare_err = Runner.prepare(input, ctx)
+  local sid = ctx:session_id()
+  local previous = input.resume and failed[sid] and failed[sid][input.resume]
+  if previous then
+    if previous.owner ~= ctx:task_id() then
+      return { llm_output = NO_CHECKPOINT:format(input.resume), is_error = true }
+    end
+    for key in pairs(input) do
+      if key ~= "resume" and key ~= "prompt" and key ~= "background" and key ~= "description" then
+        return {
+          llm_output = "A resumed task only accepts resume, prompt, background and description.",
+          is_error = true,
+        }
+      end
+    end
+  elseif not input.resume and (not input.description or not input.prompt) then
+    return { llm_output = "A new task requires description and prompt.", is_error = true }
+  end
+  local task_input = previous and previous.input or input
+  local prepared, prepare_err = Runner.prepare(task_input, ctx, previous)
   if prepare_err then
     return { llm_output = prepare_err, is_error = true }
   end
@@ -66,15 +137,27 @@ local function handler(input, ctx)
 
   -- Opened before the slot wait, so a moved task waiting for a slot can
   -- already take messages: they ride with its first prompt.
+  if previous then
+    prepared.options.checkpoint = previous.checkpoint
+    prepared.message = (input.prompt and input.prompt ~= "") and input.prompt or CONTINUE
+    if prepared.capture then
+      prepared.capture.value = previous.value
+    end
+  end
   local sess, sess_err = maki.agent.session(ctx, prepared.options)
   if sess_err then
     return { llm_output = prepared.error_context .. sess_err, is_error = true }
   end
-  if prepared.ask_state and sess.id then
-    prepared.ask_state.id = sess:id()
+  if previous then
+    if not failed[sid] or failed[sid][input.resume] ~= previous then
+      sess:close()
+      return { llm_output = NO_CHECKPOINT:format(input.resume), is_error = true }
+    end
+    failed[sid][input.resume] = nil
   end
   local function receipt()
-    return string.format(MOVED_RECEIPT, prepared.options.name)
+    local note = Runner.allow_background and STEER_NOTE or ""
+    return string.format(MOVED_RECEIPT, prepared.options.name) .. note
   end
 
   -- pcall so a raised error cannot leak the permit, pending ask, or session:
@@ -113,7 +196,26 @@ local function handler(input, ctx)
   end)
 
   if prepared.ask_state and prepared.ask_state.id then
-    Asks.clear(ctx:session_id(), prepared.ask_state.id, false)
+    Asks.clear(sid, prepared.ask_state.id, false)
+  end
+  -- A stop ends the session and leaves no checkpoint.
+  if ok and out.is_error and sid and not ctx:cancelled() then
+    local checkpoint = sess:checkpoint()
+    if checkpoint then
+      local id = sess:id()
+      failed[sid] = failed[sid] or {}
+      failed[sid][id] = {
+        owner = ctx:task_id(),
+        checkpoint = checkpoint,
+        input = task_input,
+        model_spec = prepared.options.model_spec,
+        thinking = prepared.options.thinking,
+        fast = prepared.options.fast,
+        value = prepared.capture and prepared.capture.value,
+      }
+      -- First, so the reply's last line is one the failure body shows.
+      out.llm_output = RESUME_HINT:format(id) .. "\n" .. out.llm_output
+    end
   end
   sess:close(ok and out or { llm_output = tostring(out), is_error = true })
   if permit then
@@ -122,11 +224,12 @@ local function handler(input, ctx)
   if not ok then
     error(out, 0)
   end
-  -- A good run hands the row back empty, so it needs a body. A failed one
-  -- keeps its card, and the host writes the error under it, so a body would
-  -- show that error twice.
-  if not out.is_error then
-    out.body = result_body(out.llm_output, out.is_error, ctx)
+  -- The card stays on the row until the reply's body replaces it: a good run
+  -- shows its result, a failed one the card's last frame above why it failed.
+  if out.is_error then
+    out.body = failure_body(out.llm_output, ctx, card:get_lines())
+  else
+    out.body = result_body(out.llm_output, ctx)
   end
   if foreground_note then
     out.llm_output = foreground_note .. "\n\n" .. out.llm_output
@@ -135,11 +238,27 @@ local function handler(input, ctx)
 end
 
 local function header(input)
-  return input.description
+  return input.description or input.resume
 end
 
 local function restore(_input, output, is_error, ctx)
-  return result_body(output, is_error, ctx)
+  if is_error then
+    -- Older builds put the hint last. The failure body leaves it out, so the
+    -- host would print the whole reply again below it. With no body, the
+    -- host prints it just once. A split, because an unanchored match for the
+    -- last line is quadratic in its length and can stall the shared VM.
+    local lines = maki.split(output, "\n")
+    for i = #lines, 1, -1 do
+      if lines[i]:find("%S") then
+        if lines[i]:sub(1, #ToolView.RESUME_LEAD) == ToolView.RESUME_LEAD then
+          return nil
+        end
+        break
+      end
+    end
+    return failure_body(output, ctx)
+  end
+  return result_body(output, ctx)
 end
 
 maki.api.register_tool({

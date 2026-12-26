@@ -2,7 +2,6 @@ local th = require("maki.test_helpers")
 local helpers = require("tests.helpers")
 local case = th.case
 local eq = th.eq
-local indexer = require("indexer")
 local idx = helpers.idx
 local has = helpers.has
 local lacks = helpers.lacks
@@ -172,9 +171,9 @@ case("v_rejects_other_languages_and_parse_errors", function()
     "Definition identity (n : nat) : nat := n.\nLemma identity_eq : forall n, identity n = n.\nProof. reflexivity. Qed.\n",
     "fn valid() {}\nstruct Broken {\n",
   }) do
-    local result, err = indexer.index_source(src, "v")
+    local result, err = helpers.index_source(src, "v")
     eq(result, nil)
-    eq(err, PARSE_ERROR)
+    eq(err, "v: " .. PARSE_ERROR)
   end
 end)
 

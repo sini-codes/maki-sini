@@ -163,6 +163,13 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         plugin_access: CHANGES_SETTINGS,
     },
     BuiltinCommand {
+        name: "/context",
+        description: "Show or cap the context window (N: this session, model N: this model, default: clear)",
+        max_args: 2,
+        bang: false,
+        plugin_access: CHANGES_SETTINGS,
+    },
+    BuiltinCommand {
         name: "/workflow",
         description: "Toggle workflow mode (task callable inside code_execution)",
         max_args: 0,

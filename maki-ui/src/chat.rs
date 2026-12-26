@@ -260,24 +260,26 @@ impl Chat {
                 context_size_before,
                 context_size_after,
                 duration_ms,
+                plugin,
                 ..
             } => {
                 self.messages_panel.flush();
+                let source = plugin.map(|name| format!(" ({name})")).unwrap_or_default();
                 self.messages_panel.push(DisplayMessage::new(
                     DisplayRole::Notice,
                     format!(
-                        "Compacted in {:.1}s · context {} → {} tokens",
+                        "Compacted in {:.1}s{source} · context {} → {} tokens",
                         Duration::from_millis(duration_ms).as_secs_f64(),
                         format_tokens(context_size_before),
                         format_tokens(context_size_after),
                     ),
                 ));
             }
-    // The App takes these before they reach a chat.
-    AgentEvent::QueueItemConsumed { .. }
-    | AgentEvent::AuthRequired
-    | AgentEvent::Retry { .. } => {}
-            AgentEvent::QueueDrained => {}
+            // The App takes these before they reach a chat.
+            AgentEvent::QueueItemConsumed { .. }
+            | AgentEvent::AuthRequired
+            | AgentEvent::Retry { .. } => {}
+            AgentEvent::QueueDrained | AgentEvent::RunStarted { .. } => {}
             AgentEvent::ToolMovable { id, movable } => {
                 self.messages_panel.set_tool_movable(&id, movable);
             }
@@ -760,6 +762,11 @@ impl Chat {
     pub fn tool_turn_usage(&self, tool_id: &str) -> Option<&str> {
         self.messages_panel.tool_turn_usage(tool_id)
     }
+
+    #[cfg(test)]
+    pub fn tool_annotation(&self, tool_id: &str) -> Option<&str> {
+        self.messages_panel.tool_annotation(tool_id)
+    }
 }
 
 pub fn history_to_display(
@@ -1040,6 +1047,9 @@ mod tests {
     const COMPACTION_ERROR: &str = "compaction failed";
     const COMPACTED_ZERO: &str = "Compacted in 0.0s · context 0 → 0 tokens";
     const COMPACTED_CONTEXT: &str = "Compacted in 12.4s · context 148.0k → 23.0k tokens";
+    const COMPACTION_PLUGIN: &str = "compaction";
+    const COMPACTED_BY_PLUGIN: &str =
+        "Compacted in 12.4s (compaction) · context 148.0k → 23.0k tokens";
 
     fn image() -> ImageSource {
         ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))
@@ -1630,12 +1640,14 @@ mod tests {
         );
     }
 
-    #[test_case(0, 0, 0, COMPACTED_ZERO ; "zero")]
-    #[test_case(12_400, 148_000, 23_000, COMPACTED_CONTEXT ; "typical_context")]
+    #[test_case(0, 0, 0, None, COMPACTED_ZERO ; "zero")]
+    #[test_case(12_400, 148_000, 23_000, None, COMPACTED_CONTEXT ; "typical_context")]
+    #[test_case(12_400, 148_000, 23_000, Some(COMPACTION_PLUGIN), COMPACTED_BY_PLUGIN ; "names_the_plugin")]
     fn compaction_done_flushes_streaming_buffers(
         duration_ms: u64,
         context_size_before: u32,
         context_size_after: u32,
+        plugin: Option<&str>,
         expected: &str,
     ) {
         let mut chat = chat();
@@ -1653,6 +1665,7 @@ mod tests {
             context_window: 0,
             summary: COMPACTION_SUMMARY.into(),
             duration_ms,
+            plugin: plugin.map(str::to_owned),
         });
         assert!(chat.streaming_text_is_empty());
         assert!(chat.streaming_thinking_is_empty());

@@ -57,14 +57,14 @@ Only you can move a subagent's call. Inside a subagent, `background = true`, `ct
 
 ## After a move
 
-The tool writes the receipt, and Maki adds a sentence with the task id. It tells the model to carry on or end its turn rather than poll, and to call `task_stop` if the task is no longer needed:
+The tool writes the receipt, and Maki adds a sentence with the task id. It tells the model not to poll or sleep for the result, since it arrives as a message in a later turn, and to call `task_stop` if the task is no longer needed:
 
 ```
 Running in the background. Last 3 lines:
 ...
 Full output: <path>
 
-Moved to the background by the user (task <id>). Its result arrives as a message. Do not poll or sleep for it: ...
+Moved to the background by the user (task <id>). Its result arrives as a message in a later turn, so ending your turn does not lose it. Do not poll or sleep for it: ...
 ```
 
 The call's row shrinks to one line, except a batch row, which keeps every child's status live. Click it to open the task tab, where the output streams. When the task ends, the row says how: `done`, `failed`, `cancelled`, or `lost` for a task that died with Maki.
@@ -90,7 +90,7 @@ Other moved calls cannot prompt. A tool they call after the move is denied unles
   Running
   ⠹ Start the dev server                    30s · bash
   Finished
-  ✓ Review the diff                23s · $0.004 · task
+  ● Review the diff                23s · $0.004 · task
 ```
 
 | Key | Effect |
@@ -257,4 +257,4 @@ These modes have no `Ctrl+B`. Where moves are on, the model can still move work 
 | `-p` / `--print`, SDK | Off unless you pass `--background-timeout` | See [Headless Mode](/docs/headless/#background-tasks), which also explains why moves are off. |
 | ACP | On unless you pass `--background-timeout 0` | Arrive with the next prompt. No turn starts on its own. Closing the session stops the work. See [ACP](/docs/acp/#background-tasks). |
 
-Nobody answers a moved subagent's prompts here, so they are denied and its tools need [allow rules](/docs/permissions/).
+A moved subagent reports to the client as a foreground one does, and its permission prompts reach ACP and SDK clients the same way. `-p` answers no prompts, so they are denied there and its tools need [allow rules](/docs/permissions/).

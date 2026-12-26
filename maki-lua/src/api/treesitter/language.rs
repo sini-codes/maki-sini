@@ -1,39 +1,67 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{Lua, Table, Value as LuaValue};
 
-use crate::api::util::pair::{Pair, err_pair};
-use crate::language::Language;
+use crate::api::util::convert::TableExt;
+use crate::api::util::pair::{Pair, pair};
+use crate::language::{self, LANG_NOT_FOUND_ERR, Language};
+use crate::plugin_permissions::{Permission, PluginPermissions, require};
 
 struct LangRegistry {
     lang_to_filetypes: HashMap<String, Vec<String>>,
     filetype_to_lang: HashMap<String, String>,
 }
 
-/// Registers {lang} for use with tree-sitter.
-/// Call this to confirm a language grammar is available. Like
-/// `vim.treesitter.language.add`. Custom grammar paths are not yet supported.
+/// Registers {lang} for tree-sitter, like `vim.treesitter.language.add`.
+/// Call it before `get_parser` or `query.parse` for a Wasm language.
+///
+/// Without `path`, it loads the first `parser/{lang}.wasm` or
+/// `parser/{lang}.wasm.zst` found in enabled built-in plugins, then in
+/// packages, in load order. A package grammar needs that package to hold
+/// `run`. A compiled-in or already added language returns at once.
+///
+/// With `path`, it loads that file, and the calling plugin needs `run`. It
+/// refuses compiled-in names and names an enabled built-in plugin ships.
+///
+/// A name keeps its first grammar until `/reload`. Built-in plugins register
+/// their grammars after `init.lua` runs, so an add by name at the top level
+/// of `init.lua` returns not found. Call it later, as in a tool handler. An
+/// add by path there can take a name a built-in plugin ships.
+///
+/// The first add of a Wasm grammar yields while it compiles. A grammar is
+/// native code, so add only grammars you trust (see the
+/// [trust model](/docs/language-packs/#permissions-and-trust)).
 ///
 /// @param lang string Language name, e.g. `"rust"`.
-/// @param opts table? Options table (the `path` key is not yet supported).
-/// @return (boolean?, string?) `true`, or nil plus an error if {lang} is unknown.
+/// @param opts table? Options:
+///   `path` (string?) the grammar's `.wasm` or `.wasm.zst` file.
+///   `symbol_name` (string?) the name the grammar was generated with. Default:
+///     {lang}, or the only language the grammar exports. Both names may use
+///     only ASCII letters, digits and `_`.
+/// @return (boolean?, string?) `true`, or nil and an error. Raises when `path`
+///   is given and the plugin lacks `run`.
 /// @example
-/// if not maki.treesitter.language.add("lua") then return end
+/// local ok, err = maki.treesitter.language.add("haskell")
+/// ok, err = maki.treesitter.language.add("elm", { path = "/opt/grammars/elm.wasm" })
 #[lua_fn]
-fn add(_lua: &Lua, lang: String, opts: Option<Table>) -> mlua::Result<Pair<bool>> {
-    if let Some(ref opts) = opts
-        && opts.contains_key("path")?
-    {
-        return Err(mlua::Error::runtime(
-            "custom grammar paths not supported yet",
-        ));
-    }
-    if Language::from_name(&lang).is_none() {
-        return Ok(err_pair(format!("language not found: {lang}")));
-    }
-    Ok((Some(true), None))
+async fn add(
+    lua: Lua,
+    #[ctx] permissions: PluginPermissions,
+    lang: String,
+    opts: Option<Table>,
+) -> mlua::Result<Pair<bool>> {
+    let symbol = opts.as_ref().opt::<String>("symbol_name")?;
+    let added = match opts.as_ref().opt::<String>("path")? {
+        None => language::add_by_name(&lua, &lang, symbol).await,
+        Some(path) => {
+            require(&lua, &permissions, Permission::Run)?;
+            language::add_from_path(&lua, &lang, Path::new(&path), symbol).await
+        }
+    };
+    Ok(pair(added.map(|()| true)))
 }
 
 /// Associates {lang} with one or more filetypes, so you can look up the right
@@ -92,7 +120,7 @@ fn register(
 /// local lang = maki.treesitter.language.get_lang("jsx") -- "tsx"
 #[lua_fn]
 fn get_lang(
-    _lua: &Lua,
+    lua: &Lua,
     #[ctx] reg: Arc<Mutex<LangRegistry>>,
     filetype: String,
 ) -> mlua::Result<Option<String>> {
@@ -103,7 +131,7 @@ fn get_lang(
         return Ok(Some(lang.clone()));
     }
     drop(guard);
-    if Language::from_name(&filetype).is_some() {
+    if Language::get(lua, &filetype).is_some() {
         return Ok(Some(filetype));
     }
     Ok(None)
@@ -145,9 +173,9 @@ fn get_filetypes(
 /// for _, nt in ipairs(info.node_types) do print(nt) end
 #[lua_fn]
 fn inspect(lua: &Lua, lang: String) -> mlua::Result<Table> {
-    let language = Language::from_name(&lang)
-        .ok_or_else(|| mlua::Error::runtime(format!("language not found: {lang}")))?
-        .ts_language();
+    let registered = Language::get(lua, &lang)
+        .ok_or_else(|| mlua::Error::runtime(format!("{LANG_NOT_FOUND_ERR}: {lang}")))?;
+    let language = registered.ts();
 
     let tbl = lua.create_table()?;
     tbl.raw_set("abi_version", language.abi_version())?;
@@ -187,17 +215,23 @@ lua_table! {
     /// maki.treesitter.language.add("lua")
     /// maki.treesitter.language.register("lua", "luau")
     /// ```
-    extend "maki.treesitter.language" => fn language_fns(reg: Arc<Mutex<LangRegistry>>), DOCS [
-        add, register(reg), get_lang(reg), get_filetypes(reg), inspect,
+    extend "maki.treesitter.language" => fn language_fns(
+        reg: Arc<Mutex<LangRegistry>>,
+        permissions: PluginPermissions,
+    ), DOCS [
+        add(permissions), register(reg), get_lang(reg), get_filetypes(reg), inspect,
     ]
 }
 
-pub(crate) fn create_language_module(lua: &Lua) -> mlua::Result<Table> {
+pub(crate) fn create_language_module(
+    lua: &Lua,
+    permissions: PluginPermissions,
+) -> mlua::Result<Table> {
     let reg = Arc::new(Mutex::new(LangRegistry {
         lang_to_filetypes: HashMap::new(),
         filetype_to_lang: HashMap::new(),
     }));
     let t = lua.create_table()?;
-    language_fns(&t, lua, reg)?;
+    language_fns(&t, lua, reg, permissions)?;
     Ok(t)
 }

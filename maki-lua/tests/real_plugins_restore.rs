@@ -11,7 +11,7 @@ use maki_agent::tools::ToolRegistry;
 use maki_agent::{AgentEvent, EventSender, SpanStyle};
 use maki_config::ToolOutputLines;
 use maki_highlight::highlight_code;
-use maki_lua::test_support::{fire_autocmd, runtime};
+use maki_lua::test_support::{BundledLoad, fire_autocmd, load_source_as_bundled, runtime};
 use maki_lua::{PluginHost, RestoreReason, Split, UiAction, WinCommand};
 use maki_storage::id::{MakiId, SessionRef};
 use serde_json::{Value, json};
@@ -82,9 +82,9 @@ const BATCH_INPUT_GREP_BASH: &str = r#"{ "tool_calls": [
 fn load_host() -> PluginHost {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source("bash", BASH_SRC).unwrap();
-    host.load_source("grep", GREP_SRC).unwrap();
-    host.load_source("batch", BATCH_SRC).unwrap();
+    load_source_as_bundled(&host, "bash", BASH_SRC, BundledLoad::default()).unwrap();
+    load_source_as_bundled(&host, "grep", GREP_SRC, BundledLoad::default()).unwrap();
+    load_source_as_bundled(&host, "batch", BATCH_SRC, BundledLoad::default()).unwrap();
     host
 }
 
@@ -179,7 +179,7 @@ fn read_restore_keeps_nearby_comment_colors_with_large_context(ending: &str) {
     highlight_code(READ_LANG, &deep_source, "");
 
     let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-    host.load_source("read", READ_SRC).unwrap();
+    load_source_as_bundled(&host, "read", READ_SRC, BundledLoad::default()).unwrap();
     let render = |path: &Path, offset: usize| {
         let handle = host.event_handle();
         let (tx, mut rx) = unbounded_channel();
@@ -295,7 +295,7 @@ fn batch_restore_renders_real_children_and_click_expands_grep() {
     );
     let text = &collapsed.body;
     assert!(text.contains("grep> "), "grep child header: {text}");
-    assert!(text.contains("bash> "), "bash child header: {text}");
+    assert!(text.contains("bash>"), "bash child header: {text}");
     // grep's real view reformats `nr:` into gutter lines.
     assert!(text.contains(" 1 fn main() {}"), "grep gutter: {text}");
     assert!(
@@ -555,6 +555,32 @@ fn failed_call_restores_without_a_body(tool: &str) {
     assert!(r.header.starts_with(MISSING_PATH), "header: {}", r.header);
 }
 
+const TASK_TOOL: &str = "task";
+const TASK_FAILURE: &str = "sub-agent error: overloaded";
+const TASK_RESUME_HINT: &str = "After the problem clears, call task with {\"resume\":\"s1\"}.";
+const TASK_FOREGROUND_NOTE: &str =
+    "[Could not start in the background (no runtime). Ran in the foreground.]";
+
+/// The host draws a failed reply again under a body that lacks its last line.
+/// A task's body leaves out the notes meant for the model, so a reply that
+/// ends on the hint, as older builds wrote it, gets no body and the host
+/// draws it once.
+#[test_case(&format!("{TASK_RESUME_HINT}\n{TASK_FAILURE}"), TASK_FAILURE ; "hint_first_restores_the_reason")]
+#[test_case(&format!("{TASK_FOREGROUND_NOTE}\n\n{TASK_RESUME_HINT}\n{TASK_FAILURE}"), TASK_FAILURE ; "a_foreground_note_is_no_reason")]
+#[test_case(&format!("{TASK_FAILURE}\n\n{TASK_RESUME_HINT}"), "" ; "hint_last_is_left_to_the_host")]
+fn failed_task_restores_without_its_resume_hint(output: &str, body: &str) {
+    let host = PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).unwrap();
+    let mut item = restore_item(
+        TASK_TOOL,
+        json!({ "description": "audit", "prompt": "audit it" }),
+        output,
+        None,
+        Vec::new(),
+    );
+    item.is_error = true;
+    assert_eq!(run_restore(&host, item).body, body);
+}
+
 /// The panel shows the live list, so a call's list stays folded under its
 /// header in the chat. Each recorded click on the row flips it, and restore
 /// replays them, so it builds the list from the input alone and a failed call
@@ -564,7 +590,7 @@ fn failed_call_restores_without_a_body(tool: &str) {
 #[test_case(vec![0, 1] => false ; "second_click_folds")]
 fn todo_write_restore_shows_the_list_once_clicked(clicks: Vec<usize>) -> bool {
     let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-    host.load_source(TODO_TOOL, TODO_SRC).unwrap();
+    load_source_as_bundled(&host, TODO_TOOL, TODO_SRC, BundledLoad::default()).unwrap();
     let input = json!({ "todos": [{ "content": TODO_ITEM, "status": "in_progress" }] });
     let item = in_subagent_load(restore_item(TODO_TOOL, input, "", None, clicks));
 
@@ -575,7 +601,7 @@ fn todo_write_restore_shows_the_list_once_clicked(clicks: Vec<usize>) -> bool {
 fn todo_write_live_call_starts_folded() {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source(TODO_TOOL, TODO_SRC).unwrap();
+    load_source_as_bundled(&host, TODO_TOOL, TODO_SRC, BundledLoad::default()).unwrap();
     let input = json!({ "todos": [{ "content": TODO_ITEM, "status": "in_progress" }] });
 
     let live = exec_live(&host, &reg, TODO_TOOL, input);
@@ -593,7 +619,7 @@ fn todo_write_live_call_starts_folded() {
 fn todo_write_live_call_reports_the_result(input: Value, expected: &str) {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source(TODO_TOOL, TODO_SRC).unwrap();
+    load_source_as_bundled(&host, TODO_TOOL, TODO_SRC, BundledLoad::default()).unwrap();
 
     assert_eq!(exec_live(&host, &reg, TODO_TOOL, input).output, expected);
 }
@@ -603,7 +629,7 @@ fn todo_write_live_call_reports_the_result(input: Value, expected: &str) {
 fn todo_write_toggle_action_hides_a_shown_panel() {
     let reg = Arc::new(ToolRegistry::new());
     let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source(TODO_TOOL, TODO_SRC).unwrap();
+    load_source_as_bundled(&host, TODO_TOOL, TODO_SRC, BundledLoad::default()).unwrap();
     let input = json!({ "todos": [{ "content": TODO_ITEM, "status": "in_progress" }] });
     let mut ctx = maki_agent::tools::test_support::stub_ctx();
     ctx.session_id = Some(session_ref());
@@ -647,7 +673,7 @@ fn todo_write_toggle_action_hides_a_shown_panel() {
 #[test]
 fn todo_load_restore_leaves_the_panel_closed() {
     let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-    host.load_source(TODO_TOOL, TODO_SRC).unwrap();
+    load_source_as_bundled(&host, TODO_TOOL, TODO_SRC, BundledLoad::default()).unwrap();
     let input = json!({ "todos": [{ "content": TODO_ITEM, "status": "in_progress" }] });
     run_restore(
         &host,
@@ -678,7 +704,7 @@ fn todo_load_restore_leaves_the_panel_closed() {
 fn todo_panel_opens_in_the_tab_of_each_writing_session() {
     let reg = Arc::new(ToolRegistry::new());
     let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source(TODO_TOOL, TODO_SRC).unwrap();
+    load_source_as_bundled(&host, TODO_TOOL, TODO_SRC, BundledLoad::default()).unwrap();
     let sessions = [MakiId::generate(), MakiId::generate()];
     let input = json!({ "todos": [{ "content": TODO_ITEM, "status": "in_progress" }] });
     let tool = &reg.get(TODO_TOOL).unwrap().tool;
@@ -724,7 +750,7 @@ maki.api.register_tool({
 fn batch_child_restore_sees_the_chat_and_reason() {
     let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
     host.load_source("which_task", WHICH_TASK_SRC).unwrap();
-    host.load_source("batch", BATCH_SRC).unwrap();
+    load_source_as_bundled(&host, "batch", BATCH_SRC, BundledLoad::default()).unwrap();
     let input = json!({ "tool_calls": [{ "tool": "which_task", "parameters": {} }] });
     let state =
         json!({ "children": [{ "tool": "which_task", "status": "success", "output": "" }] });

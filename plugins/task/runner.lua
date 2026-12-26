@@ -10,6 +10,8 @@
 
 local Asks = require("asks")
 
+local ToolView = require("maki.tool_view")
+
 local STRUCTURED_OUTPUT_NAME = "structured_output"
 local STRUCTURED_OUTPUT_DESCRIPTION = "Report your final result. Call it exactly once when your task is complete."
 local STRUCTURED_OUTPUT_ACK = "Output recorded."
@@ -46,6 +48,13 @@ local NUDGE_MISSING =
 local NUDGE_SUMMARY =
   "You finished your work but did not provide a summary. Reply with a concise summary of what you did and found."
 local ASSIGNED_MODEL_CONTEXT = "model `%s`, assigned to the %s tier: "
+-- How `:prompt()` words a stop: "stopped by user" or "stopped by parent agent".
+local HOST_STOP = "stopped by "
+local INTERRUPTED_FMT = "sub-agent interrupted: %s"
+local ERROR_FMT = "sub-agent error: %s"
+-- The reason keeps a line of its own, so the failure body can lift it out
+-- and show it last, where a batch board looks.
+local PARTIAL_LABEL = "\nPartial output:\n"
 local INVALID_INPUT_PREFIX =
   "Input does not match the required schema. Fix the errors and call structured_output again:\n"
 
@@ -58,9 +67,9 @@ local opts = maki.api.register_options({
   max_concurrent = { default = 8, min = 1, desc = "Max concurrently running subagents." },
   live = { default = true, desc = "Show what the subagent is doing on the task row while it runs." },
   live_lines = {
-    default = 4,
+    default = 3,
     min = 1,
-    desc = "Lines the live card gives to calls and streamed text, under its status line. Values above 12 are cut to 12.",
+    desc = "Rows of the newest steps (tool calls and the text the model wrote) the card shows while the subagent runs, in a batch too. At most 12.",
   },
   allow_background = {
     default = true,
@@ -94,15 +103,15 @@ local schema = {
   properties = {
     description = {
       type = "string",
-      description = "Short (3-5 words) description of the task",
+      description = "Short description (3-5 words). Ignored on resume.",
     },
     prompt = {
       type = "string",
-      description = "Detailed task prompt for the agent (or follow-up message when `resume` is set)",
+      description = "Detailed task prompt for the agent, or new instructions on resume.",
     },
     resume = {
       type = "string",
-      description = "Task id of a finished subagent from this session to continue with its prior conversation history intact. Inherits the original model and thinking.",
+      description = "Finished or failed task id from this chat. Reuses the conversation, tool results, model and thinking.",
     },
     model_tier = {
       type = "string",
@@ -264,7 +273,7 @@ local function make_ask_parent_tool(ctx, task_name, state)
   }
 end
 
-function Runner.prepare(input, ctx)
+function Runner.prepare(input, ctx, previous)
   -- Compile early: a bad schema costs zero tokens. Models often leave out
   -- the root type, and tool inputs are always objects, so fill it in
   -- instead of bouncing the call.
@@ -282,8 +291,8 @@ function Runner.prepare(input, ctx)
     end
   end
 
-  local resume_id = input.resume
-  local saved_meta
+  local resume_id = not previous and input.resume or nil
+  local saved_meta = previous
   if resume_id then
     if is_running(ctx, resume_id) then
       return nil, string.format(RESUME_RUNNING_ERROR, resume_id)
@@ -297,13 +306,11 @@ function Runner.prepare(input, ctx)
     if input.thinking ~= nil then
       return nil, string.format(RESUME_OVERRIDE_ERROR, "thinking")
     end
-    if maki.agent.saved then
-      local meta, saved_err = maki.agent.saved(ctx, resume_id)
-      if not meta then
-        return nil, saved_err
-      end
-      saved_meta = meta
+    local meta, saved_err = maki.agent.saved(ctx, resume_id)
+    if not meta then
+      return nil, saved_err
     end
+    saved_meta = meta
   end
 
   local model, model_err
@@ -366,10 +373,7 @@ function Runner.prepare(input, ctx)
     local_tools[ASK_PARENT_NAME] = make_ask_parent_tool(ctx, input.description, ask_state)
   end
 
-  local thinking = input.thinking
-  if not resume_id and thinking == nil then
-    thinking = DEFAULT_THINKING
-  end
+  local thinking = saved_meta and saved_meta.thinking or input.thinking or DEFAULT_THINKING
 
   return {
     options = {
@@ -381,6 +385,7 @@ function Runner.prepare(input, ctx)
       mcp = true,
       name = input.description,
       thinking = thinking,
+      fast = saved_meta and saved_meta.fast,
       resume_from = resume_id,
     },
     message = input.prompt .. (validator and STRUCTURED_OUTPUT_PROMPT_SUFFIX or ""),
@@ -394,7 +399,7 @@ function Runner.prepare(input, ctx)
   }
 end
 
--- Nudges go on the same card, so its counts carry over from the first prompt.
+-- Nudges go on the same card, so its calls carry over from the first prompt.
 function Runner.run(sess, prepared, card)
   if prepared.ask_state and sess.id then
     prepared.ask_state.id = sess:id()
@@ -416,16 +421,16 @@ function Runner.run(sess, prepared, card)
   end
 
   if err then
-    err = prepared.error_context .. err
+    -- A stop is someone's choice, not the model's fault, so it names no model.
+    local reason
+    if err:sub(1, #HOST_STOP) == HOST_STOP then
+      reason = ToolView.STOPPED_LEAD .. err:sub(#HOST_STOP + 1)
+    else
+      reason = (result and INTERRUPTED_FMT or ERROR_FMT):format(prepared.error_context .. err)
+    end
     -- A result alongside the error means the run was cut short after
     -- streaming some text, and half a transcript beats a bare error.
-    if result then
-      return {
-        llm_output = "sub-agent interrupted (" .. err .. "). Partial output:\n" .. result.text,
-        is_error = true,
-      }
-    end
-    return { llm_output = "sub-agent error: " .. err, is_error = true }
+    return { llm_output = result and reason .. PARTIAL_LABEL .. result.text or reason, is_error = true }
   end
   if capture and not capture.value then
     local msg = capture.last_errors and (STRUCTURED_INVALID_ERROR .. ":\n" .. capture.last_errors)

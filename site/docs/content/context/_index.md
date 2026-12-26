@@ -201,11 +201,22 @@ Plugins can add their own entries to the popup, such as issues after `#` or peop
 
 ## When the window fills
 
-Long sessions eventually approach the model's context limit. Maki reserves a slice of the window (`agent.compaction_buffer`, default 20%) and before running out it summarizes the older turns and continues from the summary. `/compact` triggers it early, `/compact keep the repro steps` steers that one summary, `/usage` shows where the tokens went, and `agent.compaction_instructions` steers every summary. The [compaction tier](/docs/providers/) model writes the summary when one is set. If the summary comes back empty twice, the session stays as it was.
+Long sessions eventually approach the model's context limit. Maki reserves a slice of the window (`agent.compaction_buffer`, default 20%) and before running out it summarizes the older turns and continues from the summary.
 
-Compaction replaces the older turns in the session's on-disk log with the summary. The dropped turns are not lost: before the rewrite, Maki parks the previous log at `sessions/archive/<session-id>/<n>.jsonl` in the [state directory](/docs/configuration/#directory-layout). It holds the dropped turns with their subagent transcripts and tool output, which the live session no longer keeps. Archives stay until you delete the session. The highest number is the newest.
+- `/compact` compacts now. `/compact keep the repro steps` steers that one summary.
+- `agent.compaction_instructions` steers every summary.
+- `/usage` shows where the tokens went.
+- `MAKI_DISABLE_AUTOCOMPACT=1` turns off automatic compaction. `/compact` still works.
 
-An archive is a complete session file, so `jq` or an editor reads it as it is. To open one in Maki you have to put it back in place of the live log, which drops the session's current state, so move that out of the way first:
+The [compaction tier](/docs/providers/) model writes the summary when one is set. Maki asks once more when a summary comes back empty or cut off, and a second empty one leaves the session as it was. To write summaries your own way, see the [`agent.compact`](/docs/hooks/#agent-compact) slot.
+
+A plugin can also let the model compact on its own: wrap [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) in a `compact` tool, and Maki compacts before the next request.
+
+### Archives
+
+Compaction replaces the older turns in the session's on-disk log with the summary. Before the rewrite, Maki parks the previous log at `sessions/archive/<session-id>/<n>.jsonl` in the [state directory](/docs/configuration/#directory-layout), with its subagent transcripts and tool output. Archives stay until you delete the session. The highest number is the newest.
+
+An archive is a complete session file, so `jq` or an editor reads it as it is. To open one in Maki, put it in place of the live log. Move the live log out of the way first:
 
 ```sh
 cd ~/.local/state/maki/sessions
@@ -214,9 +225,21 @@ cp archive/<session-id>/<n>.jsonl <session-id>.jsonl
 maki -r <session-id>
 ```
 
-`MAKI_DISABLE_AUTOCOMPACT=1` turns off the automatic compaction. A manual `/compact` still compacts.
+### Window size
 
-A plugin can let the model compact on its own. [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) queues the same compaction as `/compact`, with optional guidance text, so a plugin can wrap it in a `compact` tool. When the model calls that tool, Maki compacts before the next request and the run continues from the summary.
+`/context` shows the window the session uses. A smaller window compacts sooner, which keeps each request cheaper.
+
+- `/context 50000` caps this session. The cap survives resume and model switches, and a new session starts without it. `/context default` clears it.
+- `/context model 256000` sets the window of the current model in `providers.toml`. `/context model default` removes it.
+
+The same window can be set in config:
+
+| Where | Effect |
+|-------|--------|
+| `context_window` on a model row in [`providers.toml`](/docs/providers/#providers-toml) | That model's window, above or below what the provider reports. Ollama and llama.cpp keep the number their server reports |
+| `context_window` on a provider in `providers.toml` | Ceiling for that provider's models without a row |
+| `context_window` in [`maki.setup`](/docs/configuration/) | Ceiling for every provider that sets none |
+| `/context <tokens>` | Ceiling for this session, on top of the above |
 
 ## Background tasks
 
@@ -233,6 +256,8 @@ maki.setup({
 With `background = true` the tool answers right away and the parent keeps working. To wait, the parent ends its turn. When the subagent is done, its result arrives as a notice that wakes the parent. Structured output and the partial output of an interrupted run come back the same way.
 
 The receipt names the task id. The parent can pass it to `task_message` to tell a running task something new, like a fresh lead or "wrap up now". The task reads it after its current step as a message from its parent, not the user, and a task still waiting for a slot reads it with its first prompt. Only the chat that started a task can reach it, and a stopped or finished task refuses.
+
+If a failed task has a checkpoint, its error gives a resume id. Once the problem clears, the parent can call `task` with `{"resume":"<id>", "description":"resume", "prompt":"new instructions"}` to continue from the saved messages and tool results. `description` is required by the schema but ignored on resume. Use `prompt` for new instructions or `background: true` to let the parent keep working. Each attempt gets a new task id. Only the original parent can use the checkpoint, and only once. Unused checkpoints expire when you leave the session or reload Maki.
 
 Tasks started in one `batch` move together. The batch id reaches all of them at once, and each task also has an id of its own. See [Background Tasks](/docs/background-tasks/#let-the-model-start-tasks).
 

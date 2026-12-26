@@ -791,6 +791,14 @@ impl MessagesPanel {
         })
     }
 
+    #[cfg(test)]
+    pub fn tool_annotation(&self, tool_id: &str) -> Option<&str> {
+        self.messages.iter().rev().find_map(|msg| match &msg.role {
+            DisplayRole::Tool(tool) if tool.id == tool_id => msg.annotation.as_deref(),
+            _ => None,
+        })
+    }
+
     pub fn set_prompt_progress(&mut self, progress: Option<PromptProgress>) {
         self.prompt_progress = progress;
     }
@@ -1047,9 +1055,17 @@ impl MessagesPanel {
             || (self.streaming_thinking.is_animating()
                 && thinking::reveals_text(self.thinking_lines, self.live_thinking_expanded));
         Cadence::any([
-            // A running tool draws a spinner. Its output arriving is data, and
-            // `tick` reports that separately.
-            Cadence::when(self.in_progress_count() > 0, Cadence::SPINNER),
+            // A running tool draws a spinner, and so may a moved row. Its
+            // output arriving is data, and `tick` reports that separately.
+            Cadence::when(
+                self.in_progress_count() > 0
+                    || self
+                        .cache
+                        .segments()
+                        .iter()
+                        .any(|seg| !seg.spinner_lines.is_empty()),
+                Cadence::SPINNER,
+            ),
             // A moved row's elapsed time only changes once a second, and it
             // may tick for hours.
             self.elapsed_due().map_or(Cadence::IDLE, Cadence::clock),

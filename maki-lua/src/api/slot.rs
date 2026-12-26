@@ -329,7 +329,7 @@ fn make_callable(lua: &Lua, name: String) -> LuaResult<Function> {
 ///
 /// Throws if another plugin already owns a slot with the same {name}, or
 /// if {name} starts with `"tool."`, `"ui."`, `"agent."`, or `"permission."`,
-/// which the host fires itself.
+/// which the host reserves.
 /// The name stays yours across an unload: nobody else can take it over, or
 /// re-declare it cheaper, while maki runs.
 ///
@@ -361,8 +361,7 @@ fn declare_slot(
 ) -> LuaResult<Function> {
     if let Some(prefix) = HOST_PREFIXES.iter().find(|p| name.starts_with(**p)) {
         return Err(mlua::Error::runtime(format!(
-            "slot '{name}' is host owned: the '{prefix}' prefix is reserved for slots maki \
-             fires itself. Layer one with maki.api.set_slot('{name}', ...), or declare yours \
+            "slot '{name}' is host owned: the '{prefix}' prefix is reserved. Declare yours \
              under a name of your own, e.g. '{plugin}.{}'",
             name.trim_start_matches(prefix)
         )));
@@ -459,40 +458,11 @@ pub(crate) fn parse_capability(
 /// Layers wrap in registration order, so the last one registered runs
 /// first and sees the value before the others do.
 ///
-/// Maki fires two slots around the plan form, both with
-/// `ev = { path, session }`. `ui.plan_form.actions` asks for the form's
-/// menu, and `ui.plan_form` asks whether the form opens at all. Both are
-/// documented under [maki.plan](/docs/lua-api/#maki-plan).
-///
-/// Maki fires two slots per tool itself: `tool.<name>.input` before
-/// permissions look at the call, and `tool.<name>.output` on the text it
-/// produced. Both take `function(prev, value, ctx)` and answer with a
-/// table to replace the value, nothing to leave it alone, or
-/// `nil, reason` to stop the call. An input layer can also answer
-/// `value, { ask = reason }` to make the user approve the call. Name the
-/// tool `*` (`tool.*.input`) to wrap every tool. What a layer costs is in
-/// the [Hooks price table](/docs/hooks/#rules).
-///
-/// The agent loop fires `agent.user_message`, `agent.stop`,
-/// `agent.compact.before`, and `agent.compact.prepare`, with the same
-/// contract. Wrapping one needs `session_read`, because each slot hands the
-/// layer text the user or the model wrote. It also needs `agent` and
-/// `session_write`, what sending a prompt needs, because the layer steers the
-/// agent. See [Hooks](/docs/hooks/).
-///
-/// `permission.prompt` fires where the permission prompt would show, with
-/// the prompt as its default. A layer takes `function(prev, req, ctx)` and
-/// answers `{ decision = "allow" }` or `{ decision = "deny", guidance = … }`,
-/// or passes the call on with `prev(req, ctx)`. A verdict decides that one call
-/// and records no rule, and an escalated call (`ask`) is never offered to a
-/// layer. It costs what a layer on the same call does. See
-/// [Hooks](/docs/hooks/#permission-prompt).
-///
 /// Wrapping a slot another plugin declared steers a chain that plugin's
 /// callers trust, so it costs whatever the owner priced it at in
 /// `declare_slot`: the capabilities it named, every permission if it named
 /// none, or nothing at all if it declared its arguments inert. Layering a slot
-/// you declared yourself is free. Like the `tool.*` slots, this is decided
+/// you declared yourself is free. This is decided
 /// when the chain fires: the call skips a layer that is not entitled and
 /// carries on, and a reload that changes what you hold takes effect on the
 /// next call. A layer set inside an

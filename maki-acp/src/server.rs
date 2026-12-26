@@ -20,16 +20,18 @@ use color_eyre::eyre::Context;
 use futures::future::join_all;
 use maki_agent::command::{CustomCommand, discover_commands};
 use maki_agent::headless::{
-    self, BackgroundMode, InteractiveHandle, InteractiveParams, SessionInput,
+    self, BackgroundMode, InteractiveHandle, InteractiveParams, SessionInput, SessionStop,
 };
 use maki_agent::mcp::config::{RawHttpFields, RawStdioFields, RawTransport};
 use maki_agent::mcp::{self, McpHandle};
 use maki_agent::session::{Resumed, StoredSession};
-use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME, ToolAudience, local_tool};
+use maki_agent::tools::{
+    LocalTool, LocalTools, QUESTION_TOOL_NAME, ToolAudience, ToolRegistry, local_tool,
+};
 use maki_agent::types::AgentEvent;
 use maki_agent::{
-    AgentInput, CancelToken, CostTally, Envelope, HostPrompt, ImageMediaType, ImageSource,
-    InputSource, McpPromptRef, McpSnapshotReader, SessionEndReason, SessionEvents,
+    AgentInput, CostTally, Envelope, HostPrompt, ImageMediaType, ImageSource, InputSource,
+    McpPromptRef, McpSnapshotReader, RunOrigin, RunTracker, SessionEndReason, SessionEvents,
 };
 use maki_config::project::{self, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{MAX_SERVER_NAME_LEN, ModelPolicy, ProjectConfig, TrustConfig};
@@ -67,16 +69,13 @@ const CWD_UNUSABLE: &str = "session cwd is not a usable folder";
 /// session cannot match a request of the session that replaced it.
 static NEXT_OUTGOING_REQUEST_ID: AtomicI64 = AtomicI64::new(FIRST_OUTGOING_REQUEST_ID);
 
-/// What the client still owes us. Every agent waits on its own answer channel,
-/// so a child's permission can be outstanding next to the main agent's.
+/// The current prompt and any outstanding elicitations.
 #[derive(Default)]
 struct Pending {
     prompt: Option<RequestId>,
     asks: HashMap<i64, Ask>,
 }
 
-/// How to read the answer and who gets it. A subagent's permission carries the
-/// channel its own agent waits on, everything else answers the main agent.
 enum Ask {
     Elicitation,
 }
@@ -88,6 +87,7 @@ type Sessions = HashMap<SessionId, SessionState>;
 
 struct SessionState {
     handle: InteractiveHandle,
+    stop: SessionStop,
     /// Stopped before a close is answered, so no update for a closed session
     /// and no update of a replaced run reaches the client.
     pump: AbortOnDropHandle<()>,
@@ -575,8 +575,7 @@ async fn load_session(
     })
 }
 
-/// Permissions, where a saved answer lands, and MCP config follow the
-/// session's folder and its own trust decision.
+/// MCP config follows the session's folder and its own trust decision.
 fn session_project_config(srv: &Server, settings: &Settings, cwd: &Path) -> ProjectConfig {
     trusted_project_config(
         cwd,
@@ -681,9 +680,11 @@ async fn start_session(
     } else {
         (vec![QUESTION_TOOL_NAME], LocalTools::default())
     };
+    let (session_stop, stop) = SessionStop::new(resumed.id.id());
     let stack = &srv.stack;
     let (handle, events) = headless::spawn_interactive(InteractiveParams {
         model: stack.model.clone(),
+        registry: Arc::clone(ToolRegistry::global_arc()),
         config: stack.config.clone(),
         timeouts: stack.timeouts,
         prompt_slots: Arc::clone(&stack.prompt_slots),
@@ -704,8 +705,7 @@ async fn start_session(
         } else {
             BackgroundMode::Blocking
         },
-        // `close_session` ends it, on a stop as on end of input.
-        stop: CancelToken::none(),
+        stop,
     })
     .await;
     let sid = client_id(&handle.session_id);
@@ -725,6 +725,7 @@ async fn start_session(
     );
     let state = SessionState {
         handle,
+        stop: session_stop,
         pump: AbortOnDropHandle::new(pump),
         mcp_prompts: mcp
             .as_ref()
@@ -766,8 +767,7 @@ fn ask_client(
 }
 
 /// Shadows the Lua `question` tool: sends `elicitation/create` to the client
-/// and blocks the tool call until the form comes back. Serializes on the same
-/// answer channel as main-agent permissions.
+/// and blocks the tool call until the form comes back.
 /// Weak, because `LocalTools` is captured verbatim by every `LuaCtx` a tool
 /// call parks and an idle VM never collects it. A strong clone here outlives
 /// `serve()` and leaves `writer_task` waiting on a sender nobody will drop.
@@ -914,13 +914,14 @@ async fn finish_teardowns(srv: &mut Server) {
     join_all(srv.closing.drain().map(|(_, teardown)| teardown)).await;
 }
 
-/// Stops all the client can see before the close is answered: the turn is
-/// cancelled, the pump stopped, and the prompt answered. The slow rest (the
-/// `SessionEnd` hook, the run, MCP) goes to a task in [`Server::closing`], so
-/// every other session keeps being served meanwhile.
+/// Stops all the client can see before the close is answered: the session is
+/// stopped, the pump stopped, and the prompt answered. The slow rest (the
+/// run winding down, MCP, the `SessionEnd` hook) goes to a task in
+/// [`Server::closing`], so every other session keeps being served meanwhile.
 async fn end_session(srv: &mut Server, state: SessionState, reason: SessionEndReason) {
     let SessionState {
         handle,
+        stop,
         pump,
         commands_watch,
         mcp,
@@ -928,7 +929,8 @@ async fn end_session(srv: &mut Server, state: SessionState, reason: SessionEndRe
         ..
     } = state;
     info!(session_id = %handle.session_id, %reason, "closing ACP session");
-    let _ = handle.cancel_tx.send(());
+    // Before the hook, so a compaction it requests is refused.
+    stop.stop();
     // Awaited, since an aborted task may still be inside a poll that sends.
     pump.abort();
     if let Some(watch) = &commands_watch {
@@ -949,8 +951,8 @@ async fn end_session(srv: &mut Server, state: SessionState, reason: SessionEndRe
         if let Some(hook) = on_session_end {
             hook(id, reason).await;
         }
-        // Only after the hook, which stops the session's background work, so
-        // the track this drops saves the full bill.
+        // Only after the hook, which stops the background work the task may
+        // still wait on, so the track this drops saves the full bill.
         handle.task.abort();
         let _ = handle.task.await;
         if let Some(mcp) = mcp {
@@ -1057,12 +1059,8 @@ fn handle_prompt(
         if !attached.is_empty() {
             append(&mut message, &attached);
         }
-        let mut input = AgentInput::from_defaults(
-            message,
-            images,
-            srv.stack.defaults,
-            InputSource::Acp,
-        );
+        let mut input =
+            AgentInput::from_defaults(message, images, srv.stack.defaults, InputSource::Acp);
         input.prompt = prompt.map(Box::new);
         SessionInput::Prompt(input)
     };
@@ -1150,9 +1148,7 @@ fn handle_notification(srv: &Server, method: &str, raw: &Value) {
             // and may be parked on one, and a stale answer is tagged, so
             // whoever waits next drops it.
             Ok(req) => match srv.sessions.get(&req.session_id) {
-                Some(session) => {
-                    let _ = session.handle.cancel_tx.send(());
-                }
+                Some(session) => session.handle.canceller.cancel(),
                 None => warn!(session_id = %req.session_id, "cancel for an unknown session"),
             },
             Err(e) => warn!(error = ?e, "unreadable session/cancel"),
@@ -1252,11 +1248,19 @@ fn start_event_pump(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut cost = CostTally::starting_at(initial_cost);
+        let mut runs = RunTracker::default();
 
-        while let Some(Envelope {
-            event, subagent, ..
-        }) = events.next().await
-        {
+        while let Some(envelope) = events.next().await {
+            let origin = runs.observe(&envelope);
+            // A plugin's compaction answers no prompt and the client never
+            // asked for it, so only its bill and its failure show. A run that
+            // never announced itself is the session failing to start, which
+            // answers whatever the client asked.
+            let requested = matches!(origin, Some(RunOrigin::Requested));
+            let answers_prompt = origin.is_none_or(|origin| origin.input().is_some());
+            let Envelope {
+                event, subagent, ..
+            } = envelope;
             // A subagent's turn spends session money even though its events
             // stay out of the transcript.
             if let AgentEvent::TurnComplete(tc) = &event {
@@ -1265,17 +1269,30 @@ fn start_event_pump(
 
             let update = match event {
                 _ if subagent.is_some() => continue,
-                AgentEvent::TextDelta { text } | AgentEvent::ProgressUpdate { text } => {
-                    translate::text_delta(&text)
-                }
-                AgentEvent::ThinkingDelta { text } => translate::thinking_delta(&text),
-                AgentEvent::ToolPending { id, name } => translate::tool_pending(&id, &name),
-                AgentEvent::ToolStart(event) => translate::tool_start(&event, &cwd, home.as_deref()),
-                AgentEvent::ToolOutput { id, content } => translate::tool_output(&id, &content),
-                AgentEvent::ToolDone(event) => translate::tool_done(&event, &cwd, home.as_deref()),
-                AgentEvent::TurnComplete(event) => translate::usage_update(&event, cost.total()),
-                AgentEvent::ObservationLine { text, .. } => {
-                    translate::notice(&MakiId::generate().to_string(), &text)
+                AgentEvent::Error {
+                    message,
+                    auth,
+                    totals,
+                } => {
+                    cost.settle(totals.cost);
+                    if answers_prompt {
+                        if let Some(id) = finish_turn(&pending) {
+                            let mut error = if auth {
+                                AcpError::auth_required()
+                            } else {
+                                AcpError::internal_error()
+                            };
+                            // Clients show `message`, not `data`.
+                            if !auth {
+                                error.message.clone_from(&message);
+                            }
+                            let error = error.data(Value::String(message));
+                            send(&out_tx, Response::<AgentResponse>::new(id, Err(error)));
+                        }
+                        continue;
+                    }
+                    // No prompt to fail, so a card is the only place it shows.
+                    translate::notice(&MakiId::generate().to_string(), &message)
                 }
                 AgentEvent::Done {
                     reason,
@@ -1283,7 +1300,7 @@ fn start_event_pump(
                     ..
                 } => {
                     cost.settle(ledger);
-                    if let Some(id) = finish_turn(&pending) {
+                    if answers_prompt && let Some(id) = finish_turn(&pending) {
                         let resp = PromptResponse::new(translate::map_done_reason(reason));
                         send(
                             &out_tx,
@@ -1295,26 +1312,20 @@ fn start_event_pump(
                     }
                     continue;
                 }
-                AgentEvent::Error {
-                    message,
-                    auth,
-                    totals,
-                } => {
-                    cost.settle(totals.cost);
-                    if let Some(id) = finish_turn(&pending) {
-                        let mut error = if auth {
-                            AcpError::auth_required()
-                        } else {
-                            AcpError::internal_error()
-                        };
-                        // Clients show `message`, not `data`.
-                        if !auth {
-                            error.message.clone_from(&message);
-                        }
-                        let error = error.data(Value::String(message));
-                        send(&out_tx, Response::<AgentResponse>::new(id, Err(error)));
-                    }
-                    continue;
+                _ if requested => continue,
+                AgentEvent::TextDelta { text } | AgentEvent::ProgressUpdate { text } => {
+                    translate::text_delta(&text)
+                }
+                AgentEvent::ThinkingDelta { text } => translate::thinking_delta(&text),
+                AgentEvent::ToolPending { id, name } => translate::tool_pending(&id, &name),
+                AgentEvent::ToolStart(event) => {
+                    translate::tool_start(&event, &cwd, home.as_deref())
+                }
+                AgentEvent::ToolOutput { id, content } => translate::tool_output(&id, &content),
+                AgentEvent::ToolDone(event) => translate::tool_done(&event, &cwd, home.as_deref()),
+                AgentEvent::TurnComplete(event) => translate::usage_update(&event, cost.total()),
+                AgentEvent::ObservationLine { text, .. } => {
+                    translate::notice(&MakiId::generate().to_string(), &text)
                 }
                 _ => continue,
             };
@@ -1379,8 +1390,8 @@ mod tests {
     use maki_agent::headless::SessionEnd;
     use maki_agent::mcp::{USAGE_PREFIX, test_support};
     use maki_agent::{
-        DoneReason, EventSender, HostPrompt, RunTotals, SubagentInfo, ToolStartEvent,
-        TurnCompleteEvent,
+        DoneReason, EventSender, HostPrompt, InputId, MailboxError, RunTotals, SessionMailbox,
+        SubagentInfo, ToolStartEvent, TurnCompleteEvent,
     };
     use maki_agent::{McpPromptInfo, McpSnapshot};
     use maki_config::project::TrustQuestion;
@@ -1436,14 +1447,15 @@ mod tests {
     const CLOSED_SESSION_SILENT: &str = "no update for a session goes out after its close";
     const CLOSED_ASK_DROPPED: &str = "an answer for a closed session reaches nobody";
     const HOOK_MARKER: &str = "session_end_hook";
+    const STOPPED_BEFORE_HOOK: &str =
+        "a close must stop the session and refuse compaction before SessionEnd runs";
 
     /// Where fixture servers claim their placeholder session. One dir is enough,
     /// since fresh ids never collide and nothing is written under them.
     static FIXTURE_CLAIMS: LazyLock<TempDir> = LazyLock::new(|| TempDir::new().unwrap());
 
     /// The client picks the session cwd, so that folder's stored trust decides
-    /// whether its `.maki` may widen permissions. Its deny rules need no trust:
-    /// a repository can only narrow what the agent may do.
+    /// whether its `.maki` configuration is trusted.
     #[test]
     fn session_project_config_follows_stored_folder_trust() {
         let state = TempDir::new().unwrap();
@@ -1585,22 +1597,21 @@ mod tests {
     struct FixtureSession {
         state: SessionState,
         answer_rx: UnboundedReceiver<String>,
-        input_rx: UnboundedReceiver<SessionInput>,
-        cancel_rx: watch::Receiver<()>,
+        input_rx: UnboundedReceiver<(InputId, SessionInput)>,
+        cancel_rx: watch::Receiver<InputId>,
         model_rx: UnboundedReceiver<Model>,
     }
 
     fn fixture_session() -> FixtureSession {
         let (answer_tx, answer_rx) = unbounded_channel();
-        let (input_tx, input_rx) = unbounded_channel();
-        let (cancel_tx, cancel_rx) = watch::channel(());
+        let (input_tx, canceller, inputs) = headless::input_channel();
         let (model_tx, model_rx) = unbounded_channel();
         let claim = SessionClaim::fresh(&StateDir::from_path(FIXTURE_CLAIMS.path().to_path_buf()));
         let handle = InteractiveHandle {
             tool_names: Vec::new(),
             input_tx,
             answer_tx,
-            cancel_tx,
+            canceller,
             model_tx,
             session_id: SessionRef::from(claim.id()),
             task: AbortOnDropHandle::new(tokio::spawn(async { SessionEnd::default() })),
@@ -1608,6 +1619,7 @@ mod tests {
         };
         FixtureSession {
             state: SessionState {
+                stop: SessionStop::new(handle.session_id.id()).0,
                 handle,
                 pump: AbortOnDropHandle::new(tokio::spawn(future::ready(()))),
                 mcp: None,
@@ -1619,8 +1631,8 @@ mod tests {
                 claim,
             },
             answer_rx,
-            input_rx,
-            cancel_rx,
+            input_rx: inputs.inputs,
+            cancel_rx: inputs.cancels,
             model_rx,
         }
     }
@@ -1932,10 +1944,114 @@ mod tests {
         assert!(pending(&srv).lock().unwrap().prompt.is_none());
     }
 
+    /// A plugin's compaction answers no prompt: the client's prompt stays
+    /// pending through it and its summary never streams, but it bills the
+    /// session and its failure arrives as a notice card.
+    #[test_case(false ; "landed")]
+    #[test_case(true ; "failed")]
+    #[tokio::test]
+    async fn a_requested_compaction_answers_no_prompt(failed: bool) {
+        const PROMPT_RUN: u64 = 1;
+        const PROMPT_INPUT: InputId = 1;
+        let (srv, .., mut out_rx) = test_server();
+        pending(&srv).lock().unwrap().prompt = Some(RequestId::Number(PROMPT_ID));
+        let ledger = RunTotals {
+            cost: Some(LEDGER_COST),
+            ..RunTotals::default()
+        };
+        let ending = if failed {
+            AgentEvent::Error {
+                message: TURN_ERROR.to_owned(),
+                auth: false,
+                totals: ledger,
+            }
+        } else {
+            AgentEvent::Done {
+                usage: ledger.usage,
+                cost: ledger.cost,
+                list_cost: None,
+                context_size: 0,
+                context_window: CONTEXT_WINDOW,
+                num_turns: 1,
+                reason: DoneReason::Compact,
+            }
+        };
+        run_pump(&srv, Some(RECORDED_COST), |sender| {
+            sender
+                .send(AgentEvent::RunStarted {
+                    origin: RunOrigin::Requested,
+                })
+                .unwrap();
+            sender
+                .send(AgentEvent::TextDelta {
+                    text: QUEUED_TEXT.to_owned(),
+                })
+                .unwrap();
+            sender
+                .send(AgentEvent::TurnComplete(turn_complete(TURN_COST)))
+                .unwrap();
+            sender.send(ending).unwrap();
+            let prompt_run = sender.with_run_id(PROMPT_RUN);
+            prompt_run
+                .send(AgentEvent::RunStarted {
+                    origin: RunOrigin::Prompt {
+                        input: PROMPT_INPUT,
+                        text: String::new(),
+                    },
+                })
+                .unwrap();
+            prompt_run
+                .send(AgentEvent::TurnComplete(turn_complete(TURN_COST)))
+                .unwrap();
+            prompt_run.send(done_event()).unwrap();
+        })
+        .await;
+
+        let mut wire = drain(&mut out_rx).into_iter();
+        if failed {
+            let card = wire.next().expect("the failure reaches the client");
+            assert_eq!(card["params"]["update"]["title"], TURN_ERROR);
+        }
+        let usage = wire.next().expect("the prompt's turn reports");
+        assert_eq!(
+            usage["params"]["update"]["cost"]["amount"].as_f64(),
+            Some(RECORDED_COST + LEDGER_COST + TURN_COST),
+            "the compaction bills the session"
+        );
+        let answer = wire.next().expect("the prompt is answered");
+        assert_eq!(answer["id"], PROMPT_ID);
+        assert!(wire.next().is_none(), "the compaction streamed nothing");
+    }
+
+    /// A run the client never prompted has no prompt to fail, so its error
+    /// arrives as a notice card and the client's prompt stays pending.
+    #[test_case(RunOrigin::Requested ; "requested")]
+    #[test_case(RunOrigin::Woken { text: String::new() } ; "woken")]
+    #[tokio::test]
+    async fn an_unprompted_run_reports_its_failure_as_a_notice(origin: RunOrigin) {
+        let (srv, .., mut out_rx) = test_server();
+        pending(&srv).lock().unwrap().prompt = Some(RequestId::Number(PROMPT_ID));
+        run_pump(&srv, None, |sender| {
+            sender.send(AgentEvent::RunStarted { origin }).unwrap();
+            sender
+                .send(AgentEvent::Error {
+                    message: TURN_ERROR.to_owned(),
+                    auth: false,
+                    totals: RunTotals::default(),
+                })
+                .unwrap();
+        })
+        .await;
+
+        let card = out_rx.try_recv().expect("the failure reaches the client");
+        assert_eq!(card["params"]["update"]["title"], TURN_ERROR);
+        assert!(out_rx.is_empty(), "no prompt is answered");
+        assert!(pending(&srv).lock().unwrap().prompt.is_some());
+    }
+
     /// An accepted observation's line arrives as a finished card, in the order
-    /// the agent sent it, and the turn's permission and answer routing stay as
-    /// they were. A host notice is not sent, and a child's line stays in the
-    /// child, like the rest of its stream.
+    /// the agent sent it, without changing answer routing. A host notice is
+    /// not sent, and a child's line stays in the child, like the rest of its stream.
     #[tokio::test]
     async fn an_accepted_notice_reaches_the_client_in_stream_order() {
         let (srv, .., mut out_rx) = test_server();
@@ -2258,7 +2374,10 @@ mod tests {
         let answer = drain(&mut out_rx).pop().expect(REQUEST_ANSWERED);
         assert!(answer["result"].is_object(), "{answer}");
         assert!(named.model_rx.try_recv().is_ok(), "{NAMED_SESSION_REACHED}");
-        assert!(other.model_rx.try_recv().is_err(), "{OTHER_SESSIONS_UNTOUCHED}");
+        assert!(
+            other.model_rx.try_recv().is_err(),
+            "{OTHER_SESSIONS_UNTOUCHED}"
+        );
     }
 
     #[tokio::test]
@@ -2404,6 +2523,38 @@ mod tests {
         );
     }
 
+    /// A close stops the session before `SessionEnd` runs: its run is
+    /// cancelled, and a compaction the hook requests is refused rather than
+    /// started on a live mailbox.
+    #[tokio::test]
+    async fn close_stops_the_session_before_session_end_runs() {
+        let (mut srv, _out_rx) = empty_server();
+        let mut fixture = fixture_session();
+        let id = fixture.state.handle.session_id.id();
+        let (stop, stopped) = SessionStop::new(id);
+        fixture.state.stop = stop;
+        let _mailbox = SessionMailbox::register(id);
+        let sid = install(&mut srv, fixture.state);
+        let (seen_tx, mut seen_rx) = unbounded_channel();
+        srv.stack.on_session_end = Some(Arc::new(move |id, _| {
+            let refused = matches!(
+                SessionMailbox::request_compact(id, None),
+                Err(MailboxError::Session(_))
+            );
+            let _ = seen_tx.send((stopped.is_cancelled(), refused));
+            Box::pin(future::ready(()))
+        }));
+
+        close_by_request(&mut srv, &sid).await;
+        finish_teardowns(&mut srv).await;
+
+        assert_eq!(
+            seen_rx.try_recv().ok(),
+            Some((true, true)),
+            "{STOPPED_BEFORE_HOOK}"
+        );
+    }
+
     /// The pump is the only sender of a session's updates, and a close stops
     /// it before answering, so an event the run emits later goes nowhere.
     #[tokio::test]
@@ -2532,7 +2683,8 @@ mod tests {
             &fixture_settings(),
         )
         .await;
-        (srv, out_rx, fixture.input_rx.try_recv().ok())
+        let input = fixture.input_rx.try_recv().ok().map(|(_, input)| input);
+        (srv, out_rx, input)
     }
 
     fn agent_input(input: Option<SessionInput>) -> AgentInput {

@@ -199,7 +199,7 @@ async fn unhosted_snapshot(lua: &Lua, raw: &str) -> Result<JsonValue, String> {
 /// The returned table:
 /// ```text
 /// {
-///   id, cwd, model, mode = "build" | "plan",
+///   id, cwd, model, mode = "build",
 ///   thinking, fast,    -- nil under headless drivers
 ///   status = "idle" | "working" | "needs_input" | "stored",
 ///   focused, updated_at,
@@ -436,7 +436,7 @@ async fn export(
 /// `kind` is `"turn"` for something the user or the model said,
 /// `"observation"` for a report sent to the model as a user message, like
 /// `maki.session.notify`, and `"context_update"` for a change since the
-/// system prompt was built (date, model, plan mode, ...), which carries the
+/// system prompt was built (date, model, ...), which carries the
 /// changed `facts`. `display_text` is what the UI shows instead of the
 /// content: nil shows the content, `""` hides the message (a nudge, a
 /// compaction note). `receipts` lists the calls whose results in this
@@ -1051,7 +1051,7 @@ fn headless_cwd(lua: &Lua) -> Result<String, String> {
 ///     model, instructions and hints the model was last told.
 ///   `model` (string) model spec. Defaults to the focused tab's in the TUI,
 ///     else the default model when the session opens.
-///   `mode` (string) "build" or "plan".
+///   `mode` (string) "build".
 ///   `thinking` (string) spelled like the thinking setting.
 ///   `fast` (boolean) fast output mode, where the model supports it.
 ///   `title` (string) else generated from the history.
@@ -1201,19 +1201,14 @@ fn notify(
     }
 }
 
-/// Switches a live session between plan and build mode. Entering plan mode
-/// allocates the session's plan file if it has none.
+/// Sets the mode of a live session.
 ///
-/// A session that is mid-plan answers the next prompt with another draft of
-/// the plan. Set `"build"` first and that prompt implements it.
-///
-/// @param mode string "build" or "plan".
+/// @param mode string "build".
 /// @param opts table? Options:
 ///   session (string) id of a live session, defaults to the focused one.
 /// @return (boolean|nil, string|nil) true, or nil and an error.
 /// @example
 /// maki.session.set_mode("build", { session = opts.session })
-/// maki.session.prompt("Implement the plan at `" .. opts.path .. "`.", { session = opts.session })
 #[lua_fn(guard = SessionSettings)]
 async fn set_mode(
     lua: Lua,
@@ -1231,10 +1226,9 @@ async fn set_mode(
 /// Asks a live session to compact its history, like `/compact`.
 ///
 /// Returns once the request is queued. A running agent compacts before its
-/// next model request. The TUI compacts an idle session right away, and
-/// other hosts wait for its next run. A second request fails until the
-/// first is taken. `agent.compact.before` sees it with reason `requested`
-/// and can still steer or skip it. `"CompactionDone"` reports the result.
+/// next model request. An idle session compacts right away if its host still
+/// accepts input. A second request fails until the agent picks up the first.
+/// `"CompactionDone"` reports the result.
 ///
 /// @param opts table Options:
 ///   session (string) id of a live session.
@@ -1501,10 +1495,8 @@ mod tests {
         assert_eq!(val, "queued");
     }
 
-    /// Mode is per session like the plan it drives, so a row handler firing
-    /// for a background tab has to be able to name it.
     #[test_case(r#"return session.set_mode('build', { session = 'abc' })"#, Some("abc"), "build" ; "explicit_session_id")]
-    #[test_case("return session.set_mode('plan')", None, "plan" ; "defaults_to_focused")]
+    #[test_case("return session.set_mode('build')", None, "build" ; "defaults_to_focused")]
     #[tokio::test]
     async fn set_mode_forwards_the_mode_and_session_id(
         code: &str,

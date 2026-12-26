@@ -61,8 +61,8 @@ use crate::text_buffer::{RuleSet, TextBuffer, Writers, normalize_line_endings, s
 use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use maki_agent::{
-    AgentEvent, Envelope, McpConfigErrors, McpSnapshotReader, SessionMailbox, SharedBuf,
-    SharedMessages, ToolPart,
+    AgentEvent, Envelope, McpConfigErrors, McpSnapshotReader, RunTracker, SessionMailbox,
+    SharedBuf, SharedMessages, ToolPart,
 };
 use maki_config::UiConfig;
 use maki_config::project::{self, GatedFile, TrustState};
@@ -523,6 +523,9 @@ pub struct App {
     /// [`Self::prompts`].
     prompts_opened: u64,
     pub(crate) run_id: u64,
+    /// The origin of the run the agent says it is in, which decides the turn
+    /// events plugins hear.
+    pub(super) runs: RunTracker,
     pub(super) retry_info: Option<RetryInfo>,
     pub(super) zones: ZoneRegistry,
     pub(super) selection_state: Option<SelectionState>,
@@ -669,6 +672,7 @@ impl App {
             answer_tx: None,
             prompts_opened: 0,
             run_id: 0,
+            runs: RunTracker::default(),
             retry_info: None,
             zones: ZoneRegistry::new(),
             selection_state: None,
@@ -923,6 +927,8 @@ impl App {
             "fast": self.state.fast,
             "supports_thinking": model.supports_thinking(),
             "supports_fast": model.supports_fast(),
+            "context_window": model.context_window,
+            "context_window_override": self.state.context_window,
         })
     }
 

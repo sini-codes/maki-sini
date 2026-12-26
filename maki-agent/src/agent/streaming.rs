@@ -46,10 +46,12 @@ fn canonicalize_tool_names(message: &mut Message) {
 }
 
 /// Returns the text the attempt streamed, or `None` when the server sent
-/// nothing back at all.
+/// nothing back at all. A call announces itself only where it `runs_tools`:
+/// a fork lists the session's tools only to share its prompt cache.
 async fn forward_provider_events(
     mut prx: UnboundedReceiver<ProviderEvent>,
     event_tx: &EventSender,
+    runs_tools: bool,
 ) -> Option<String> {
     let mut streamed: Option<String> = None;
     while let Some(pe) = prx.recv().await {
@@ -61,6 +63,7 @@ async fn forward_provider_events(
             }
             ProviderEvent::ThinkingDelta { text } => AgentEvent::ThinkingDelta { text },
             ProviderEvent::ProgressUpdate { text } => AgentEvent::ProgressUpdate { text },
+            ProviderEvent::ToolUseStart { .. } if !runs_tools => continue,
             ProviderEvent::ToolUseStart { id, name } => AgentEvent::ToolPending {
                 id,
                 name: canonical_tool_name(&name).to_owned(),
@@ -176,6 +179,42 @@ fn shrunk_budget(current: u32, overflow: Overflow, window: u32, floor: u32) -> O
     (next >= floor && next < current).then_some(next)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum OutputBudget {
+    /// Output tokens this kind of turn may generate. A summary needs far less
+    /// than a coding turn, so the caller decides. See [`planned_output`].
+    Planned(u32),
+    /// The `max_tokens` an earlier request on the same prefix went out with,
+    /// sent as is: planning it again against another prompt, cutting it to
+    /// the window or shrinking it after a refusal would move the thinking
+    /// budget derived from it, and with it the cache. The caller checks it
+    /// fits, and a refusal is the caller's to fall back from.
+    Replayed(u32),
+}
+
+impl OutputBudget {
+    /// The `max_tokens` for a prompt of `prompt` tokens.
+    fn for_prompt(self, model: &Model, opts: RequestOptions, prompt: u32) -> u32 {
+        match self {
+            Self::Planned(budget) => planned_output(model, opts, budget, prompt),
+            Self::Replayed(budget) => budget,
+        }
+    }
+}
+
+/// A request the server answered.
+pub(crate) struct Answered {
+    pub response: StreamResponse,
+    /// The `max_tokens` it was answered under.
+    pub output_budget: u32,
+    /// The window or a budget retry cut `output_budget` below what an empty
+    /// prompt would get, so an answer cut at it says the prompt is too big.
+    pub squeezed: bool,
+    /// When the answered attempt went out, which is when its prompt cache
+    /// entry was last read or written.
+    pub sent_at: Instant,
+}
+
 /// One request, with everything that describes it. A struct and not a dozen
 /// positional arguments, because the retry loop below re-sends it with one
 /// field changed, and a caller swapping two `&str` would not be caught.
@@ -186,22 +225,21 @@ pub(crate) struct StreamRequest<'a> {
     pub system: &'a str,
     pub tools: &'a Value,
     pub opts: RequestOptions,
-    /// Output tokens this kind of turn may generate. A summary needs far less
-    /// than a coding turn, so the caller decides.
-    pub output_budget: u32,
+    pub output_budget: OutputBudget,
     pub session_id: Option<&'a SessionRef>,
     pub retry: RetryPolicy,
 }
 
 /// `gauge` is `None` for a request whose messages are not the session's, as
-/// compaction's stripped and collapsed rewrite is: neither its size nor the
-/// count it comes back with says anything about the session.
+/// compaction's stripped and collapsed rewrite and a fork are: neither its
+/// size nor the count it comes back with says anything about the session,
+/// and no tool call it streams runs.
 pub(crate) async fn stream_with_retry(
     req: StreamRequest<'_>,
     mut gauge: Option<&mut ContextGauge>,
     event_tx: &EventSender,
     cancel: &CancelToken,
-) -> Result<StreamResponse, StreamError> {
+) -> Result<Answered, StreamError> {
     let StreamRequest {
         provider,
         model,
@@ -213,13 +251,15 @@ pub(crate) async fn stream_with_retry(
         session_id,
         retry,
     } = req;
+    let runs_tools = gauge.is_some();
     let opts = opts.clamped(model);
     // The session's own size wins where it is larger, being a count a provider
     // made rather than a byte estimate.
     let measured = gauge.as_deref().map_or(0, ContextGauge::size);
     let prompt = estimate_prompt_tokens(messages, system, tools).max(measured);
     let floor = min_output(model);
-    let mut budget = planned_output(model, opts, output_budget, prompt);
+    let roomy = output_budget.for_prompt(model, opts, 0);
+    let mut budget = output_budget.for_prompt(model, opts, prompt);
     let mut budget_retries = 0;
     // Counted here rather than off `retry`, which neither a budget retry nor a
     // rotation spends, so the number otel and the status bar show never repeats
@@ -247,7 +287,7 @@ pub(crate) async fn stream_with_retry(
         let (ptx, prx) = unbounded_channel();
         let forwarder = tokio::spawn({
             let event_tx = event_tx.clone();
-            async move { forward_provider_events(prx, &event_tx).await }
+            async move { forward_provider_events(prx, &event_tx, runs_tools).await }
         });
         // `race` checks the token before it polls, so a run cancelled while a
         // retry slept on a server `Retry-After` never pays for the attempt it
@@ -265,7 +305,12 @@ pub(crate) async fn stream_with_retry(
                 if let Some(gauge) = gauge.as_deref_mut() {
                     gauge.record(r.usage.total_input().min(u32::MAX as u64) as u32);
                 }
-                return Ok(r);
+                return Ok(Answered {
+                    response: r,
+                    output_budget: budget,
+                    squeezed: budget < roomy,
+                    sent_at: started,
+                });
             }
             Err(AgentError::Cancelled) => {
                 return Err(StreamError::Cancelled {
@@ -293,7 +338,7 @@ pub(crate) async fn stream_with_retry(
                 // the one tail after them is the only way round the loop.
                 let (message, delay) = if rotated {
                     (e.retry_message(), Duration::ZERO)
-                } else if let Some(kind) = e.retry_kind() {
+                } else if let Some(kind) = e.backoff_kind() {
                     let Some(delay) = retry.next_delay(kind, e.retry_after()) else {
                         return Err(e.into());
                     };
@@ -316,7 +361,9 @@ pub(crate) async fn stream_with_retry(
                     if let Some(gauge) = gauge.as_deref_mut() {
                         gauge.record(measured.unwrap_or(0));
                     }
-                    let Some(next) = (budget_retries < MAX_BUDGET_RETRIES)
+                    let shrinks = matches!(output_budget, OutputBudget::Planned(_))
+                        && budget_retries < MAX_BUDGET_RETRIES;
+                    let Some(next) = shrinks
                         .then(|| shrunk_budget(budget, overflow, model.context_window, floor))
                         .flatten()
                     else {
@@ -607,6 +654,17 @@ mod tests {
     struct StrictServer {
         window: u32,
         requests: Mutex<Vec<u32>>,
+        called: Mutex<Vec<Instant>>,
+    }
+
+    impl StrictServer {
+        fn new(window: u32) -> Self {
+            Self {
+                window,
+                requests: Mutex::default(),
+                called: Mutex::default(),
+            }
+        }
     }
 
     impl Provider for StrictServer {
@@ -625,6 +683,7 @@ mod tests {
                     * UNDERCOUNT_FACTOR) as u32;
                 let asked = model.output_tokens().unwrap_or(0);
                 self.requests.lock().unwrap().push(asked);
+                self.called.lock().unwrap().push(Instant::now());
                 if prompt + asked > self.window {
                     return Err(AgentError::api(
                         400,
@@ -679,7 +738,8 @@ mod tests {
         model: &Model,
         gauge: Option<&mut ContextGauge>,
         retry: RetryPolicy,
-    ) -> (Result<StreamResponse, StreamError>, Vec<AgentEvent>) {
+        output_budget: OutputBudget,
+    ) -> (Result<Answered, StreamError>, Vec<AgentEvent>) {
         let (tx, mut rx) = unbounded_channel();
         let result = stream_with_retry(
             StreamRequest {
@@ -689,7 +749,7 @@ mod tests {
                 system: "",
                 tools: &json!([]),
                 opts: RequestOptions::default(),
-                output_budget: TURN_BUDGET,
+                output_budget,
                 session_id: None,
                 retry,
             },
@@ -728,10 +788,7 @@ mod tests {
     /// token before it polls at all.
     #[tokio::test]
     async fn a_cancelled_run_is_never_billed_for_a_request() {
-        let server = StrictServer {
-            window: STRICT_WINDOW,
-            requests: Mutex::default(),
-        };
+        let server = StrictServer::new(STRICT_WINDOW);
         let (trigger, cancel) = CancelToken::new();
         trigger.cancel();
         let (tx, _rx) = unbounded_channel();
@@ -744,7 +801,7 @@ mod tests {
                 system: "",
                 tools: &json!([]),
                 opts: RequestOptions::default(),
-                output_budget: TURN_BUDGET,
+                output_budget: OutputBudget::Planned(TURN_BUDGET),
                 session_id: None,
                 retry: RetryPolicy::default(),
             },
@@ -772,10 +829,7 @@ mod tests {
         window: u32,
         expected: &[(u32, &str, u64)],
     ) {
-        let server = StrictServer {
-            window,
-            requests: Mutex::default(),
-        };
+        let server = StrictServer::new(window);
         let mut gauge = ContextGauge::default();
 
         let (result, events) = send(
@@ -783,6 +837,7 @@ mod tests {
             &strict_model(window),
             Some(&mut gauge),
             RetryPolicy::default(),
+            OutputBudget::Planned(TURN_BUDGET),
         )
         .await;
 
@@ -796,17 +851,15 @@ mod tests {
     #[test_case(CROWDED_WINDOW, 2 ; "a_budget_that_does_not_fit_is_retried_smaller")]
     #[tokio::test]
     async fn a_strict_server_is_answered_without_dropping_context(window: u32, attempts: usize) {
-        let server = StrictServer {
-            window,
-            requests: Mutex::default(),
-        };
+        let server = StrictServer::new(window);
         let mut gauge = ContextGauge::default();
 
-        let response = send(
+        let answered = send(
             &server,
             &strict_model(window),
             Some(&mut gauge),
             RetryPolicy::default(),
+            OutputBudget::Planned(TURN_BUDGET),
         )
         .await
         .0
@@ -824,14 +877,63 @@ mod tests {
         );
         assert_eq!(
             u64::from(gauge.size()),
-            response.usage.input,
+            answered.response.usage.input,
             "the session keeps the server's count, not the estimate under it"
         );
+    }
+
+    /// A fork's prompt cache was written under the thinking budget this sets,
+    /// so a smaller one would send it cold. The caller falls back instead.
+    #[tokio::test]
+    async fn a_replayed_budget_is_never_shrunk() {
+        let server = StrictServer::new(CROWDED_WINDOW);
+
+        let (result, _) = send(
+            &server,
+            &strict_model(CROWDED_WINDOW),
+            None,
+            RetryPolicy::default(),
+            OutputBudget::Replayed(TURN_BUDGET),
+        )
+        .await;
+
+        assert!(
+            result.is_err(),
+            "a refused replay is the caller's to answer"
+        );
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    /// The cache entry a request reads or writes lives from when the answered
+    /// attempt went out: not from the refused one before it, nor from the end
+    /// of a reply that may have streamed for minutes.
+    #[tokio::test]
+    async fn the_sent_time_is_when_the_answered_attempt_went_out() {
+        let server = StrictServer::new(CROWDED_WINDOW);
+
+        let answered = send(
+            &server,
+            &strict_model(CROWDED_WINDOW),
+            Some(&mut ContextGauge::default()),
+            RetryPolicy::default(),
+            OutputBudget::Planned(TURN_BUDGET),
+        )
+        .await
+        .0
+        .expect("a shrunk budget is answered");
+
+        let called = server.called.lock().unwrap().clone();
+        let [refused, accepted] = called[..] else {
+            panic!("{called:?}");
+        };
+        assert!((refused..=accepted).contains(&answered.sent_at));
+        assert!(answered.squeezed, "the retry cut the budget");
     }
 
     const POOL_KEYS: [&str; 3] = ["sk-first", "sk-second", "sk-third"];
     const FULL_POOL: usize = POOL_KEYS.len();
     const SINGLE_KEY: usize = 1;
+    const ONE_RETRY: u32 = 1;
     const RATE_LIMITED: u16 = 429;
     const UNAUTHORIZED: u16 = 401;
     const FORBIDDEN: u16 = 403;
@@ -858,6 +960,7 @@ mod tests {
         auth: Mutex<ResolvedAuth>,
         status: u16,
         relents_for: Option<&'static str>,
+        retry_refused: bool,
         seen: Mutex<Vec<String>>,
     }
 
@@ -870,6 +973,7 @@ mod tests {
                 auth: Mutex::new(auth),
                 status,
                 relents_for,
+                retry_refused: false,
                 seen: Mutex::default(),
             }
         }
@@ -895,7 +999,12 @@ mod tests {
                 let relents = self.relents_for == Some(key.as_str());
                 self.seen.lock().unwrap().push(key);
                 if !relents {
-                    return Err(AgentError::api(self.status, REJECTED_BODY));
+                    return Err(AgentError::Api {
+                        status: self.status,
+                        message: REJECTED_BODY.into(),
+                        retry_after: None,
+                        retry_refused: self.retry_refused,
+                    });
                 }
                 Ok(StreamResponse {
                     message: Message::user("ok".into()),
@@ -924,8 +1033,15 @@ mod tests {
     /// view for every rotation it took: a `Retry` event at all, so the failed
     /// attempt's half printed text is dropped instead of appended to, and a
     /// zero delay, because a fresh key waits for nothing.
-    async fn send_pooled(server: &PooledServer) -> Result<StreamResponse, StreamError> {
-        let (result, events) = send(server, &strict_model(STRICT_WINDOW), None, no_budget()).await;
+    async fn send_pooled(server: &PooledServer) -> Result<Answered, StreamError> {
+        let (result, events) = send(
+            server,
+            &strict_model(STRICT_WINDOW),
+            None,
+            no_budget(),
+            OutputBudget::Planned(TURN_BUDGET),
+        )
+        .await;
 
         let retries = retries_of(&events);
         assert_eq!(
@@ -960,19 +1076,56 @@ mod tests {
 
     /// A 401 and a 403 carry no retry kind at all, which is why rotation is
     /// decided above `retry_kind()`: the key that produced one is dead and the
-    /// next one may be fine. Whatever the status, the walk ends when the pool
-    /// does.
-    #[test_case(RATE_LIMITED, FULL_POOL  ; "a_rate_limit_walks_the_whole_pool")]
-    #[test_case(UNAUTHORIZED, FULL_POOL  ; "unauthorized_walks_the_whole_pool")]
-    #[test_case(FORBIDDEN, FULL_POOL     ; "forbidden_walks_the_whole_pool")]
-    #[test_case(UNAUTHORIZED, SINGLE_KEY ; "a_lone_key_is_tried_once")]
+    /// next one may be fine. `x-should-retry: false` is about the same request,
+    /// and another key makes another request, so it does not stop the walk.
+    /// Whatever the status, the walk ends when the pool does.
+    #[test_case(RATE_LIMITED, FULL_POOL, false  ; "a_rate_limit_walks_the_whole_pool")]
+    #[test_case(UNAUTHORIZED, FULL_POOL, false  ; "unauthorized_walks_the_whole_pool")]
+    #[test_case(FORBIDDEN, FULL_POOL, false     ; "forbidden_walks_the_whole_pool")]
+    #[test_case(UNAUTHORIZED, SINGLE_KEY, false ; "a_lone_key_is_tried_once")]
+    #[test_case(RATE_LIMITED, FULL_POOL, true   ; "a_refused_rate_limit_walks_the_whole_pool")]
+    #[test_case(UNAUTHORIZED, FULL_POOL, true   ; "a_refused_unauthorized_walks_the_whole_pool")]
     #[tokio::test]
-    async fn a_spent_pool_is_walked_once_and_then_gives_up(status: u16, keys: usize) {
-        let server = PooledServer::new(keys, status, None);
+    async fn a_spent_pool_is_walked_once_and_then_gives_up(
+        status: u16,
+        keys: usize,
+        retry_refused: bool,
+    ) {
+        let server = PooledServer {
+            retry_refused,
+            ..PooledServer::new(keys, status, None)
+        };
 
         let result = send_pooled(&server).await;
 
         assert!(result.is_err(), "no key in the pool is accepted");
         assert_eq!(server.keys_seen().len(), keys, "and no key is tried twice");
+    }
+
+    #[test_case(false, FIRST_ATTEMPT + ONE_RETRY ; "an_unrefused_rate_limit_is_waited_out")]
+    #[test_case(true, FIRST_ATTEMPT              ; "a_refused_rate_limit_is_not_waited_out")]
+    #[tokio::test]
+    async fn x_should_retry_false_skips_the_backoff(retry_refused: bool, requests: u32) {
+        let server = PooledServer {
+            retry_refused,
+            ..PooledServer::new(SINGLE_KEY, RATE_LIMITED, None)
+        };
+        let budget = RetryPolicy {
+            base_delay: Duration::ZERO,
+            max_retries: ONE_RETRY,
+            ..no_budget()
+        };
+
+        let (result, _) = send(
+            &server,
+            &strict_model(STRICT_WINDOW),
+            None,
+            budget,
+            OutputBudget::Planned(TURN_BUDGET),
+        )
+        .await;
+
+        assert!(result.is_err(), "the lone key is never accepted");
+        assert_eq!(server.keys_seen().len(), requests as usize);
     }
 }

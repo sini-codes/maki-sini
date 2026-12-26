@@ -714,12 +714,10 @@ mod tests {
             assert!(prompts.policy_key().is_empty());
         }
         let mut keys = vec![prompts.policy_key()];
-        for id in [PromptId::System] {
-            prompts.set_template(id, String::new());
-            keys.push(prompts.policy_key());
-            prompts.set_section(id, Slot::Objectivity, String::new());
-            keys.push(prompts.policy_key());
-        }
+        prompts.set_template(PromptId::System, String::new());
+        keys.push(prompts.policy_key());
+        prompts.set_section(PromptId::System, Slot::Objectivity, String::new());
+        keys.push(prompts.policy_key());
         for (index, key) in keys.iter().enumerate() {
             assert!(!keys[index + 1..].contains(key));
         }

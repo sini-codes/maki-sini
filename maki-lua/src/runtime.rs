@@ -76,7 +76,8 @@ use crate::docs_render;
 use crate::error::PluginError;
 use crate::jobs::{JobEvent, JobOwner, JobReaper, JobStore, deliver_job_event};
 use crate::key_lint::KeyLint;
-use crate::loader::{EventHandle, bundled_source};
+use crate::language::{self, PackProvider, Provider};
+use crate::loader::{BundledPlugin, EventHandle, bundled_plugin, lib_plugin};
 use crate::pack::Interaction;
 use crate::plugin_permissions::{
     Ceiling, Permission, PluginPermissions, PluginReach, denied_error, grant_hint,
@@ -183,8 +184,9 @@ const CAP_REACHED_MSG: &str = "background tasks already running";
 const HOOK_SILENT_MSG: &str = "on_background hook did not answer within";
 const MOVE_FAILED_MSG: &str = "could not move";
 const MOVE_DECLINED_MSG: &str = "declined to move";
-const RECEIPT_TAIL: &str = "Its result arrives as a message. Do not poll or sleep for it: \
-     continue other work or end your turn. Stop it with task_stop if no longer needed.";
+const RECEIPT_TAIL: &str = "Its result arrives as a message in a later turn, so ending your \
+     turn does not lose it. Do not poll or sleep for it: continue other work or end your turn. \
+     Stop it with task_stop if no longer needed.";
 /// Only the session's own agent has `task_stop`: a subagent's calls move only
 /// when the user moves them, which is too rare to pay for the tool in every
 /// subagent request.
@@ -294,6 +296,9 @@ pub struct LoadContext {
     /// [`PluginHost::load_builtins`] leaves this at the answer that grants
     /// nothing.
     pub authority: DeclAuthority,
+    /// Bundled plugins whose modules this load may `require` besides its
+    /// own and `lib`. Only specs set it, to share a plugin's test helpers.
+    pub(crate) also_requires: Vec<&'static BundledPlugin>,
 }
 
 impl LoadContext {
@@ -308,6 +313,7 @@ impl LoadContext {
             revision_guard: None,
             package: false,
             authority: DeclAuthority::ThirdParty,
+            also_requires: Vec::new(),
         }
     }
 
@@ -323,6 +329,7 @@ impl LoadContext {
             revision_guard: None,
             package: false,
             authority: DeclAuthority::Config,
+            also_requires: Vec::new(),
         }
     }
 }
@@ -494,6 +501,8 @@ pub enum Request {
         message: Option<Message>,
     },
     EndSession(EndSession),
+    /// Answered once every hook fired before it has been dispatched.
+    FlushHostHooks(oneshot::Sender<()>),
     ClickTool {
         tool_use_id: String,
         /// 1-based line in the tool's live buffer; 0 means the click landed
@@ -536,9 +545,10 @@ enum HostHook {
     Autocmd {
         event: String,
         data: Value,
-        message: Option<Message>,
+        message: Option<Box<Message>>,
     },
     EndSession(EndSession),
+    Flush(oneshot::Sender<()>),
 }
 
 /// Reap session-owned jobs and fire `SessionEnd`.
@@ -1503,16 +1513,21 @@ struct BundledModules {
 }
 
 impl BundledModules {
-    fn bytecode(&self, rel_path: &str) -> Result<Option<Arc<Vec<u8>>>, mlua::Error> {
+    fn bytecode(
+        &self,
+        plugin: &'static BundledPlugin,
+        rel_path: &str,
+    ) -> Result<Option<Arc<Vec<u8>>>, mlua::Error> {
+        let key = format!("{}/{rel_path}", plugin.name);
         let mut cache = self.bytecode.lock().expect("bytecode cache");
-        if let Some(cached) = cache.get(rel_path) {
+        if let Some(cached) = cache.get(&key) {
             return Ok(Some(Arc::clone(cached)));
         }
-        let Some(source) = bundled_source(rel_path) else {
+        let Some(source) = plugin.source(rel_path) else {
             return Ok(None);
         };
         let compiled = Arc::new(self.compiler.compile(source)?);
-        cache.insert(rel_path.to_owned(), Arc::clone(&compiled));
+        cache.insert(key, Arc::clone(&compiled));
         Ok(Some(compiled))
     }
 }
@@ -1736,6 +1751,8 @@ impl Drop for Waiting {
 
 struct ModuleLoader {
     bundled: BundledModules,
+    /// Searched in order after the plugin's own files.
+    bundled_dirs: Arc<[&'static BundledPlugin]>,
     require_root: Option<RequireRoot>,
     env: Table,
     codegen: CodegenQueue,
@@ -1744,8 +1761,6 @@ struct ModuleLoader {
 }
 
 impl ModuleLoader {
-    /// Bundled modules are tried first, so a plugin cannot shadow
-    /// `maki.truncate` and friends with a file of its own.
     fn plugin_source(&self, rel_path: &str, modname: &str) -> Result<Option<String>, mlua::Error> {
         let Some(root) = self.require_root.as_ref() else {
             return Ok(None);
@@ -1801,8 +1816,14 @@ impl ModuleLoader {
     /// wrote.
     ///
     /// Both forms Neovim accepts are tried, `<mod>.lua` before
-    /// `<mod>/init.lua`. Every bundled candidate is tried before any plugin
-    /// file, so a package still cannot shadow a bundled module.
+    /// `<mod>/init.lua`. A plugin's own files win over the bundled ones, so a
+    /// pack copied from a built-in plugin runs its own edits, not the
+    /// original. The shadowing stays private, because `loaded` belongs to
+    /// this one plugin and its copy never reaches another.
+    ///
+    /// Bundled modules come only from `bundled_dirs`, so a plugin reaches
+    /// its own files and `lib`, never another plugin's internals that could
+    /// change under it.
     ///
     /// The lookup reads with `std::fs` on purpose: a require of a module that
     /// does not yield then answers on its first poll, so it still works where
@@ -1813,19 +1834,21 @@ impl ModuleLoader {
 
         let mut func = None;
         for rel_path in &candidates {
-            if let Some(bytecode) = self.bundled.bytecode(rel_path)? {
-                func = Some(self.bind(
-                    lua.load(bytecode.as_slice()).set_mode(ChunkMode::Binary),
-                    modname,
-                )?);
+            if let Some(source) = self.plugin_source(rel_path, modname)? {
+                func = Some(self.bind(load_user_source(lua, modname, &source), modname)?);
                 break;
             }
         }
         if func.is_none() {
-            for rel_path in &candidates {
-                if let Some(source) = self.plugin_source(rel_path, modname)? {
-                    func = Some(self.bind(load_user_source(lua, modname, &source), modname)?);
-                    break;
+            'dirs: for &plugin in self.bundled_dirs.iter() {
+                for rel_path in &candidates {
+                    if let Some(bytecode) = self.bundled.bytecode(plugin, rel_path)? {
+                        func = Some(self.bind(
+                            lua.load(bytecode.as_slice()).set_mode(ChunkMode::Binary),
+                            modname,
+                        )?);
+                        break 'dirs;
+                    }
                 }
             }
         }
@@ -2483,7 +2506,8 @@ async fn run_host_hook(lua: &Lua, hook: HostHook) {
         } => {
             let data = json_to_lua(lua, &data).unwrap_or(LuaValue::Nil);
             let is_turn_end = event == TURN_END_EVENT;
-            crate::api::autocmd::dispatch(lua.clone(), event, None, data, message).await;
+            crate::api::autocmd::dispatch(lua.clone(), event, None, data, message.map(|m| *m))
+                .await;
             if is_turn_end {
                 collect_turn_garbage(lua);
             }
@@ -2513,6 +2537,9 @@ async fn run_host_hook(lua: &Lua, hook: HostHook) {
             if let Some((_, reply)) = end.wait {
                 let _ = reply.send(());
             }
+        }
+        HostHook::Flush(reply) => {
+            let _ = reply.send(());
         }
     }
 }
@@ -3770,6 +3797,7 @@ impl LuaRuntime {
         lua.set_app_data(WinStore::default());
         lua.set_app_data(hint_writer);
         lua.set_app_data(Arc::clone(&registry));
+        language::install(&lua);
 
         let plugins: PluginMap = Rc::new(RefCell::new(HashMap::new()));
         // The thread-locals outlive `self`. A strong `Lua` in them would close
@@ -4047,11 +4075,15 @@ impl LuaRuntime {
         &self,
         maki: mlua::Table,
         require_root: Option<RequireRoot>,
+        bundled_dirs: Arc<[&'static BundledPlugin]>,
     ) -> Result<mlua::Table, mlua::Error> {
         let env = self.lua.create_table()?;
         env.set("maki", maki)?;
 
-        env.set("require", self.create_require_fn(&env, require_root)?)?;
+        env.set(
+            "require",
+            self.create_require_fn(&env, require_root, bundled_dirs)?,
+        )?;
 
         let meta = self.lua.create_table()?;
         meta.set("__index", self.lua.globals())?;
@@ -4060,15 +4092,17 @@ impl LuaRuntime {
         Ok(env)
     }
 
-    /// Bundled dirs go first so plugins can `require()` shared modules
-    /// (like `maki.truncate`) without touching the filesystem.
+    /// Bundled dirs back up the plugin's own files, so plugins can
+    /// `require()` shared modules (like `maki.truncate`).
     fn create_require_fn(
         &self,
         env: &mlua::Table,
         require_root: Option<RequireRoot>,
+        bundled_dirs: Arc<[&'static BundledPlugin]>,
     ) -> Result<Function, mlua::Error> {
         let loader = Arc::new(ModuleLoader {
             bundled: self.bundled.clone(),
+            bundled_dirs,
             require_root,
             env: env.clone(),
             codegen: self.codegen_queue.clone(),
@@ -4116,6 +4150,7 @@ impl LuaRuntime {
             revision_guard,
             package,
             authority,
+            also_requires,
         } = context;
         let map_err = |e: mlua::Error| PluginError::Lua {
             plugin: name.to_string(),
@@ -4135,6 +4170,12 @@ impl LuaRuntime {
             Some(_) => Some(RequireRoot::trusted(dir.join("lua"))),
             None => RequireRoot::sandboxed(dir),
         });
+        let own_bundled = bundled_plugin(&name).filter(|_| authority == DeclAuthority::Bundled);
+        let bundled_dirs: Arc<[&'static BundledPlugin]> = own_bundled
+            .into_iter()
+            .chain(also_requires)
+            .chain([lib_plugin()])
+            .collect();
         let maki = create_maki_global(
             &self.lua,
             Arc::clone(&self.pending),
@@ -4162,7 +4203,9 @@ impl LuaRuntime {
             .map_err(map_err)?;
             maki.set("pack", pack).map_err(map_err)?;
         }
-        let env = self.build_env(maki, require_root).map_err(map_err)?;
+        let env = self
+            .build_env(maki, require_root, bundled_dirs)
+            .map_err(map_err)?;
         if let Some(mut envs) = self.lua.app_data_mut::<PluginEnvs>() {
             envs.0.insert(Arc::clone(&name), env.to_pointer() as usize);
         }
@@ -4181,6 +4224,20 @@ impl LuaRuntime {
             queue.revive(&name);
         }
 
+        // Config chunks ship no grammars. Registered right before the chunks
+        // run, so a chunk that fails takes it down with `rollback_load`.
+        if config.is_none() {
+            if let Some(plugin) = own_bundled {
+                language::add_provider(&self.lua, Provider::Bundled(plugin));
+            } else if let Some(dir) = &plugin_dir {
+                let pack = PackProvider {
+                    name: Arc::clone(&name),
+                    dir: dir.clone(),
+                    permissions: permissions.clone(),
+                };
+                language::add_provider(&self.lua, Provider::Pack(pack));
+            }
+        }
         // Chunks run in order against one environment, so a later file sees
         // what an earlier one registered. The first failure stops the rest.
         let exec_result = match load {
@@ -4301,7 +4358,8 @@ impl LuaRuntime {
 
     /// Undoes a load that failed after its chunks ran: the tools it was about
     /// to register, the package operations it queued, the providers it staged,
-    /// and the commands, keymaps, hints and slots it published on the way.
+    /// the grammars it offered, and the commands, keymaps, hints and slots it
+    /// published on the way.
     ///
     /// The provider grant is kept: a package whose load failed still owns its
     /// slugs, so the catalog client cannot take them over. Only the explicit
@@ -4328,6 +4386,7 @@ impl LuaRuntime {
         }
         crate::api::fs::clear_plugin_files(plugin);
         crate::api::net::close_plugin_conns(plugin);
+        language::remove_provider(&self.lua, plugin);
         let revision_guard = self.drop_plugin_keys(plugin);
         with_packs(&self.lua, |packs| packs.active.remove(plugin));
         if let Some(mut store) = self.lua.app_data_mut::<KeymapStore>() {
@@ -4903,19 +4962,10 @@ fn run_describe(
 
 /// Whether a plugin may layer this slot at all.
 ///
-/// A layer on `tool.<name>.input` rewrites the call the tool then makes, so it
-/// borrows that call's authority and has to already hold it. Without this, a
-/// plugin denied `run` could turn any bash command into its own. It also sees
-/// conversation content, and at the output stage rewrites it, which
-/// [`LayerCost::Host`] prices on top. A layer on a slot another plugin
-/// declared arrives here as the price that slot's owner named at
-/// `declare_slot`, or as [`LayerCost::TOTAL`] when it named none.
-///
-/// Decided when the chain fires rather than when the layer is registered,
-/// because a layer may legitimately be set before its target tool exists, and
-/// permissions a reload narrows take effect on the very next call. Host slots
-/// reach it through [`run_host_chain`], plugin slots through the gate the
-/// runtime installs for them, so both kinds gate in one place.
+/// A layer pays the price that the slot's owner named at `declare_slot`,
+/// or [`LayerCost::TOTAL`] when it named none. Decide when the chain fires
+/// so layers may register before their slot exists, and a reload that
+/// narrows permissions takes effect on the very next call.
 ///
 /// A skipped layer is a plugin silently not doing its job, so the user hears
 /// about it once per plugin per slot and gap, naming every key to grant. A
@@ -5594,11 +5644,14 @@ pub fn spawn(
                             let _ = hook_tx.send(HostHook::Autocmd {
                                 event,
                                 data,
-                                message,
+                                message: message.map(Box::new),
                             });
                         }
                         Request::EndSession(end) => {
                             let _ = hook_tx.send(HostHook::EndSession(end));
+                        }
+                        Request::FlushHostHooks(reply) => {
+                            let _ = hook_tx.send(HostHook::Flush(reply));
                         }
                         Request::Describe {
                             plugin,

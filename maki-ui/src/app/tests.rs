@@ -33,9 +33,9 @@ use maki_agent::command::{CommandScope, CustomCommand};
 use maki_agent::session::NOTHING_TO_STORE;
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{
-    BackgroundNotice, BufferSnapshot, CallRecord, Cutter, DoneReason, EndReason,
-    HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg, McpPromptInfo,
-    McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunTotals, SessionControl,
+    BackgroundNotice, BufferSnapshot, CallRecord, Cutter, DoneReason, EndReason, HistorySnapshot,
+    ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg, McpPromptInfo, McpServerInfo,
+    McpServerStatus, McpSnapshot, McpSnapshotReader, RunOrigin, RunTotals, SessionControl,
     SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo, TaskLabel,
     ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent, result_notice,
 };
@@ -121,6 +121,7 @@ const STEERED_TEXT: &str = "rewritten by a plugin";
 const MISSING_DIR: &str = "gone";
 const RESUMED_PROMPT: &str = "carry me over";
 const SONNET_SPEC: &str = "anthropic/claude-sonnet-4-5";
+const SONNET_ID: &str = "claude-sonnet-4-5";
 const OPUS_SPEC: &str = "anthropic/claude-opus-4-8";
 const PLAIN_MODEL_SPEC: &str = "ollama/qwen3";
 const THINKING_OPTIONS: &str = "thinking_options";
@@ -136,6 +137,8 @@ const CURSOR_ON_INPUT: &str = "the focused input box reports its caret for the c
 const OVERLAY_TAKES_THE_CURSOR: &str = "an overlay unfocuses the input box, so no cell is a cursor";
 /// Stands in for a size the provider measured, baseline included.
 const MEASURED_CONTEXT: u32 = 100_000;
+/// A session cap that must not ride into the next session.
+const CAPPED_CONTEXT: u32 = 50_000;
 const TEST_MODEL_SPEC: &str = "test-model";
 const TEST_CWD: &str = "/tmp/test";
 const DOCUMENT_TEXT: &str = "moved in from another maki";
@@ -1046,7 +1049,8 @@ fn ctrl_c_closes_palette() {
 }
 
 /// Plugins that only watch read the prompt here, instead of wrapping
-/// `agent.user_message` just to see it go by.
+/// `agent.user_message` just to see it go by. It fires when the agent says
+/// the run started, so a turn queued behind another starts after it.
 #[test]
 fn turn_start_carries_what_the_user_typed() {
     const TYPED: &str = "fix the parser";
@@ -1054,6 +1058,16 @@ fn turn_start_carries_what_the_user_typed() {
     let probe = probe_events(&mut app);
 
     app.start_from_queue(&queued_msg(TYPED));
+    let run_id = app.run_id;
+    app.update(agent_msg_with_run_id(
+        AgentEvent::RunStarted {
+            origin: RunOrigin::Prompt {
+                input: run_id,
+                text: TYPED.into(),
+            },
+        },
+        run_id,
+    ));
 
     let (event, data) = probe.try_recv_autocmd().expect("TurnStart fired");
     assert_eq!(event, "TurnStart");
@@ -1118,6 +1132,7 @@ fn blank_session_carries_the_settings_that_outlive_a_turn() {
     app.state.fast = true;
     app.state.workflow = true;
     app.state.context_size = MEASURED_CONTEXT;
+    app.state.context_window = Some(CAPPED_CONTEXT);
     app.input_box.set_input("half a thought");
     app.queue_and_notify(queued_msg("q"));
     app.checkpoint();
@@ -1437,7 +1452,7 @@ fn sub_turn_complete() -> Msg {
 /// Built with the header's own formatter: these tests pin which tool gets the
 /// usage, not how it is spelled (maki-providers covers the spelling).
 fn sub_usage_text() -> String {
-    SUB_TOKENS.format_sum_cost(SUB_COST)
+    SUB_TOKENS.format_total_cost(SUB_COST)
 }
 
 /// Each turn bills at the rates of the model that ran it, subagent tiers
@@ -1546,24 +1561,16 @@ fn status_bar_sigma_draws_the_session_cost() {
 }
 
 #[test]
-fn subagent_turn_complete_updates_matching_parent_header_with_last_turn() {
+fn subagent_turn_complete_updates_matching_parent_header_with_running_cost() {
     let mut app = streaming_app();
     app.update(agent_msg(tool_start(TASK_ID, "task")));
     app.update(agent_msg(tool_start("task2", "task")));
 
     app.update(sub_turn_complete());
-    // The second turn's tokens differ, so a sum or a stale first turn would fail.
-    let last = TokenUsage {
-        input: 42,
-        ..SUB_TOKENS
-    };
-    app.update(subagent_msg(
-        turn_complete(last, "child-model", SUB_COST),
-        TASK_ID,
-        Some(SUBAGENT_NAME),
-    ));
+    app.update(sub_turn_complete());
 
-    let expected = last.format_sum_cost(SUB_COST.map(|cost| cost * 2.0));
+    // A stale first turn would show a single turn's cost.
+    let expected = SUB_TOKENS.format_total_cost(SUB_COST.map(|cost| cost * 2.0));
     assert_eq!(
         app.chats[0].tool_turn_usage(TASK_ID),
         Some(expected.as_str())
@@ -3978,9 +3985,17 @@ fn resolve_or_create_chat_sets_subagent_opts() {
     assert_eq!(app.chats[1].opts, Some(opts));
 }
 
-#[test]
-fn resolve_or_create_chat_sets_model_id_and_annotation() {
+/// The tab always knows its model, the row names only what is news: the id
+/// under the parent's provider (`anthropic`), the spec under another.
+#[test_case(None, None ; "parent_model_is_not_annotated")]
+#[test_case(Some(SONNET_SPEC), Some(SONNET_ID) ; "same_provider_is_annotated_by_id")]
+#[test_case(Some(PLAIN_MODEL_SPEC), Some(PLAIN_MODEL_SPEC) ; "other_provider_is_annotated_by_spec")]
+fn resolve_or_create_chat_sets_model_id_and_annotation(
+    subagent_spec: Option<&str>,
+    expected: Option<&str>,
+) {
     let mut app = test_app();
+    let model = subagent_spec.map_or_else(|| app.state.model.spec(), str::to_owned);
     app.status = Status::Streaming;
     app.run_id = 1;
     app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
@@ -3998,14 +4013,12 @@ fn resolve_or_create_chat_sets_model_id_and_annotation() {
         AgentEvent::TextDelta { text: "hi".into() },
         TASK_ID,
         "research",
-        "anthropic/claude-sonnet-4-20250514",
+        &model,
     ));
 
     assert_eq!(app.chats.len(), 2);
-    assert_eq!(
-        app.chats[1].model_id.as_deref(),
-        Some("anthropic/claude-sonnet-4-20250514")
-    );
+    assert_eq!(app.chats[1].model_id.as_deref(), Some(model.as_str()));
+    assert_eq!(app.chats[0].tool_annotation(TASK_ID), expected);
 }
 
 #[test]
@@ -4714,6 +4727,7 @@ fn compaction_feedback_stays_out_of_history_and_updates_context(automatic: bool)
         context_window: 0,
         summary: String::new(),
         duration_ms: 0,
+        plugin: None,
     }));
     app.checkpoint();
 
@@ -8524,6 +8538,8 @@ fn model_state_reports_the_model_and_what_it_supports() {
             "fast": false,
             "supports_thinking": false,
             "supports_fast": false,
+            "context_window": 128_000,
+            "context_window_override": serde_json::Value::Null,
         })
     );
 
@@ -8541,6 +8557,8 @@ fn model_state_reports_the_model_and_what_it_supports() {
             "fast": true,
             "supports_thinking": true,
             "supports_fast": true,
+            "context_window": 200_000,
+            "context_window_override": serde_json::Value::Null,
         })
     );
 }

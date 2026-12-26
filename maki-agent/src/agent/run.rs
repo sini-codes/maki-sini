@@ -8,20 +8,20 @@ use tracing::{debug, error, info, warn};
 
 use maki_providers::provider::Provider;
 use maki_providers::{
-    ContentBlock, ContextGauge, IMAGE_PLACEHOLDER, ImageSource, InputTransformation, Message,
-    Model, ModelTier, RequestOptions, Role, StopReason, StreamResponse, accept_sent_images,
-    forgive_refused_images, model_registry, refuse_sent_images,
+    ContentBlock, ContextGauge, FactSource, IMAGE_PLACEHOLDER, ImageSource, InputTransformation,
+    Message, Model, ModelTier, RequestOptions, Role, StopReason, StreamResponse,
+    accept_sent_images, forgive_refused_images, model_registry, refuse_sent_images,
 };
 use maki_storage::frame::{LiveFacts, PromptFacts};
 
-use super::compaction::{self, CompactReason, Compacted};
+use super::compaction::{self, After, CompactTrigger, Summarizer};
 use super::display_order::{observation_detail, observation_line};
 use super::frame::{
-    FRAME_REBUILT, FrameFit, RunContextBuilder, context_update, fingerprint, fit_frame,
+    FRAME_REBUILT, FrameFit, RunContextBuilder, context_update, fingerprint, fit_frame, new_frame,
 };
 use super::history::{Cutter, History, sanitize_cancelled_history};
 use super::instructions::{CallInstructions, LoadedInstructions};
-use super::streaming::{StreamError, StreamRequest, stream_with_retry};
+use super::streaming::{OutputBudget, StreamError, StreamRequest, stream_with_retry};
 use super::tool_dispatch::{self, RecentCalls};
 use crate::cancel::{CancelMap, CancelToken};
 use crate::mcp::{McpSession, ToolDeferral};
@@ -225,6 +225,11 @@ impl<'h> Agent<'h> {
         self
     }
 
+    pub fn with_registry(mut self, registry: Arc<ToolRegistry>) -> Self {
+        self.registry = registry;
+        self
+    }
+
     pub fn with_mcp(mut self, mcp: Option<McpSession>) -> Self {
         self.mcp = mcp;
         self
@@ -421,8 +426,8 @@ impl<'h> Agent<'h> {
         Ok(reason)
     }
 
-    /// The preamble lands even when the message was dropped. It holds what the
-    /// user already ran (a `!cmd` result), and that is not a layer's to judge.
+    /// The preamble holds what the user already ran (a `!cmd` result),
+    /// even when there is no message.
     /// The mailbox waits for a kept message. Draining it for a dropped one
     /// would bury its notes in a run that ends right away, and eat the wake
     /// they would have caused. A caller that draws the burst's prompts one by
@@ -586,6 +591,7 @@ impl<'h> Agent<'h> {
         self.prompt_facts = candidate.facts;
         self.provider = Arc::clone(&current.provider);
         self.model = Arc::new(current.model.clone());
+        self.history.refit_live(&self.model);
     }
 
     /// A local server may load the model with less room than it supports, and
@@ -598,6 +604,16 @@ impl<'h> Agent<'h> {
         };
         let planned = self.model.context_window;
         if served == planned {
+            return Ok(());
+        }
+        // A session cap, a model row, and a ceiling only ever lower the
+        // window, so a server reporting more room must not lift them.
+        if served > planned
+            && matches!(
+                self.model.sources.context_window,
+                FactSource::Session | FactSource::Config
+            )
+        {
             return Ok(());
         }
         info!(session = ?self.session_id, model = %self.model.id, served, planned, "following the served context window");
@@ -622,9 +638,8 @@ impl<'h> Agent<'h> {
         Ok(())
     }
 
-    /// Right before every request. A compaction drops the frame, so it may
-    /// have to be built again, and MCP servers that connected since the last
-    /// request join here too.
+    /// Right before every request. A new process may have no frame yet, and
+    /// MCP servers that connected since the last request join here too.
     async fn prepare_request(&mut self) -> Result<(), AgentError> {
         if self.history.live_frame().is_none() {
             self.refresh_frame().await?;
@@ -662,7 +677,7 @@ impl<'h> Agent<'h> {
                 system,
                 tools,
                 opts: self.opts,
-                output_budget: self.config.max_turn_output,
+                output_budget: OutputBudget::Planned(self.config.max_turn_output),
                 session_id: self.session_id.as_ref(),
                 retry: self.timeouts.retry,
             },
@@ -672,11 +687,13 @@ impl<'h> Agent<'h> {
         )
         .await
         {
-            Ok(r) => {
+            Ok(answered) => {
                 self.reauth_attempts = 0;
                 self.overflow_recoveries = 0;
                 accept_sent_images(&self.model, self.history.as_slice());
-                r
+                self.history
+                    .note_sent(self.opts, answered.output_budget, answered.sent_at);
+                answered.response
             }
             Err(StreamError::Cancelled { streamed }) => {
                 let streamed = streamed.trim_end();
@@ -805,7 +822,7 @@ impl<'h> Agent<'h> {
             context_size = self.gauge.size(),
             "prompt overflowed below the compaction threshold"
         );
-        self.compact_now(CompactReason::Overflow).await?;
+        self.compact_now(CompactTrigger::Overflow).await?;
         Ok(TurnOutcome::Continue)
     }
 
@@ -952,14 +969,8 @@ impl<'h> Agent<'h> {
             .map(|live| Arc::clone(live.tools.filter()))
             .ok_or_else(no_frame)?;
         let ctx = self.tool_context(filter);
-        tool_dispatch::process_tool_calls(
-            response,
-            &mut self.recent_calls,
-            self.history,
-            &self.event_tx,
-            &ctx,
-        )
-        .await
+        tool_dispatch::process_tool_calls(response, &mut self.recent_calls, self.history, &ctx)
+            .await
     }
 
     fn tool_context(&self, tool_filter: Arc<ToolFilter>) -> ToolContext {
@@ -1001,13 +1012,8 @@ impl<'h> Agent<'h> {
     }
 
     async fn try_auto_compact(&mut self) -> Result<(), AgentError> {
-        let pending = self.mailbox.as_ref().and_then(|m| m.take_compact());
-        if let Some(request) = pending
-            && self
-                .run_compaction(CompactReason::Requested, request.instructions.as_deref())
-                .await?
-        {
-            return Ok(());
+        if let Some(request) = self.mailbox.as_ref().and_then(SessionMailbox::take_compact) {
+            return self.compact_now(CompactTrigger::Requested(request)).await;
         }
         let context_size = self.gauge.size();
         if !self.auto_compact
@@ -1016,27 +1022,17 @@ impl<'h> Agent<'h> {
             return Ok(());
         }
         info!(context_size, "auto-compacting");
-        self.compact_now(CompactReason::Auto).await
+        self.compact_now(CompactTrigger::Auto).await
     }
 
-    async fn run_compaction(
-        &mut self,
-        _reason: CompactReason,
-        instructions: Option<&str>,
-    ) -> Result<bool, AgentError> {
-        self.do_compact(instructions).await?;
-        Ok(true)
-    }
+    async fn compact_now(&mut self, trigger: CompactTrigger) -> Result<(), AgentError> {
+        if trigger.announces() {
+            self.event_tx.send(AgentEvent::AutoCompacting {
+                context_size: self.gauge.size(),
+                context_window: self.model.context_window,
+            })?;
+        }
 
-    async fn compact_now(&mut self, _reason: CompactReason) -> Result<(), AgentError> {
-        self.event_tx.send(AgentEvent::AutoCompacting {
-            context_size: self.gauge.size(),
-            context_window: self.model.context_window,
-        })?;
-        self.do_compact(None).await
-    }
-
-    async fn do_compact(&mut self, instructions: Option<&str>) -> Result<(), AgentError> {
         let carry_len = self.history.len().saturating_sub(self.carry_from);
         let context_size_before = self.gauge.size();
         let build = (self.context)(&self.model, self.workflow);
@@ -1052,46 +1048,44 @@ impl<'h> Agent<'h> {
             &self.model_policy,
         )
         .await;
-        let Compacted {
-            summary,
-            duration,
-            carried,
-        } = compaction::compact_history(
-            &*compact_provider,
-            &compact_model,
-            &self.model,
+        let facts = next.facts.clone();
+        let frame = new_frame(next, self.mcp.as_ref(), &self.model);
+        let summarizer = Summarizer {
+            provider: &*compact_provider,
+            model: &compact_model,
+            session_provider: &*self.provider,
+            event_tx: &self.event_tx,
+            session_model: &self.model,
+            cancel: &self.cancel,
+            session_id: self.session_id.as_ref(),
+            context_size: context_size_before,
+            retry: self.timeouts.retry,
+            ledger: &self.ledger,
+        };
+        let compacted = compaction::compact_history(
+            &summarizer,
             self.history,
-            &self.event_tx,
-            &self.cancel,
-            self.session_id.as_ref(),
-            context_size_before,
-            &self.config,
-            instructions,
+            &trigger,
             carry_len,
-            self.timeouts.retry,
-            &self.ledger,
+            &self.config,
         )
         .await?;
-        let carry_from = self.history.len() - carried;
-        self.rollback_len = carry_from;
-        self.carry_from = carry_from;
-        self.prompt_facts.clone_from(&next.facts);
-        fit_frame(self.history, next, self.mcp.as_ref(), &self.model);
-        if carried == 0 {
-            self.history
-                .push(Message::synthetic(compaction::continue_message(None)));
-        }
-        if let Some((system, tools)) = self.history.request_prefix() {
-            self.gauge.reset(self.history.as_slice(), system, tools);
-        }
-        let context_size_after = self.gauge.size();
-        self.event_tx.send(AgentEvent::CompactionDone {
-            context_size_before,
-            context_size_after,
-            context_window: self.model.context_window,
-            summary,
-            duration_ms: duration.as_millis() as u64,
-        })
+        let landed = compaction::land(
+            self.history,
+            self.gauge,
+            frame,
+            compacted,
+            After::Run,
+            self.mailbox.as_ref(),
+            &self.config,
+            &self.model,
+        );
+        self.rollback_len = landed.lead;
+        self.carry_from = landed.lead;
+        // The old prefix has nothing worth keeping now, so the new prompt picks
+        // up every fact told since.
+        self.prompt_facts = facts;
+        self.event_tx.send(landed.done)
     }
 
     async fn handle_queued_command(&mut self) -> Result<bool, AgentError> {
@@ -1122,10 +1116,10 @@ impl<'h> Agent<'h> {
                 }
                 Ok(kept_any)
             }
-            ExtractedCommand::Compact {
-                instructions,
-                reason,
-            } => self.run_compaction(reason, instructions.as_deref()).await,
+            ExtractedCommand::Compact(trigger) => {
+                self.compact_now(trigger).await?;
+                Ok(true)
+            }
         }
     }
 }
@@ -1158,17 +1152,21 @@ pub(crate) mod testing {
     use std::sync::Arc;
 
     use maki_config::ModelPolicy;
-    use maki_providers::Model;
     use maki_providers::provider::Provider;
+    use maki_providers::{
+        ContentBlock, Message, Model, Role, StopReason, StreamResponse, TokenUsage,
+    };
 
     use super::AgentParams;
     use crate::agent::frame::{RunContext, RunContextBuilder};
+    use crate::agent::history::{History, USER_CANCEL_MARKER};
     use crate::cancel::CancelMap;
     use crate::prompt::ResolvedPrompts;
     use crate::tools::{FileAccess, RequestTools, ToolAudience};
     use crate::{AgentConfig, RunLedger, ToolOutputLines};
 
     const SYSTEM: &str = "system";
+    pub(crate) const RESPONSE_TEXT: &str = "response";
 
     pub(crate) fn agent_params(provider: Arc<dyn Provider>, model: Model) -> AgentParams {
         AgentParams {
@@ -1193,6 +1191,34 @@ pub(crate) mod testing {
         RunContext::fixed(SYSTEM.into(), RequestTools::default())
     }
 
+    pub(crate) fn default_model() -> Model {
+        Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap()
+    }
+
+    pub(crate) fn text_response(stop_reason: StopReason) -> StreamResponse {
+        StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: RESPONSE_TEXT.into(),
+                }],
+                ..Default::default()
+            },
+            usage: TokenUsage::default(),
+            stop_reason: Some(stop_reason),
+            ..Default::default()
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn assert_ends_with_cancel_marker(history: &History) {
+        let last = history.as_slice().last().unwrap();
+        assert!(matches!(last.role, Role::User));
+        assert!(
+            matches!(&last.content[0], ContentBlock::Text { text } if text == USER_CANCEL_MARKER)
+        );
+    }
+
     pub(crate) fn sync_builder(
         build: impl Fn(&Model, bool) -> RunContext + Send + Sync + 'static,
     ) -> RunContextBuilder {
@@ -1208,6 +1234,7 @@ mod tests {
     use std::iter;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use maki_config::ThinkingDisplay;
     use maki_providers::model::FastSupport;
@@ -1226,11 +1253,14 @@ mod tests {
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
 
-    use super::testing::{agent_params, fixed_context, sync_builder};
+    use super::testing::{
+        agent_params, assert_ends_with_cancel_marker, default_model, fixed_context, sync_builder,
+        text_response,
+    };
     use super::*;
+    use crate::CompactRequest;
     use crate::agent::Transcript;
     use crate::agent::frame::RunContext;
-    use crate::agent::history::USER_CANCEL_MARKER;
     use crate::mcp::test_support::stub_session;
     use crate::mcp::tool_names;
     use crate::prompt::{PromptId, Slot, SlotEntry};
@@ -1246,7 +1276,6 @@ mod tests {
     const MOVING_TOOL: &str = "moving_probe";
     const MOVING_RECEIPT: &str = "Moved to the background. End your turn.";
     const QUEUED_MESSAGES: [&str; 3] = ["first", "second", "third"];
-    const RESPONSE_TEXT: &str = "response";
     const THOUGHT: &str = "pondered";
     const THOUGHT_SIGNATURE: &str = "sig";
     const STALE_THINKING_MSG: &str = "thinking from before a new frame must not stay signed";
@@ -1323,6 +1352,7 @@ mod tests {
         responses: Mutex<Vec<StreamResponse>>,
         requests: Arc<Mutex<Vec<CapturedRequest>>>,
         served_window: Option<u32>,
+        cache_ttl: Option<Duration>,
     }
 
     impl MockProvider {
@@ -1331,6 +1361,7 @@ mod tests {
                 responses: Mutex::new(responses),
                 requests: Arc::default(),
                 served_window: None,
+                cache_ttl: None,
             }
         }
     }
@@ -1369,6 +1400,10 @@ mod tests {
 
         fn served_context_window<'a>(&'a self, _: &'a Model) -> BoxFuture<'a, Option<u32>> {
             Box::pin(async { self.served_window })
+        }
+
+        fn prompt_cache_ttl(&self) -> Option<Duration> {
+            self.cache_ttl
         }
     }
 
@@ -1412,27 +1447,8 @@ mod tests {
         }
     }
 
-    fn default_model() -> Model {
-        Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap()
-    }
-
     fn tool_search_model() -> Model {
         Model::from_spec("anthropic/claude-sonnet-4-5").unwrap()
-    }
-
-    fn text_response(stop_reason: StopReason) -> StreamResponse {
-        StreamResponse {
-            message: Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::Text {
-                    text: RESPONSE_TEXT.into(),
-                }],
-                ..Default::default()
-            },
-            usage: TokenUsage::default(),
-            stop_reason: Some(stop_reason),
-            ..Default::default()
-        }
     }
 
     fn empty_response() -> StreamResponse {
@@ -2246,20 +2262,63 @@ mod tests {
         assert_eq!(slot.unwrap().load().model.context_window, served);
     }
 
+    /// A session cap only lowers the window, so a local server reporting more
+    /// room than the cap must not lift it back into the slot or the prompt.
+    #[tokio::test]
+    async fn a_session_cap_survives_a_larger_served_window() {
+        let mut h = Harness::new(Vec::new());
+        let cap = 16_384;
+        h.model = small_context_model(cap, 8_192);
+        h.model.sources.context_window = FactSource::Session;
+        h.served_window = Some(32_768);
+        let replies = vec![
+            tool_call_response("glob", "t1"),
+            text_response(StopReason::EndTurn),
+        ];
+        let start = h.model.clone();
+        let mut slot = None;
+        let (_, events) = h
+            .run(default_input(), replies, |agent| {
+                let shared = Arc::new(ArcSwap::from_pointee(ModelSlot {
+                    model: start,
+                    provider: Arc::clone(&agent.provider),
+                }));
+                agent.model_sync = Some(Arc::clone(&shared));
+                agent.auto_compact = true;
+                slot = Some(shared);
+            })
+            .await;
+
+        let notice = served_window_notice(&h.model.id, 32_768, cap);
+        assert!(
+            !has_event(
+                &events,
+                |event| matches!(event, AgentEvent::Notice { text } if *text == notice)
+            ),
+            "a larger served window must not lift a session cap"
+        );
+        let slot = slot.unwrap().load().model.clone();
+        assert_eq!(slot.context_window, cap, "the slot keeps the cap");
+        assert_eq!(
+            slot.sources.context_window,
+            FactSource::Session,
+            "the cap keeps its source"
+        );
+        assert_eq!(
+            events.iter().rev().find_map(|event| match &event.event {
+                AgentEvent::TurnComplete(turn) => Some(turn.context_window),
+                _ => None,
+            }),
+            Some(cap),
+            "the model is told the cap, not the served window"
+        );
+    }
+
     fn small_context_model(context_window: u32, max_output_tokens: u32) -> Model {
         let mut model = default_model();
         model.context_window = context_window;
         model.max_output_tokens = Some(max_output_tokens);
         model
-    }
-
-    #[track_caller]
-    fn assert_ends_with_cancel_marker(history: &History) {
-        let last = history.as_slice().last().unwrap();
-        assert!(matches!(last.role, Role::User));
-        assert!(
-            matches!(&last.content[0], ContentBlock::Text { text } if text == USER_CANCEL_MARKER)
-        );
     }
 
     /// A truncated answer buys another turn, but only until one of the two
@@ -2399,6 +2458,7 @@ mod tests {
     const ADOPTED_MSG: &str =
         "the next request must go out on the new model, and the model told so";
     const HELD_MSG: &str = "this switch must wait for the next run, nothing may move";
+    const SENT_FOLLOWS_MSG: &str = "the recorded request must name the model it went out on";
     const REFRESHED_WINDOW_MSG: &str =
         "discovered limits must reach the running agent before its compaction check";
     const REFRESHED_COMPACTION_MSG: &str = "auto-compaction must use the refreshed context window";
@@ -2550,6 +2610,10 @@ mod tests {
             .iter()
             .any(|update| update.contains(&switched.spec()));
         assert_eq!(told, adopted, "{msg}");
+        assert!(
+            history.sent_prefix(expected).is_some(),
+            "{SENT_FOLLOWS_MSG}"
+        );
     }
 
     const NEXT_DATE: &str = "2026-10-03";
@@ -2600,6 +2664,7 @@ mod tests {
         history: History,
         requests: Arc<Mutex<Vec<CapturedRequest>>>,
         served_window: Option<u32>,
+        cache_ttl: Option<Duration>,
     }
 
     impl Harness {
@@ -2610,6 +2675,7 @@ mod tests {
                 history: History::new(prior),
                 requests: Arc::default(),
                 served_window: None,
+                cache_ttl: None,
             }
         }
 
@@ -2622,6 +2688,7 @@ mod tests {
             let mut mock = MockProvider::new(responses);
             mock.requests = Arc::clone(&self.requests);
             mock.served_window = self.served_window;
+            mock.cache_ttl = self.cache_ttl;
             let (mut agent, mut event_rx) =
                 make_agent_with(Arc::new(mock), self.model.clone(), &mut self.history);
             agent.context = self.world.builder();
@@ -2632,9 +2699,13 @@ mod tests {
         }
 
         async fn run_turn(&mut self) -> Vec<Envelope> {
-            self.run(default_input(), vec![text_response(StopReason::EndTurn)], |_| {})
-                .await
-                .1
+            self.run(
+                default_input(),
+                vec![text_response(StopReason::EndTurn)],
+                |_| {},
+            )
+            .await
+            .1
         }
 
         /// A new process loading the session, cut to `kept` messages.
@@ -2666,10 +2737,7 @@ mod tests {
         "a compaction cancelled before it starts must not send the summary request";
 
     fn with_compact(agent: &mut Agent<'_>) {
-        let compact = vec![ExtractedCommand::Compact {
-            instructions: None,
-            reason: CompactReason::Manual,
-        }];
+        let compact = vec![ExtractedCommand::Compact(CompactTrigger::Manual(None))];
         agent.interrupt_source = Some(MockInterruptSource::new(compact));
     }
 
@@ -3047,6 +3115,32 @@ mod tests {
         assert!(updates(&h.history).is_empty());
     }
 
+    const WARM_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+    /// The turn, its fork, and the turn after the landing.
+    const FORKED_RUN_REQUESTS: usize = 3;
+
+    /// A fork reads the prompt cache only if it extends what the last turn
+    /// really sent, so a fallback summary, with its own system and no tools,
+    /// fails here too.
+    #[tokio::test]
+    async fn fork_extends_the_request_the_turn_sent() {
+        let mut h = Harness::new(Vec::new());
+        h.cache_ttl = Some(WARM_CACHE_TTL);
+        let replies = (0..FORKED_RUN_REQUESTS)
+            .map(|_| thought_response())
+            .collect();
+        h.run(default_input(), replies, with_compact).await;
+
+        let requests = h.requests.lock().unwrap();
+        let [turn, fork, _] = requests.as_slice() else {
+            panic!(
+                "expected {FORKED_RUN_REQUESTS} requests, got {}",
+                requests.len()
+            );
+        };
+        assert_append_only(turn, fork);
+    }
+
     /// Once the transcript is summarized its frame is gone, and a run that
     /// stopped there would keep the old size on the gauge, for the next run to
     /// compact the summary again. So the cancel has to end it before that.
@@ -3131,12 +3225,12 @@ mod tests {
         })
         .await;
 
-        let continue_text = compaction::continue_message(None);
+        let continue_text = compaction::CONTINUE_AFTER_COMPACT;
         let messages = h.history.as_slice();
         assert!(
             messages
                 .iter()
-                .any(|m| m.first_text_content() == Some(continue_text.as_str())),
+                .any(|m| m.first_text_content() == Some(continue_text)),
             "{CONTINUE_KEPT_MSG}"
         );
         assert!(updates(&h.history).is_empty(), "{CONTINUE_KEPT_MSG}");
@@ -3224,10 +3318,7 @@ mod tests {
 
     #[test_case(
         (0..10).map(|i| Message::user(format!("msg {i}"))).collect(),
-        vec![ExtractedCommand::Compact {
-            instructions: None,
-            reason: CompactReason::Manual,
-        }],
+        vec![ExtractedCommand::Compact(CompactTrigger::Manual(None))],
         vec![tool_call_response("glob", "t1"), text_response(StopReason::EndTurn), text_response(StopReason::EndTurn)]
         ; "compaction_via_interrupt_source"
     )]
@@ -3284,6 +3375,56 @@ mod tests {
                 AgentEvent::CompactionDone { .. }
             ]
         ));
+    }
+
+    /// Whatever asked for it, a compaction that lands answers the request
+    /// pending in the mailbox.
+    #[test_case(|_: &SessionMailbox| CompactTrigger::Auto ; "auto")]
+    #[test_case(|_: &SessionMailbox| CompactTrigger::Overflow ; "overflow")]
+    #[test_case(|_: &SessionMailbox| CompactTrigger::Manual(None) ; "manual")]
+    #[test_case(|m: &SessionMailbox| CompactTrigger::Requested(m.take_compact().unwrap()) ; "requested")]
+    #[tokio::test]
+    async fn any_landed_compaction_settles_the_pending_request(
+        trigger: fn(&SessionMailbox) -> CompactTrigger,
+    ) {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        SessionMailbox::request_compact(id, None).unwrap();
+        let trigger = trigger(&mailbox);
+        mailbox.requeue_compact(CompactRequest {
+            instructions: None,
+            deferred: false,
+        });
+        let mut history = History::new(vec![Message::user("go".into())]);
+        let (mut agent, _event_rx) = make_agent(
+            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+            &mut history,
+        );
+        agent.mailbox = Some(mailbox.clone());
+        agent.carry_from = agent.history.len();
+
+        agent.compact_now(trigger).await.unwrap();
+
+        assert!(mailbox.take_compact().is_none());
+    }
+
+    #[tokio::test]
+    async fn turns_record_their_options() {
+        let mock = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+        let mut history = History::new(Vec::new());
+        let (mut agent, _event_rx) = make_agent(mock, &mut history);
+        let model = Arc::clone(&agent.model);
+
+        agent
+            .run(AgentInput {
+                fast: true,
+                ..default_input()
+            })
+            .await
+            .unwrap();
+        drop(agent);
+
+        assert!(history.sent_prefix(&model).unwrap().opts.fast);
     }
 
     /// `TurnComplete`, `Done` and the auto-compaction trigger all report the
@@ -3397,7 +3538,7 @@ mod tests {
         agent.opts.fast = true;
         agent.carry_from = agent.history.len();
 
-        let _ = agent.do_compact(None).await;
+        let _ = agent.compact_now(CompactTrigger::Manual(None)).await;
 
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), attempts as usize);
@@ -4189,5 +4330,4 @@ mod tests {
         agent.gauge.record(USED);
         assert_eq!(agent.tool_context(Arc::default()).context_size, USED);
     }
-
 }

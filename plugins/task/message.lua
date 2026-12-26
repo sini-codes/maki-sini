@@ -4,11 +4,11 @@
 local Asks = require("asks")
 
 local DESCRIPTION =
-  [[Message a running background subagent by id: answer its pending `ask_parent` question, or steer it with a new fact, changed scope, or "wrap up now".
+  [[Message a running background subagent by id and message: answer its pending `ask_parent` question, or steer it with a new fact, changed scope, or "wrap up now".
 - If the subagent is paused waiting on `ask_parent`, this delivers your message directly as its answer and resumes it (`interrupt` is ignored).
 - Otherwise it is delivered as steering after its current step (or immediately if `interrupt = true`, cutting the current step and running tools short).]]
 local ID_DESCRIPTION =
-  "Task id from its receipt (or the child id from a pending question). A batch's id reaches every subagent in it for steering."
+  "Task id from the '(task <id>)' tag in its receipt (or the child id from a pending question). A batch's id reaches every subagent in it for steering."
 local MESSAGE_DESCRIPTION = "Your answer or steering instruction for the subagent"
 local INTERRUPT_DESCRIPTION = "Cut the current step short (steering only; ignored when answering a pending question)"
 local ANSWERED = "Answered %s's pending question."

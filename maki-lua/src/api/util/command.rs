@@ -528,9 +528,6 @@ pub enum SessionRequest {
     Delete {
         id: String,
     },
-    /// Plan or build, for the live session {id} names: a plan form row fires
-    /// for the session its plan belongs to, which is not always the focused
-    /// one.
     SetMode {
         id: Option<String>,
         mode: String,
@@ -555,6 +552,8 @@ pub enum ModelRequest {
         spec: Option<String>,
         thinking: Option<String>,
         fast: Option<bool>,
+        /// `Some(Some(n))` sets a per-session override, `Some(None)` clears it.
+        context_window: Option<Option<u32>>,
     },
 }
 
@@ -683,9 +682,8 @@ impl BuiltinAction {
     /// so a new action has to be priced before it builds.
     ///
     /// Most actions open something the user then sees and drives, or move
-    /// focus like `maki.task.focus`, so they are open. The plan form only
-    /// shows, and the user decides there. Popping the queue throws away a
-    /// prompt the user wrote, with nobody asked. An edit of the chat input
+    /// focus like `maki.task.focus`, so they are open. Popping the queue throws
+    /// away a prompt the user wrote, with nobody asked. An edit of the chat input
     /// needs what `maki.ui.input_edit` needs to change the text.
     pub fn needs(self) -> &'static [Permission] {
         match self {

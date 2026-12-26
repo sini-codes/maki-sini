@@ -126,7 +126,7 @@ Parallel subagents interleave their messages in `--verbose`, `stream-json` and S
 |-----------|------|
 | `task_started` | Right before the subagent's first message |
 | `task_progress` | After each of its turns that called tools |
-| `task_notification` | Once, when it ends. It comes right before the result of the call that opened the subagent, or for a call moved to the [background](/docs/background-tasks/), before the first result after the subagent ended |
+| `task_notification` | Once, when it ends. It comes right before the result of the call that opened the subagent, or for a call moved to the [background](/docs/background-tasks/), as soon as the subagent ends |
 
 ```json
 {"type":"system","subtype":"task_started","task_id":"toolu_01...","tool_use_id":"toolu_01...","description":"Find the auth middleware","task_type":"local_agent","prompt":"...","session_id":"..."}
@@ -150,9 +150,11 @@ A plugin that runs its own subagents sets these by passing its tool result to [`
 
 ## Stopping a Run
 
-`Ctrl+C` (SIGINT) or SIGTERM stops a `--print` or SDK run without leaving work behind. Maki cancels the turn in flight, stops the background tasks, and kills the processes its tools started. It then sends the result as usual. If a turn was running, the result holds what that turn produced so far, with `"stop_reason":"cancelled"` and `"is_error":true`. Results that never reached the model get the same warning as a timeout, ending in `before maki was interrupted`.
+`Ctrl+C` (SIGINT) or SIGTERM stops a `--print` or SDK run without leaving work behind. Maki cancels the turn in flight, stops the background tasks, and kills the processes its tools started. It then sends the result as usual. If a turn was running, the result holds what that turn produced so far, with `"stop_reason":"cancelled"` and `"is_error":true`. Results that never reached the model get the same warning as a timeout, ending in `before the session stopped`.
 
 The exit code is 130 after SIGINT and 143 after SIGTERM, as a shell reports a process the signal killed. A second signal exits at once, without stopping the work.
+
+In SDK mode, an `interrupt` control request cancels every message sent before it, queued ones included. Each still gets a result, with subtype `error_during_execution` and `"is_error":true`.
 
 ## Claude Code Compatibility
 
@@ -192,6 +194,8 @@ your orchestrator                     maki --print --input-format stream-json
 Inbound messages (`user`, `control_request`, `control_response`, `control_cancel_request`) drive the agent; outbound messages match the Claude Code SDK shape. Under the hood it reuses the same driver as the TUI and ACP server, so sessions, tools, and permissions all work the same way.
 
 SDK-only flags (`--permission-mode`, `--include-partial-messages`, ...) are listed in the [CLI flag matrix](/docs/cli/#flags-by-run-path).
+
+A compaction a plugin asks for with [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) sends no assistant message and no result. Its cost goes into the next result, or into `background_usage` when none follows. A failure arrives as a `notice`, and an `interrupt` ends it. When input ends, maki waits up to 2 seconds for the last turn's `TurnEnd` and `TurnError` handlers, so a compaction they request still runs.
 
 Two caveats:
 

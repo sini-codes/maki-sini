@@ -47,7 +47,7 @@ const USAGE_PATH: &str = "/api/oauth/usage";
 const FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 const BLOCK_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
-const DISPLAY_UPDATES_BETA: &str = "thinking-display-updates-2026-08-18";
+pub(crate) const DISPLAY_UPDATES_BETA: &str = "thinking-display-updates-2026-08-18";
 const BETA_HEADER: &str = "anthropic-beta";
 const BETA_SEPARATOR: &str = ",";
 const MONEY_EXPONENT: u32 = 2;
@@ -660,6 +660,10 @@ impl Provider for Anthropic {
 
     fn keys(&self) -> Option<KeyRotation<'_>> {
         KeyRotation::over(&self.key_pool, &self.auth, KeyHeader::Raw(API_KEY_HEADER))
+    }
+
+    fn prompt_cache_ttl(&self) -> Option<Duration> {
+        Some(shared::EPHEMERAL_TTL)
     }
 
     fn fetch_usage(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {

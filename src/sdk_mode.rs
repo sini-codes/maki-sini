@@ -18,12 +18,13 @@ use maki_agent::headless::{self, BackgroundMode, InteractiveHandle, InteractiveP
 use maki_agent::mcp;
 use maki_agent::prompt::ResolvedPrompts;
 use maki_agent::session::Resumed;
-use maki_agent::tools::QUESTION_TOOL_NAME;
+use maki_agent::tools::{QUESTION_TOOL_NAME, ToolRegistry};
 use maki_agent::{
-    AgentConfig, AgentEvent, AgentInput, DoneReason, Envelope, InputSource, RunTotals,
-    SessionEndReason, SessionEvents, SteerKind,
+    AgentConfig, AgentEvent, AgentInput, DoneReason, Envelope, InputId, InputSource, RunOrigin,
+    RunTotals, RunTracker, SessionEndReason, SessionEvents, SteerKind,
 };
 use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
+use maki_lua::EventHandle;
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD};
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, StopReason, Timeouts, TokenUsage};
@@ -34,6 +35,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, stdout};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
@@ -147,6 +149,8 @@ struct ResultPayload {
 #[derive(Serialize)]
 struct StreamEventPayload {
     event: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_tool_use_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -411,7 +415,7 @@ pub struct SdkParams {
     pub model_policy: Arc<ModelPolicy>,
     /// Plugins loaded here still want turn events, and this is what fires
     /// them the way `maki-ui` does.
-    pub lua_handle: maki_lua::EventHandle,
+    pub lua_handle: EventHandle,
     pub project_config: ProjectConfig,
 }
 
@@ -453,6 +457,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
     let startup_model = model.clone();
     let (handle, events) = headless::spawn_interactive(InteractiveParams {
         model,
+        registry: Arc::clone(ToolRegistry::global_arc()),
         config,
         timeouts,
         prompt_slots: Arc::new(prompt_slots),
@@ -508,19 +513,23 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         || MODE_BUILD,
     );
 
+    let (answered_tx, mut answered_rx) = watch::channel(0);
     let pump = EventPump {
         writer: writer.clone(),
         shared: Arc::clone(&shared),
         include_partial_messages: cli.include_partial_messages,
         synth: StreamSynth::new(),
+        subagent_synths: HashMap::new(),
         tool_inputs: HashMap::new(),
         tasks: SubagentTasks::new(maki_to_claude_tool_name),
         result_text: String::new(),
         reported: RunTotals::default(),
-        run_id: None,
+        carried: RunTotals::default(),
+        runs: RunTracker::default(),
         lua_handle: lua_handle.clone(),
         session_id: handle.session_id.to_string(),
         snapshot,
+        answered: answered_tx,
     }
     .spawn(events);
 
@@ -553,13 +562,9 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
                     let mut shared = shared.lock().unwrap();
                     shared.turn_start.get_or_insert_with(Instant::now);
                 }
-                let input = AgentInput::from_defaults(
-                    prompt,
-                    images,
-                    defaults,
-                    InputSource::Headless,
-                );
-                if handle.input_tx.send(input.into()).is_err() {
+                let input =
+                    AgentInput::from_defaults(prompt, images, defaults, InputSource::Headless);
+                if handle.input_tx.send(input).is_err() {
                     break;
                 }
             }
@@ -591,6 +596,17 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         spend,
         ..
     } = handle;
+    // The input ends only after the last input's run ended and its `TurnEnd`
+    // handlers ran, so a compaction one of them requests still runs. A pump
+    // that stopped answers nothing more, which ends the wait too.
+    let last_sent = input_tx.last_sent();
+    if answered_rx
+        .wait_for(|answered| *answered >= last_sent)
+        .await
+        .is_ok()
+    {
+        lua_handle.dispatched().await;
+    }
     drop(input_tx);
     // Unbounded: the pump ends at the stream marker, which the session
     // emits once it has answered every prompt stdin queued.
@@ -694,7 +710,7 @@ async fn handle_control_request(
             )
         }
         "interrupt" => {
-            let _ = handle.cancel_tx.send(());
+            handle.canceller.cancel();
             writer.emit_control_response(&cr.request_id, ok, None)
         }
         "set_permission_mode" => writer.emit_control_response(&cr.request_id, ok, None),
@@ -755,16 +771,23 @@ struct EventPump {
     shared: Arc<Mutex<Shared>>,
     include_partial_messages: bool,
     synth: StreamSynth,
+    /// A subagent streams its own message, and a background one can do so
+    /// while the chat streams another.
+    subagent_synths: HashMap<String, StreamSynth>,
     tool_inputs: HashMap<String, (String, Value)>,
     tasks: SubagentTasks,
     result_text: String,
     /// What every result so far reported.
     reported: RunTotals,
-    /// The run the last event belonged to. A new one starts a turn.
-    run_id: Option<u64>,
-    lua_handle: maki_lua::EventHandle,
+    /// What plugins' compactions spent since the last result. They answer no
+    /// prompt, so the next result carries their bill.
+    carried: RunTotals,
+    runs: RunTracker,
+    lua_handle: EventHandle,
     session_id: String,
     snapshot: HeadlessSnapshot,
+    /// The newest input whose run ended, published once its ending fired.
+    answered: watch::Sender<InputId>,
 }
 
 impl EventPump {
@@ -772,10 +795,6 @@ impl EventPump {
     fn spawn(mut self, mut events: SessionEvents) -> JoinHandle<RunTotals> {
         tokio::spawn(async move {
             while let Some(envelope) = events.next().await {
-                // Folded in first, so a plugin handling `TurnEnd` finds the
-                // finished totals when it calls `maki.session.read()`.
-                self.snapshot.observe(&envelope);
-                maki_lua::agent_autocmd::dispatch(&self.lua_handle, &self.session_id, &envelope);
                 if let Err(e) = self.handle(envelope) {
                     warn!(error = %e, "sdk event pump stopped");
                     break;
@@ -793,11 +812,23 @@ impl EventPump {
         self.shared.lock().unwrap().model.id.clone()
     }
 
-    fn emit_stream(&self, events: Vec<Value>) -> Result<()> {
+    fn emit_stream(&self, parent_tool_use_id: &Option<String>, events: Vec<Value>) -> Result<()> {
         events.into_iter().try_for_each(|event| {
-            self.writer
-                .emit(WireInner::StreamEvent(StreamEventPayload { event }))
+            self.writer.emit(WireInner::StreamEvent(StreamEventPayload {
+                event,
+                parent_tool_use_id: parent_tool_use_id.clone(),
+            }))
         })
+    }
+
+    fn synth_for(&mut self, parent_tool_use_id: &Option<String>) -> &mut StreamSynth {
+        match parent_tool_use_id {
+            None => &mut self.synth,
+            Some(id) => self
+                .subagent_synths
+                .entry(id.clone())
+                .or_insert_with(StreamSynth::new),
+        }
     }
 
     fn reset_turn(&mut self) {
@@ -811,7 +842,7 @@ impl EventPump {
         subtype: &'static str,
         result: String,
         num_turns: u32,
-        totals: RunTotals,
+        mut totals: RunTotals,
     ) -> Result<()> {
         let duration_ms = self
             .shared
@@ -820,6 +851,7 @@ impl EventPump {
             .turn_start
             .take()
             .map_or(0, |start| start.elapsed().as_millis());
+        totals += mem::take(&mut self.carried);
         self.reported += totals;
         // Zero on an unpriced model, which is what its turns reported too.
         let total_cost_usd = totals.cost.unwrap_or_default();
@@ -839,10 +871,49 @@ impl EventPump {
     }
 
     fn handle(&mut self, envelope: Envelope) -> Result<()> {
+        // Folded in first, so a plugin handling `TurnEnd` finds the finished
+        // totals when it calls `maki.session.read()`.
+        self.snapshot.observe(&envelope);
+        let origin = self.runs.observe(&envelope);
+        maki_lua::agent_autocmd::dispatch(&self.lua_handle, &self.session_id, &envelope, origin);
+        if let Some(input) = envelope.answered_input(origin) {
+            self.answered.send_replace(input);
+        }
+        if matches!(origin, Some(RunOrigin::Requested)) {
+            return self.handle_requested(&envelope.event);
+        }
         let task_messages = self.tasks.observe(&envelope);
         self.emit_tasks(task_messages.before)?;
         self.handle_event(&envelope)?;
         self.emit_tasks(task_messages.after)
+    }
+
+    /// A plugin's compaction answers no prompt, so it times none and sends
+    /// no reply or result. A failure is a notice.
+    fn handle_requested(&mut self, event: &AgentEvent) -> Result<()> {
+        match event {
+            AgentEvent::Done {
+                usage,
+                cost,
+                list_cost,
+                ..
+            } => {
+                self.carried += RunTotals {
+                    usage: *usage,
+                    cost: *cost,
+                    list_cost: *list_cost,
+                };
+            }
+            AgentEvent::Error {
+                message, totals, ..
+            } => {
+                self.carried += *totals;
+                self.writer
+                    .emit_system(NOTICE_SUBTYPE, serde_json::json!({ "text": message }))?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn emit_tasks(&self, tasks: Vec<TaskMessage>) -> Result<()> {
@@ -853,14 +924,6 @@ impl EventPump {
     }
 
     fn handle_event(&mut self, envelope: &Envelope) -> Result<()> {
-        // A woken turn has no prompt to time it from.
-        if self.run_id.replace(envelope.run_id) != Some(envelope.run_id) {
-            self.shared
-                .lock()
-                .unwrap()
-                .turn_start
-                .get_or_insert_with(Instant::now);
-        }
         let parent_tool_use_id = envelope
             .subagent
             .as_ref()
@@ -870,15 +933,17 @@ impl EventPump {
             AgentEvent::TextDelta { text } => {
                 if self.include_partial_messages {
                     let model = self.model_id();
-                    let events = self.synth.text_delta(&model, text);
-                    self.emit_stream(events)?;
+                    let events = self.synth_for(&parent_tool_use_id).text_delta(&model, text);
+                    self.emit_stream(&parent_tool_use_id, events)?;
                 }
             }
             AgentEvent::ThinkingDelta { text } | AgentEvent::ProgressUpdate { text } => {
                 if self.include_partial_messages {
                     let model = self.model_id();
-                    let events = self.synth.thinking_delta(&model, text);
-                    self.emit_stream(events)?;
+                    let events = self
+                        .synth_for(&parent_tool_use_id)
+                        .thinking_delta(&model, text);
+                    self.emit_stream(&parent_tool_use_id, events)?;
                 }
             }
             AgentEvent::ToolStart(ts) => {
@@ -887,15 +952,28 @@ impl EventPump {
 
                 if self.include_partial_messages {
                     let model = self.model_id();
-                    let events = self.synth.tool_use(
+                    let input_json = serde_json::to_string(&input)?;
+                    let events = self.synth_for(&parent_tool_use_id).tool_use(
                         &model,
                         &ts.id,
                         maki_to_claude_tool_name(&name),
-                        &serde_json::to_string(&input)?,
+                        &input_json,
                     );
-                    self.emit_stream(events)?;
+                    self.emit_stream(&parent_tool_use_id, events)?;
                 }
                 self.tool_inputs.insert(ts.id.clone(), (name, input));
+            }
+            // A woken turn has no prompt to time it from. A background task
+            // moved to the chat reports on this stream too, so only the
+            // chat's own run start says a turn began.
+            AgentEvent::RunStarted { .. } => {
+                if envelope.is_chat_turn() {
+                    self.shared
+                        .lock()
+                        .unwrap()
+                        .turn_start
+                        .get_or_insert_with(Instant::now);
+                }
             }
             AgentEvent::ToolPending { .. }
             | AgentEvent::ToolOutput { .. }
@@ -908,7 +986,6 @@ impl EventPump {
             | AgentEvent::CompactionStarted
             | AgentEvent::CompactionDone { .. }
             | AgentEvent::AuthRequired
-            | AgentEvent::SubagentHistory { .. }
             | AgentEvent::ToolSnapshot { .. }
             | AgentEvent::ToolHeaderSnapshot { .. }
             | AgentEvent::LiveToolBuf { .. }
@@ -916,6 +993,14 @@ impl EventPump {
             | AgentEvent::Notice { .. }
             | AgentEvent::PromptProgress { .. }
             | AgentEvent::StreamClosed => {}
+            // A subagent that failed or was cancelled mid-message never
+            // completed its turn, so its open message is closed here.
+            AgentEvent::SubagentHistory { tool_use_id, .. } => {
+                if let Some(mut synth) = self.subagent_synths.remove(tool_use_id) {
+                    let events = synth.finish_message(&TokenUsage::default());
+                    self.emit_stream(&Some(tool_use_id.clone()), events)?;
+                }
+            }
             // A later kept message overwrites this with its own answer, so the
             // reason is the result only when every message was dropped.
             AgentEvent::Steered {
@@ -944,8 +1029,10 @@ impl EventPump {
             }
             AgentEvent::TurnComplete(tc) => {
                 if self.include_partial_messages {
-                    let events = self.synth.finish_message(&tc.usage);
-                    self.emit_stream(events)?;
+                    let events = self
+                        .synth_for(&parent_tool_use_id)
+                        .finish_message(&tc.usage);
+                    self.emit_stream(&parent_tool_use_id, events)?;
                 }
 
                 let content_value = serde_json::to_value(&tc.message.content)?;
@@ -1037,7 +1124,8 @@ mod tests {
     use std::iter;
     use std::time::Duration;
 
-    use maki_agent::SubagentInfo;
+    use maki_agent::{SubagentInfo, TurnCompleteEvent};
+    use maki_providers::Message;
     use test_case::test_case;
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -1276,6 +1364,7 @@ mod tests {
             }),
             WireInner::StreamEvent(StreamEventPayload {
                 event: serde_json::json!({"type": "message_stop"}),
+                parent_tool_use_id: None,
             }),
             WireInner::ControlResponse(ControlResponsePayload {
                 response: ControlResponseInner {
@@ -1352,9 +1441,13 @@ mod tests {
     const TEST_MODEL_SPEC: &str = "anthropic/claude-test";
     const PUMP_ERROR: &str = "boom";
     const PUMP_FORWARDED: &str = "the pump must forward what was queued before the close";
+    const COMPACTION_SUMMARY: &str = "the compaction's summary";
+    const COMPACTION_UNANSWERED: &str = "a plugin's compaction must not answer as the assistant";
+    const COMPACTION_UNTIMED: &str = "a plugin's compaction must not start the next result's clock";
     const SYSTEM_TYPE: &str = "system";
     const RESULT_TYPE: &str = "result";
     const USER_TYPE: &str = "user";
+    const STREAM_EVENT_TYPE: &str = "stream_event";
     const TASK_STARTED: &str = "task_started";
     const TASK_NOTIFICATION: &str = "task_notification";
     const TASK_A: &str = "session-a";
@@ -1365,6 +1458,7 @@ mod tests {
     const NOTICE_CHILD: &str = "child-1";
     const STALE_PROMPT_AGE: Duration = Duration::from_secs(10);
     const WOKEN_RUN: u64 = 1;
+    const LAST_TURN_RUN: u64 = 2;
     const TIMED_FROM_PROMPT: &str = "a prompted turn is timed from its prompt";
     const TIMED_FROM_WAKE: &str = "a woken turn must not be timed from the last prompt";
     const RESULT_INPUT_TOKENS: u64 = 1_000;
@@ -1374,6 +1468,14 @@ mod tests {
     const UNREPORTED_ONLY: &str =
         "only spend that no result carried may be reported after the last one";
     const RESULT_BILLED: &str = "a result must carry its run's bill, also when the run failed";
+    const COMPACTION_INPUT_TOKENS: u64 = 700;
+    const COMPACTION_COST: f64 = 0.125;
+    const COMPACTION_FAILED: &str = "the summary request failed";
+    const COMPACTION_BILLED: &str = "the next result must carry what a plugin's compaction spent";
+    const COMPACTION_BILLED_ONCE: &str =
+        "a compaction a result carried must not be reported again at exit";
+    const PROMPT_TEXT: &str = "fix the build";
+    const ANSWERED_INPUT: InputId = 3;
 
     fn test_pump() -> (EventPump, UnboundedReceiver<String>) {
         let (out_tx, out_rx) = unbounded_channel();
@@ -1389,14 +1491,17 @@ mod tests {
             })),
             include_partial_messages: false,
             synth: StreamSynth::new(),
+            subagent_synths: HashMap::new(),
             tool_inputs: HashMap::new(),
             tasks: SubagentTasks::new(maki_to_claude_tool_name),
             result_text: String::new(),
             reported: RunTotals::default(),
-            run_id: None,
-            lua_handle: maki_lua::EventHandle::disconnected_for_test(),
+            carried: RunTotals::default(),
+            runs: RunTracker::default(),
+            lua_handle: EventHandle::disconnected_for_test(),
             session_id: session_id.to_string(),
             snapshot: HeadlessSnapshot::default(),
+            answered: watch::channel(0).0,
         };
         (pump, out_rx)
     }
@@ -1423,6 +1528,133 @@ mod tests {
 
         let line = out_rx.try_recv().expect(PUMP_FORWARDED);
         assert!(line.contains(PUMP_ERROR), "got: {line}");
+    }
+
+    fn run_of(run_id: u64, event: AgentEvent) -> Envelope {
+        Envelope {
+            event,
+            subagent: None,
+            run_id,
+        }
+    }
+
+    fn input_tokens(input: u64) -> TokenUsage {
+        TokenUsage {
+            input,
+            ..Default::default()
+        }
+    }
+
+    /// Stdin's end waits on this, so only a run that answers host input
+    /// publishes it, and only once it ended.
+    #[test_case(RunOrigin::Prompt { input: ANSWERED_INPUT, text: String::new() }, ANSWERED_INPUT ; "prompt")]
+    #[test_case(RunOrigin::Compact { input: ANSWERED_INPUT }, ANSWERED_INPUT ; "host_compact")]
+    #[test_case(RunOrigin::Woken { text: String::new() }, 0 ; "woken")]
+    #[test_case(RunOrigin::Requested, 0 ; "requested")]
+    fn a_run_ending_publishes_the_input_it_answered(origin: RunOrigin, expected: InputId) {
+        let (mut pump, _out_rx) = test_pump();
+        let answered = pump.answered.subscribe();
+
+        pump.handle(run_of(0, AgentEvent::RunStarted { origin }))
+            .unwrap();
+        assert_eq!(*answered.borrow(), 0);
+        pump.handle(run_of(0, run_done(RunTotals::default())))
+            .unwrap();
+
+        assert_eq!(*answered.borrow(), expected);
+    }
+
+    /// A plugin's compaction answers no prompt: its summary is no reply, its
+    /// ending no result, and it times nothing. The next result carries its
+    /// bill, and a failure reaches the client as a notice.
+    #[test_case(false ; "landed")]
+    #[test_case(true ; "failed")]
+    fn a_requested_compaction_answers_no_prompt(failed: bool) {
+        const COMPACTION_RUN: u64 = 0;
+        const PROMPT_RUN: u64 = 1;
+        let (mut pump, mut out_rx) = test_pump();
+        let spent = RunTotals {
+            usage: input_tokens(COMPACTION_INPUT_TOKENS),
+            cost: Some(COMPACTION_COST),
+            list_cost: None,
+        };
+        let ending = if failed {
+            AgentEvent::Error {
+                message: COMPACTION_FAILED.into(),
+                auth: false,
+                totals: spent,
+            }
+        } else {
+            run_done(spent)
+        };
+        for event in [
+            AgentEvent::RunStarted {
+                origin: RunOrigin::Requested,
+            },
+            AgentEvent::CompactionStarted,
+            AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+                message: Message::user(COMPACTION_SUMMARY.into()),
+                usage: TokenUsage::default(),
+                model: TEST_MODEL_SPEC.into(),
+                provider: Default::default(),
+                cost: None,
+                subsidised_list_cost: None,
+                context_size: None,
+                context_window: 0,
+            })),
+            ending,
+        ] {
+            pump.handle(run_of(COMPACTION_RUN, event)).unwrap();
+        }
+
+        let shown: Vec<Value> = iter::from_fn(|| out_rx.try_recv().ok())
+            .map(|line| {
+                let line: Value = serde_json::from_str(&line).unwrap();
+                serde_json::json!([line["subtype"], line["text"]])
+            })
+            .collect();
+        let notice = failed.then(|| serde_json::json!([NOTICE_SUBTYPE, COMPACTION_FAILED]));
+        assert_eq!(shown, Vec::from_iter(notice), "{COMPACTION_UNANSWERED}");
+        assert!(
+            pump.shared.lock().unwrap().turn_start.is_none(),
+            "{COMPACTION_UNTIMED}"
+        );
+
+        let answered = RunTotals {
+            usage: input_tokens(RESULT_INPUT_TOKENS),
+            cost: Some(RESULT_COST),
+            list_cost: None,
+        };
+        for event in [
+            AgentEvent::RunStarted {
+                origin: RunOrigin::Prompt {
+                    input: PROMPT_RUN,
+                    text: PROMPT_TEXT.into(),
+                },
+            },
+            run_done(answered),
+        ] {
+            pump.handle(run_of(PROMPT_RUN, event)).unwrap();
+        }
+        let result: Value = serde_json::from_str(&out_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(result["type"], RESULT_TYPE);
+        assert_eq!(
+            result["usage"]["input_tokens"].as_u64(),
+            Some(RESULT_INPUT_TOKENS + COMPACTION_INPUT_TOKENS),
+            "{COMPACTION_BILLED}"
+        );
+        assert_eq!(
+            result["total_cost_usd"].as_f64(),
+            Some(RESULT_COST + COMPACTION_COST),
+            "{COMPACTION_BILLED}"
+        );
+        let mut session_spent = spent;
+        session_spent += answered;
+        assert_eq!(
+            session_spent.since(&pump.reported).usage,
+            TokenUsage::default(),
+            "{COMPACTION_BILLED_ONCE}"
+        );
     }
 
     fn top_level(event: AgentEvent) -> Envelope {
@@ -1610,7 +1842,7 @@ mod tests {
     }
 
     /// A turn woken once stdin closed has no prompt, so it is timed from its
-    /// own first event.
+    /// own start.
     #[test]
     fn a_woken_turn_is_timed_from_its_own_start() {
         let (mut pump, mut out_rx) = test_pump();
@@ -1618,12 +1850,16 @@ mod tests {
 
         pump.handle(top_level(run_done(RunTotals::default())))
             .unwrap();
-        pump.handle(Envelope {
-            event: run_done(RunTotals::default()),
-            subagent: None,
-            run_id: WOKEN_RUN,
-        })
-        .unwrap();
+        for event in [
+            AgentEvent::RunStarted {
+                origin: RunOrigin::Woken {
+                    text: String::new(),
+                },
+            },
+            run_done(RunTotals::default()),
+        ] {
+            pump.handle(run_of(WOKEN_RUN, event)).unwrap();
+        }
 
         let durations: Vec<u128> = iter::from_fn(|| out_rx.try_recv().ok())
             .map(|line| {
@@ -1638,6 +1874,106 @@ mod tests {
         assert!(
             durations[1] < STALE_PROMPT_AGE.as_millis(),
             "{TIMED_FROM_WAKE}"
+        );
+    }
+
+    /// A background task reports between turns under the run that started it,
+    /// and hands its transcript to the chat on no run. Neither is a turn of
+    /// the chat's, so the next prompt is still timed from when it was sent.
+    #[test_case(false ; "its_events")]
+    #[test_case(true ; "its_transcript")]
+    fn a_background_task_between_turns_starts_no_turn(transcript: bool) {
+        let (mut pump, _out_rx) = test_pump();
+        pump.handle(Envelope {
+            run_id: LAST_TURN_RUN,
+            ..top_level(run_done(RunTotals::default()))
+        })
+        .unwrap();
+
+        let envelope = if transcript {
+            top_level(AgentEvent::SubagentHistory {
+                tool_use_id: TASK_A.into(),
+                messages: Vec::new(),
+            })
+        } else {
+            Envelope {
+                run_id: WOKEN_RUN,
+                ..from_subagent(
+                    TASK_A,
+                    AgentEvent::TextDelta {
+                        text: String::new(),
+                    },
+                )
+            }
+        };
+        pump.handle(envelope).unwrap();
+
+        assert!(
+            pump.shared.lock().unwrap().turn_start.is_none(),
+            "{TIMED_FROM_PROMPT}"
+        );
+    }
+
+    /// A background task streams its messages while the chat streams its
+    /// own. Each stays whole and says whose it is, and a task that ends
+    /// mid-message still closes it.
+    #[test]
+    fn a_background_task_streams_its_own_messages_beside_the_chats() {
+        let (mut pump, mut out_rx) = test_pump();
+        pump.include_partial_messages = true;
+        let text = |text: &str| AgentEvent::TextDelta { text: text.into() };
+
+        pump.handle(top_level(text("chat"))).unwrap();
+        pump.handle(from_subagent(TASK_A, text("task"))).unwrap();
+        pump.handle(from_subagent(
+            TASK_A,
+            AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+                message: Message::user("task".into()),
+                usage: TokenUsage::default(),
+                model: String::new(),
+                provider: Default::default(),
+                cost: None,
+                subsidised_list_cost: None,
+                context_size: None,
+                context_window: 0,
+            })),
+        ))
+        .unwrap();
+        pump.handle(top_level(text("more"))).unwrap();
+        pump.handle(from_subagent(TASK_A, text("cut short")))
+            .unwrap();
+        pump.handle(top_level(AgentEvent::SubagentHistory {
+            tool_use_id: TASK_A.into(),
+            messages: Vec::new(),
+        }))
+        .unwrap();
+
+        let mut streams: HashMap<String, Vec<String>> = HashMap::new();
+        for line in iter::from_fn(|| out_rx.try_recv().ok()) {
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["type"] != STREAM_EVENT_TYPE {
+                continue;
+            }
+            let owner = message["parent_tool_use_id"].as_str().unwrap_or_default();
+            streams
+                .entry(owner.to_owned())
+                .or_default()
+                .push(message["event"]["type"].as_str().unwrap().to_owned());
+        }
+        let opened = [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+        ];
+        let closed = ["content_block_stop", "message_delta", "message_stop"];
+        let task_message = [&opened[..], &closed[..]].concat();
+        assert_eq!(
+            streams[TASK_A],
+            [&task_message[..], &task_message[..]].concat()
+        );
+        assert_eq!(
+            streams[""],
+            [&opened[..], &["content_block_delta"]].concat()
         );
     }
 

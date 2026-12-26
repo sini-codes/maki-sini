@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
@@ -15,6 +16,24 @@ use thiserror::Error;
 
 pub const PROJECT_DIR: &str = ".maki";
 const ENV_FILE: &str = ".env";
+
+/// `0` means no global ceiling. A real ceiling is at least one token, and
+/// `into_config` already drops a zero.
+static CONTEXT_CEILING: AtomicU32 = AtomicU32::new(0);
+
+/// The ceiling model resolution reads. A config load installs it, and a reload
+/// replaces it, so the next resolve sees the file the process is running with.
+pub fn install_context_ceiling(ceiling: Option<u32>) {
+    CONTEXT_CEILING.store(ceiling.unwrap_or(0), Ordering::Relaxed);
+}
+
+/// The installed global ceiling, `None` when this process has none.
+pub fn context_ceiling() -> Option<u32> {
+    match CONTEXT_CEILING.load(Ordering::Relaxed) {
+        0 => None,
+        window => Some(window),
+    }
+}
 
 pub mod project;
 pub use project::{GatedFile, ProjectConfig, policy_grant};
@@ -98,6 +117,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "glob",
     "grep",
     "index",
+    "languages",
     "list",
     "memory",
     "mistral",
@@ -129,6 +149,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "glob",
     "grep",
     "index",
+    "languages",
     "list",
     "memory",
     "mistral",
@@ -163,9 +184,9 @@ pub const PROVIDER_BUILTINS: &[&str] = &[
     "tensorx",
 ];
 
-/// The [`DEFAULT_BUILTINS`] that only add UI or commands and register no tool,
-/// so their names stay free for MCP servers and are not valid tool names.
-pub const NON_TOOL_BUILTINS: &[&str] = &["completion", "sessions", "thinking"];
+/// The [`DEFAULT_BUILTINS`] that only add UI, commands or languages and
+/// register no tool, so their names stay free for MCP servers and are not valid tool names.
+pub const NON_TOOL_BUILTINS: &[&str] = &["completion", "languages", "sessions", "thinking"];
 
 /// Tools the edit plugin provides alongside `edit`, toggled through its options.
 pub const EDIT_SUB_TOOLS: &[&str] = &["edit_lines", "insert_lines", "multiedit"];
@@ -403,6 +424,14 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         env: None,
         description: "Pin the thinking level of every new session: true/\"adaptive\", false/\"off\", \"minimal\" to \"max\", or a token budget. Unset, new sessions start at the last `/thinking` level",
     },
+    ConfigField {
+        name: "context_window",
+        ty: "u32",
+        default: ConfigValue::Str("none"),
+        min: None,
+        env: None,
+        description: "Ceiling in tokens for every provider that sets no `context_window` of its own. See [window size](/docs/context/#window-size)",
+    },
 ];
 
 /// Expand `${VAR}` references in a config value from the process environment.
@@ -562,6 +591,9 @@ pub struct RawConfig {
     pub always_fast: Option<bool>,
     pub always_workflow: Option<bool>,
     pub always_thinking: Option<AlwaysThinking>,
+    /// Ceiling for every model that does not state its own window. A
+    /// provider's `context_window` replaces it for that provider.
+    pub context_window: Option<u32>,
     #[serde(default)]
     #[merge(nested)]
     pub ui: UiFileConfig,
@@ -606,6 +638,7 @@ impl RawConfig {
         let mut agent = AgentConfig::from_file(self.agent);
         agent.instructions = InstructionsConfig::from_file(self.instructions)?;
         Ok(Config {
+            context_window: self.context_window.filter(|window| *window > 0),
             session_defaults: SessionDefaults {
                 fast: self.always_fast.unwrap_or(false),
                 workflow: self.always_workflow.unwrap_or(false),
@@ -940,6 +973,8 @@ pub fn is_valid_server_name(name: &str) -> bool {
 
 #[derive(Clone)]
 pub struct Config {
+    /// Tokens. `None` means no global ceiling.
+    pub context_window: Option<u32>,
     pub session_defaults: SessionDefaults,
     pub ui: UiConfig,
     pub agent: AgentConfig,
@@ -1194,7 +1229,7 @@ pub struct AgentConfig {
         default = ThinkingDisplay::Summarized,
         ty = "string",
         default_doc = "summarized",
-        desc = "`summarized` or `updates`. With `updates`, Anthropic models that write [progress updates](https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates) (Opus and Sonnet 5.5, Fable 5, Mythos 5.1 and later) send you short notes between tool calls instead of reasoning summaries, like a reply to a message you queued. Other models stay on `summarized`. If the API refuses `updates`, maki uses `summarized` until restart"
+        desc = "`summarized` or `updates`. With `updates`, Anthropic models that write [progress updates](https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates) (Opus and Sonnet 5.5, Fable 5, Mythos 5.1 and later) send short notes between tool calls instead of reasoning summaries. Other models stay on `summarized`, and so does a model whose API refuses `updates`, until restart"
     )]
     pub thinking_display: ThinkingDisplay,
 
@@ -2729,6 +2764,7 @@ mod tests {
     #[test_case("agent",    "max_output_lines",     1 ; "agent_output_lines_too_low")]
     fn validate_rejects_invalid_sections(section: &str, field: &str, value: u64) {
         let mut config = Config {
+            context_window: None,
             session_defaults: SessionDefaults::default(),
             ui: UiConfig::default(),
             agent: AgentConfig::default(),

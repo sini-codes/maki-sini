@@ -8,7 +8,7 @@ mod streaming;
 pub mod tool_dispatch;
 mod transcript;
 
-pub use compaction::{CompactReason, compact};
+pub use compaction::{CompactReason, CompactTrigger, compact};
 pub use display_order::{DisplayItem, display_order, observation_detail, observation_line};
 pub use frame::{HostPrompt, RunContext, RunContextBuilder};
 pub use history::{
@@ -24,4 +24,4 @@ pub use instructions::{
 #[cfg(test)]
 pub(crate) use run::testing;
 pub use run::{Agent, AgentParams, AgentRunParams, ModelSlot, resolve_compaction_model};
-pub use transcript::{NEWER_FORMAT, SessionExport, Transcript, TranscriptError};
+pub use transcript::{NEWER_FORMAT, SessionExport, Transcript, TranscriptError, check_messages};

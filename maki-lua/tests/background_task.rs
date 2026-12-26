@@ -4,16 +4,19 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
 use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use common::{
     Chat, Parked, WAIT, call_ctx, done_text, exec, next_task_event, poll_until, request_move,
 };
 use maki_agent::tools::ToolRegistry;
-use maki_agent::{AgentEvent, CancelToken, SessionMailbox, ToolDoneEvent};
-use maki_lua::{MoveOutcome, Permission, PluginHost, PluginPermissions, UiAction};
+use maki_agent::{
+    AgentEvent, CancelToken, Cutter, EndReason, Envelope, SessionMailbox, ToolDoneEvent,
+};
+use maki_lua::test_support::{BundledLoad, load_source_as_bundled, wait_next};
+use maki_lua::{Interaction, MoveOutcome, Permission, PluginHost, PluginPermissions, UiAction};
 use maki_providers::provider::{BoxFuture, Provider};
 use maki_providers::{
     AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
@@ -24,7 +27,7 @@ use serde_json::{Value, json};
 use test_case::test_case;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-const PLUGIN: &str = "background_task_test";
+const TASK_PLUGIN: &str = "task";
 const MOVER_PLUGIN: &str = "self_mover_test";
 const TASK_TOOL: &str = "task";
 const MOVER_TOOL: &str = "self_mover";
@@ -48,10 +51,6 @@ const INTERRUPTED: &str = "Interrupted find the answer with the message.";
 const NOT_RUNNING: &str = "no running background subagent with id";
 const INTERRUPT_OPEN: &str = "<parent-interrupt>";
 const INIT: &str = include_str!("../../plugins/task/init.lua");
-const RUNNER: &str = include_str!("../../plugins/task/runner.lua");
-const ASKS: &str = include_str!("../../plugins/task/asks.lua");
-const MESSAGE_MOD: &str = include_str!("../../plugins/task/message.lua");
-const INSPECT_MOD: &str = include_str!("../../plugins/task/inspect.lua");
 const BATCH: &str = include_str!("../../plugins/batch/init.lua");
 const BATCH_PLUGIN: &str = "batch";
 const BATCH_TOOL: &str = "batch";
@@ -123,14 +122,32 @@ impl Host {
     }
 
     fn task_with_opts(reg: Arc<ToolRegistry>, allow_background: bool, slots: u64) -> Self {
-        let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-        host.load_source_with_opts(
-            PLUGIN,
+        Self::task_on(reg, Interaction::Tty, allow_background, slots)
+    }
+
+    /// The task plugin under a headless driver (ACP, `-p`): no tabs.
+    fn headless_task(reg: Arc<ToolRegistry>) -> Self {
+        Self::task_on(reg, Interaction::None, true, DEFAULT_SLOTS)
+    }
+
+    fn task_on(
+        reg: Arc<ToolRegistry>,
+        interaction: Interaction,
+        allow_background: bool,
+        slots: u64,
+    ) -> Self {
+        let host = PluginHost::start(Arc::clone(&reg), interaction, true).unwrap();
+        load_source_as_bundled(
+            &host,
+            TASK_PLUGIN,
             &task_source(),
-            serde_json::Map::from_iter([
-                ("allow_background".into(), json!(allow_background)),
-                ("max_concurrent".into(), json!(slots)),
-            ]),
+            BundledLoad {
+                opts: serde_json::Map::from_iter([
+                    ("allow_background".into(), json!(allow_background)),
+                    ("max_concurrent".into(), json!(slots)),
+                ]),
+                ..BundledLoad::default()
+            },
         )
         .unwrap();
         Self::attached(reg, host)
@@ -169,34 +186,6 @@ impl Host {
 fn task_source() -> String {
     format!(
         r#"
-local builtin_require = require
-local cache = {{}}
-local function load_mod(name, fn)
-  if cache[name] == nil then
-    cache[name] = fn()
-  end
-  return cache[name]
-end
-local function require(name)
-  if name == "asks" then
-    return load_mod("asks", function()
-{ASKS}
-    end)
-  elseif name == "runner" then
-    return load_mod("runner", function()
-{RUNNER}
-    end)
-  elseif name == "message" then
-    return load_mod("message", function()
-{MESSAGE_MOD}
-    end)
-  elseif name == "inspect" then
-    return load_mod("inspect", function()
-{INSPECT_MOD}
-    end)
-  end
-  return builtin_require(name)
-end
 maki.agent.resolve_model = function() return {{}} end
 {INIT}
 "#
@@ -572,9 +561,7 @@ fn a_task_moved_without_allow_background_has_no_message_tool_and_still_reports()
 #[test]
 fn the_tasks_of_a_moved_batch_are_reached_by_the_batchs_id_or_their_own() {
     let mut host = Host::task(Arc::new(ToolRegistry::new()));
-    host.host
-        .load_source_with_permissions(BATCH_PLUGIN, BATCH, PluginPermissions::trusted())
-        .unwrap();
+    load_source_as_bundled(&host.host, BATCH_PLUGIN, BATCH, BundledLoad::default()).unwrap();
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();
@@ -724,7 +711,10 @@ fn task_inspect_lists_running_tasks_and_peeks_transcript() {
     ctx.provider = Arc::clone(&parked.provider);
 
     let (empty, failed) = inspect(&host, chat.id, json!({}));
-    assert!(!failed && empty.contains("No running background tasks"), "{empty}");
+    assert!(
+        !failed && empty.contains("No running background tasks"),
+        "{empty}"
+    );
 
     assert!(exec(&host.reg, TASK_TOOL, task_input(), &ctx).backgrounded);
     parked.wait_started();
@@ -782,7 +772,10 @@ fn task_resume_continues_finished_subagent_history_and_rejects_overrides() {
         &ctx_bad,
     );
     let (bad_text, bad_err) = done_text(&bad);
-    assert!(bad_err && bad_text.contains("cannot override thinking"), "{bad_text}");
+    assert!(
+        bad_err && bad_text.contains("cannot override thinking"),
+        "{bad_text}"
+    );
 
     // Resuming replays the prior conversation history into the second turn.
     let (mut ctx2, _ev2) = call_ctx(&host.reg, chat.id, &run_token, SECOND_CALL_ID);
@@ -793,7 +786,10 @@ fn task_resume_continues_finished_subagent_history_and_rejects_overrides() {
         json!({ "description": "continue", "prompt": "step 2", "resume": CALL_ID }),
         &ctx2,
     );
-    assert_eq!(done_text(&second), ("resumed turn answer".to_owned(), false));
+    assert_eq!(
+        done_text(&second),
+        ("resumed turn answer".to_owned(), false)
+    );
 
     let requests = provider.seen_messages.lock().unwrap();
     assert_eq!(requests.len(), 2);
@@ -803,7 +799,10 @@ fn task_resume_continues_finished_subagent_history_and_rejects_overrides() {
         requests[1].len()
     );
     assert_eq!(requests[1][0].first_text_content(), Some("step 1"));
-    assert_eq!(requests[1][1].first_text_content(), Some("first turn answer"));
+    assert_eq!(
+        requests[1][1].first_text_content(),
+        Some("first turn answer")
+    );
     assert_eq!(requests[1][2].first_text_content(), Some("step 2"));
 }
 
@@ -812,7 +811,11 @@ fn ask_parent_in_foreground_returns_immediately_without_blocking() {
     let host = Host::task(Arc::new(ToolRegistry::new()));
     let chat = Chat::live();
     let provider = ScriptedProvider::new(vec![
-        ScriptedProvider::tool_call("toolu_ask_fg", "ask_parent", json!({ "question": "A or B?" })),
+        ScriptedProvider::tool_call(
+            "toolu_ask_fg",
+            "ask_parent",
+            json!({ "question": "A or B?" }),
+        ),
         ScriptedProvider::text("finished with question"),
     ]);
     let (_run, run_token) = CancelToken::new();
@@ -825,7 +828,10 @@ fn ask_parent_in_foreground_returns_immediately_without_blocking() {
         json!({ "description": NAME, "prompt": PROMPT }),
         &ctx,
     );
-    assert_eq!(done_text(&result), ("finished with question".to_owned(), false));
+    assert_eq!(
+        done_text(&result),
+        ("finished with question".to_owned(), false)
+    );
 
     let requests = provider.seen_messages.lock().unwrap();
     assert_eq!(requests.len(), 2);
@@ -935,29 +941,40 @@ fn ask_parent_stopped_by_parent_unblocks_and_clears_pending_question() {
     // Stopping the waiting task should unblock ask_parent cleanly.
     let mut agent = chat.seed.tool_context(CancelToken::none());
     agent.mailbox = Some(chat.mailbox.clone());
-    let (stop_out, stop_err) = done_text(&exec(&host.reg, STOP_TOOL, json!({ "id": CALL_ID }), &agent));
+    let (stop_out, stop_err) = done_text(&exec(
+        &host.reg,
+        STOP_TOOL,
+        json!({ "id": CALL_ID }),
+        &agent,
+    ));
     assert!(!stop_err, "{stop_out}");
 
     // Ensure task_done arrives and no ghost pending question remains in task_inspect.
     let _done = host.task_done();
     let (list_out, list_err) = inspect(&host, chat.id, json!({}));
-    assert!(!list_err && list_out.contains("No running background tasks"), "{list_out}");
+    assert!(
+        !list_err && list_out.contains("No running background tasks"),
+        "{list_out}"
+    );
 }
 
 #[test]
 fn ask_parent_timeout_proceeds_and_late_task_message_reports_timed_out_steering() {
     let reg = Arc::new(ToolRegistry::new());
     let plugin_host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    plugin_host
-        .load_source_with_opts(
-            PLUGIN,
-            &task_source(),
-            serde_json::Map::from_iter([
+    load_source_as_bundled(
+        &plugin_host,
+        TASK_PLUGIN,
+        &task_source(),
+        BundledLoad {
+            opts: serde_json::Map::from_iter([
                 ("allow_background".into(), json!(true)),
                 ("ask_timeout_ms".into(), json!(1000)),
             ]),
-        )
-        .unwrap();
+            ..BundledLoad::default()
+        },
+    )
+    .unwrap();
     let mut host = Host::attached(reg, plugin_host);
     let chat = Chat::live();
     let parked = Parked::new("done after timeout");
@@ -1083,7 +1100,10 @@ fn concurrent_ask_parent_reports_remaining_waiting_tasks() {
         &mctx1,
     ));
     assert!(
-        !err1 && out1.contains("Answered") && out1.contains("Still waiting for reply") && out1.contains(SECOND_CALL_ID),
+        !err1
+            && out1.contains("Answered")
+            && out1.contains("Still waiting for reply")
+            && out1.contains(SECOND_CALL_ID),
         "{out1}"
     );
 
@@ -1102,4 +1122,115 @@ fn concurrent_ask_parent_reports_remaining_waiting_tasks() {
     let dones = host.task_dones(&[CALL_ID, SECOND_CALL_ID]);
     assert_eq!(done_text(&dones[0]), ("A1 done".to_owned(), false));
     assert_eq!(done_text(&dones[1]), ("A2 done".to_owned(), false));
+}
+
+/// Every envelope of the chat's stream up to the moved task's transcript,
+/// which is the last thing it says there.
+fn until_history(events: &mut UnboundedReceiver<Envelope>) -> Vec<Envelope> {
+    let mut seen = Vec::new();
+    loop {
+        let envelope = wait_next(events, WAIT).expect("the task reports to the chat's stream");
+        let last = matches!(
+            &envelope.event,
+            AgentEvent::SubagentHistory { tool_use_id, .. } if tool_use_id == CALL_ID
+        );
+        seen.push(envelope);
+        if last {
+            return seen;
+        }
+    }
+}
+
+/// What a headless driver gets of a moved task: its events stamped with
+/// the call's id, as a foreground task's are, and never a `Done`, an `Error`
+/// or a `StreamClosed`, which would read as the chat's own.
+fn assert_reported_as_a_task(seen: &[Envelope]) {
+    let stamped: Vec<_> = seen
+        .iter()
+        .filter_map(|envelope| envelope.subagent.as_ref())
+        .collect();
+    assert!(!stamped.is_empty(), "no subagent event reached the chat");
+    assert!(
+        stamped
+            .iter()
+            .all(|info| info.parent_tool_use_id == CALL_ID),
+        "every event carries the task id"
+    );
+    assert!(
+        !seen.iter().any(|envelope| matches!(
+            envelope.event,
+            AgentEvent::Done { .. } | AgentEvent::Error { .. } | AgentEvent::StreamClosed
+        ) && envelope.subagent.is_some()),
+        "a run end of the task reached the chat"
+    );
+}
+
+#[test_case(true ; "started_in_the_background")]
+#[test_case(false ; "moved_mid_run")]
+fn a_headless_background_task_reports_to_its_chats_stream(background: bool) {
+    let host = Host::headless_task(Arc::new(ToolRegistry::new()));
+    let chat = Chat::live();
+    let parked = Parked::new(RESULT);
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx, mut events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    ctx.provider = Arc::clone(&parked.provider);
+
+    let reg = Arc::clone(&host.reg);
+    let input = json!({ "description": NAME, "prompt": PROMPT, "background": background });
+    let call = thread::spawn(move || exec(&reg, TASK_TOOL, input, &ctx));
+    parked.wait_started();
+    if !background {
+        assert_eq!(
+            request_move(&host.host.event_handle(), CALL_ID),
+            MoveOutcome::Moved
+        );
+    }
+    assert!(call.join().expect("task call").backgrounded);
+    parked.release.send(()).unwrap();
+
+    let seen = until_history(&mut events);
+    assert_reported_as_a_task(&seen);
+    let AgentEvent::SubagentHistory { messages, .. } = &seen.last().unwrap().event else {
+        unreachable!()
+    };
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.first_text_content() == Some(RESULT)),
+        "the transcript holds the answer"
+    );
+}
+
+/// The control a headless driver took from the task's events stops it. Its
+/// first turn calls a tool, so it has spoken before it parks on the second.
+#[test]
+fn a_headless_background_task_stops_through_its_reported_control() {
+    let host = Host::headless_task(Arc::new(ToolRegistry::new()));
+    let chat = Chat::live();
+    let parked = Parked::with_first_turn(
+        RESULT,
+        Some(ContentBlock::tool_use(
+            MESSAGE_CALL_ID,
+            "missing_tool",
+            json!({ "target": "x" }),
+        )),
+    );
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx, mut events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    ctx.provider = Arc::clone(&parked.provider);
+
+    assert!(exec(&host.reg, TASK_TOOL, task_input(), &ctx).backgrounded);
+    parked.wait_started();
+    parked.release.send(()).unwrap();
+    parked.wait_started();
+    let control = loop {
+        let envelope = wait_next(&mut events, WAIT).expect("the task reports to the chat's stream");
+        if let Some(info) = envelope.subagent {
+            break info.control;
+        }
+    };
+    control.end(EndReason::Stopped(Cutter::User));
+
+    assert_reported_as_a_task(&until_history(&mut events));
+    assert!(control.ended().is_some());
 }
