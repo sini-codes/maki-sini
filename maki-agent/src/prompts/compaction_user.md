@@ -8,6 +8,7 @@ Stick to this template:
 
 ## Instructions
 - [Important instructions the user gave that are relevant]
+- [Preserve any autonomous/continuous iteration directives, stopping criteria, and constraints so work continues without asking the user for permission]
 - [If there is a plan or spec, include information about it]
 
 ## Discoveries
@@ -15,6 +16,9 @@ Stick to this template:
 
 ## Accomplished
 [What work has been completed, what is still in progress, what is left?]
+
+## Next action
+[The exact concrete step to execute immediately upon resuming]
 
 ## Relevant files / directories
 [Structured list of relevant files that have been read, edited, or created]

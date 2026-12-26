@@ -85,8 +85,9 @@ pub const MAX_SERVER_NAME_LEN: usize = 64;
 
 pub const DEFAULT_MAX_CONTINUATION_TURNS: u32 = 3;
 pub const DEFAULT_COMPACTION_BUFFER: CompactionBuffer = CompactionBuffer::Percent(20);
-/// Off until the kept tail has proven itself. 20k tokens is the size pi keeps.
-pub const DEFAULT_COMPACTION_KEEP_RECENT: u32 = 0;
+/// Recent conversation tokens kept verbatim across compaction so mid-run work
+/// resumes with live context. Capped at 25% of usable context; 0 disables.
+pub const DEFAULT_COMPACTION_KEEP_RECENT: u32 = 20_000;
 /// What one turn asks to generate. A number of maki's own choosing rather than
 /// "whatever the window can spare", because the latter ties the output cap to a
 /// prompt estimate, and an estimate that reads low buys a rejection from every
@@ -2332,17 +2333,17 @@ mod tests {
     }
 
     #[test]
-    fn compaction_keep_recent_is_off_unless_set() {
+    fn compaction_keep_recent_defaults_and_overrides() {
         let raw = RawConfig {
             agent: AgentFileConfig {
-                compaction_keep_recent: Some(20_000),
+                compaction_keep_recent: Some(0),
                 ..Default::default()
             },
             ..Default::default()
         };
         assert_eq!(
             raw.into_config(&[]).unwrap().agent.compaction_keep_recent,
-            20_000
+            0
         );
         assert_eq!(
             RawConfig::default()

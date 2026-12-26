@@ -30,7 +30,7 @@ use crate::{
     TurnCompleteEvent,
 };
 
-pub(super) const CONTINUE_AFTER_COMPACT: &str = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed. If the summary contains a todo list, restore it with todo_write and keep it updated. If you learned important project context during this session, consider saving it to memory before it's lost.";
+pub(super) const CONTINUE_AFTER_COMPACT: &str = "Context was automatically compacted mid-run; the user did not pause or send a new message. Continue executing immediately from where you left off without recapping or asking for confirmation. Only stop and ask the user if you are genuinely blocked by an unresolvable ambiguity or missing external input. If the summary contains a todo list, restore it with todo_write and keep it updated. If you learned important project context during this session, consider saving it to memory before it's lost.";
 const SUMMARY_QUESTION: &str = "What did we do so far?";
 const FORK_TEXT_ONLY: &str = "Reply with text only and call no tools. They are listed only so this request shares the session's prompt cache.";
 const TOOL_RESULT_PLACEHOLDER: &str = "[tool result]";
